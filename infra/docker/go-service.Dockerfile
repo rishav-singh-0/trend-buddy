@@ -23,5 +23,6 @@ WORKDIR /app
 ENV SERVICE_BINARY=${SERVICE_BINARY}
 
 COPY --from=build /out/${SERVICE_BINARY} /app/${SERVICE_BINARY}
+COPY --from=build /workspace/db /app/db
 
 CMD ["/bin/sh", "-lc", "exec /app/${SERVICE_BINARY}"]

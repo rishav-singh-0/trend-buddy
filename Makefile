@@ -8,6 +8,9 @@ all: test-go test-python
 
 run: up logs
 
+generate-proto:
+	@docker run --rm -v $(CURDIR):/workspace -w /workspace bufbuild/buf:1.52.0 generate
+
 generate-env:
 	@UV_CACHE_DIR=$(UV_CACHE_DIR) uv run --no-project python tools/scripts/generate_env.py
 
@@ -38,7 +41,13 @@ test-python:
 test-integration: generate-env
 	@$(COMPOSE_CMD) $(COMPOSE_FILES) config >/dev/null
 
+check-architecture:
+	@GOCACHE=$(GOCACHE) go test ./tools/architecture/...
+
+test-database-integration:
+	@DATABASE_SERVICE_TEST_DSN=$${DATABASE_SERVICE_TEST_DSN:-postgres://trendbuddy:trendbuddy@127.0.0.1:5432/trendbuddy?sslmode=disable} GOCACHE=$(GOCACHE) go test ./services/database-service/internal/adapters/postgres -run TestRepositoryPostgresIntegration -count=1
+
 clean:
 	@rm -f $(ENV_FILE)
 
-.PHONY: all run generate-env up down logs ps build-images test-go test-python test-integration clean
+.PHONY: all run generate-env generate-proto up down logs ps build-images test-go test-python test-integration check-architecture test-database-integration clean

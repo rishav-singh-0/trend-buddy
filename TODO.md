@@ -48,12 +48,12 @@ Why second: most modules need stable storage contracts before they can safely pe
 Depends on Phase 1. Unlocks Phases 3-10.
 
 - [x] `database-service` scaffolding exists with Go service layout, health routes, and a SQLite baseline adapter.
-- [ ] Define persistence ownership for candles, orders, trades, positions, strategy configs, backtest results, analytics snapshots, and live run logs.
-- [ ] Establish schema design, repository boundaries, migrations, seed flow integration, indexing, and retention rules.
-- [ ] Define internal storage-facing contracts for CRUD and query operations without leaking database implementation details.
-- [ ] Provide versioned persistence models for strategy definitions, execution history, and historical market data.
-- [ ] Add database-only access enforcement so other modules never bypass this service.
-- [ ] Add repository and migration tests that run in the Docker-first workflow.
+- [x] Define persistence ownership for candles, orders, trades, positions, strategy configs, backtest results, analytics snapshots, and live run logs.
+- [x] Establish schema design, repository boundaries, migrations, seed flow integration, indexing, and retention rules.
+- [x] Define internal storage-facing contracts for CRUD and query operations without leaking database implementation details.
+- [x] Provide versioned persistence models for strategy definitions, execution history, and historical market data.
+- [x] Add database-only access enforcement so other modules never bypass this service.
+- [x] Add repository and migration tests that run in the Docker-first workflow.
 
 ### 3. Broker Gateway and External Integrations
 
