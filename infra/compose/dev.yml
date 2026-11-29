@@ -1,4 +1,0 @@
-services:
-  web:
-    environment:
-      NODE_ENV: development

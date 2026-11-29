@@ -1,1 +1,0 @@
-"""Database service gRPC clients."""

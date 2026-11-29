@@ -1,1 +1,0 @@
-export { ChartManager } from './ChartManager';
