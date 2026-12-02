@@ -1,0 +1,13 @@
+[project]
+name = "trend-buddy"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+
+[dependency-groups]
+dev = ["mypy", "pytest"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
+[tool.mypy]
+strict = true
