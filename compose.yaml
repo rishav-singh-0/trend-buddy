@@ -1,0 +1,28 @@
+services:
+  app:
+    build: .
+    environment:
+      PORT: "8080"
+      DATABASE_URL: postgres://trend_buddy:local_development@db:5432/trend_buddy
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: trend_buddy
+      POSTGRES_PASSWORD: local_development
+      POSTGRES_DB: trend_buddy
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+
+volumes:
+  postgres_data:
