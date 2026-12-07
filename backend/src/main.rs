@@ -1,6 +1,13 @@
+mod amd;
+
 use std::{env, net::Ipv4Addr, time::Duration};
 
-use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
+use axum::{
+    Json, Router,
+    extract::State,
+    http::StatusCode,
+    routing::{get, post},
+};
 use serde::Serialize;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tokio::net::TcpListener;
@@ -35,6 +42,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app = Router::new()
         .route("/api/health", get(health))
+        .route("/api/backtests/amd", post(amd::replay))
         .fallback_service(ServeDir::new("public"))
         .with_state(pool);
 
