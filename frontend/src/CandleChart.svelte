@@ -7,6 +7,10 @@
   let container: HTMLDivElement
   let markers = $state.raw<ISeriesMarkersPluginApi<Time>>()
 
+  function formatChartTime(time: Time) {
+    return typeof time === 'number' ? candleTime(time) : ''
+  }
+
   $effect(() => {
     markers?.setMarkers([{ time: selected, position: 'aboveBar', shape: 'arrowDown', color: '#086b60' }])
   })
@@ -19,11 +23,11 @@
         textColor: '#4b606b',
       },
       grid: { vertLines: { visible: false }, horzLines: { color: '#e6edf0' } },
-      localization: { timeFormatter: (time) => candleTime(time as UTCTimestamp) },
+      localization: { timeFormatter: formatChartTime },
       timeScale: {
         timeVisible: true,
         secondsVisible: false,
-        tickMarkFormatter: (time) => candleTime(time as UTCTimestamp),
+        tickMarkFormatter: formatChartTime,
       },
     })
     const series = chart.addSeries(CandlestickSeries, {

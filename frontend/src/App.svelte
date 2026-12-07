@@ -1,7 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte'
   import { candles, candleTime, date, entry, instrument, rupees, strategy, version } from './sample'
-  import './app.css'
 
   const pages = [
     { id: 'dashboard', label: 'Dashboard', description: 'Review strategy balances and explore the sample backtest.', path: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z' },
