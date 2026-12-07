@@ -1,58 +1,123 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
-  import { CandlestickSeries, ColorType, createChart, createSeriesMarkers, type ISeriesMarkersPluginApi, type Time, type UTCTimestamp } from 'lightweight-charts'
   import { candles, candleTime } from './sample'
 
-  let { selected, onselect }: { selected: UTCTimestamp; onselect: (time: UTCTimestamp) => void } = $props()
-  let container: HTMLDivElement
-  let markers = $state.raw<ISeriesMarkersPluginApi<Time>>()
+  let { selected, onselect }: { selected: number; onselect: (time: number) => void } = $props()
 
-  function formatChartTime(time: Time) {
-    return typeof time === 'number' ? candleTime(time) : ''
+  const lowest = Math.min(...candles.map(({ low }) => low))
+  const highest = Math.max(...candles.map(({ high }) => high))
+  const step = Math.max(1, Math.ceil((highest - lowest) / 4))
+  const bottom = Math.floor(lowest / step) * step
+  const top = Math.ceil(highest / step) * step
+  const ticks = Array.from({ length: (top - bottom) / step + 1 }, (_, index) => top - index * step)
+
+  function position(price: number) {
+    return 8 + (84 * (top - price)) / Math.max(top - bottom, step)
   }
-
-  $effect(() => {
-    markers?.setMarkers([{ time: selected, position: 'aboveBar', shape: 'arrowDown', color: '#086b60' }])
-  })
-
-  onMount(() => {
-    const chart = createChart(container, {
-      autoSize: true,
-      layout: {
-        background: { type: ColorType.Solid, color: '#ffffff' },
-        textColor: '#4b606b',
-      },
-      grid: { vertLines: { visible: false }, horzLines: { color: '#e6edf0' } },
-      localization: { timeFormatter: formatChartTime },
-      timeScale: {
-        timeVisible: true,
-        secondsVisible: false,
-        tickMarkFormatter: formatChartTime,
-      },
-    })
-    const series = chart.addSeries(CandlestickSeries, {
-      upColor: '#087767',
-      downColor: '#b54d44',
-      wickUpColor: '#087767',
-      wickDownColor: '#b54d44',
-      borderVisible: false,
-      priceLineVisible: false,
-      lastValueVisible: false,
-    })
-    series.setData(candles)
-    markers = createSeriesMarkers(series)
-    chart.timeScale().fitContent()
-    chart.subscribeClick(({ time }) => {
-      if (typeof time === 'number') onselect(time)
-    })
-    return () => chart.remove()
-  })
 </script>
 
-<div class="chart" bind:this={container}></div>
-<p><a href="https://www.tradingview.com/">TradingView Lightweight Charts™</a> Copyright © 2025 TradingView, Inc.</p>
+<div class="chart" role="group" aria-label="Candlestick chart, prices in INR">
+  <div class="chart-scroll">
+    <div class="plot" style:min-width={candles.length * 1.5 + 'rem'}>
+      {#each ticks as tick}
+        <span class="gridline" style:top={position(tick) + '%'}></span>
+      {/each}
+      {#each candles as candle, index (candle.time)}
+        <button
+          type="button"
+          class:down={candle.close < candle.open}
+          aria-label={candleTime(candle.time) + ' IST candle'}
+          aria-pressed={candle.time === selected}
+          onclick={() => onselect(candle.time)}
+        >
+          <span
+            class="wick"
+            style:top={position(candle.high) + '%'}
+            style:height={position(candle.low) - position(candle.high) + '%'}
+          ></span>
+          <span
+            class="body"
+            style:top={position(Math.max(candle.open, candle.close)) + '%'}
+            style:height={Math.abs(position(candle.open) - position(candle.close)) + '%'}
+          ></span>
+          {#if index % 4 === 0}<span class="time">{candleTime(candle.time)}</span>{/if}
+        </button>
+      {/each}
+    </div>
+  </div>
+  <div class="prices" aria-hidden="true">
+    {#each ticks as tick}
+      <span style:top={position(tick) + '%'}>{tick}</span>
+    {/each}
+  </div>
+</div>
 
 <style>
-  .chart { height: 16rem; }
-  p { margin: .35rem 0 0; font-size: .72rem; }
+  .chart {
+    --height: 14rem;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    color: var(--muted);
+    font-size: .75rem;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .chart-scroll { overflow-x: auto; padding-bottom: 1.5rem; }
+
+  .plot {
+    position: relative;
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
+    height: var(--height);
+    border-bottom: 1px solid var(--rule);
+  }
+
+  .gridline {
+    position: absolute;
+    inset-inline: 0;
+    border-top: 1px solid var(--rule);
+    pointer-events: none;
+  }
+
+  button {
+    position: relative;
+    min-width: 0;
+    border: 0;
+    padding: 0;
+    background: transparent;
+    color: inherit;
+    --candle: #087767;
+  }
+
+  button.down { --candle: #b54d44; }
+  button:hover { background: #edf3f580; }
+  button[aria-pressed='true'] { background: #dbece780; }
+  button:focus-visible { outline-offset: -2px; }
+
+  .wick, .body {
+    position: absolute;
+    left: 50%;
+    min-height: 1px;
+    transform: translateX(-50%);
+    background: var(--candle);
+  }
+
+  .wick { width: 1px; }
+  .body { width: clamp(.65rem, 24%, 1.4rem); }
+  .time { position: absolute; top: calc(100% + .3rem); left: 50%; transform: translateX(-50%); }
+  button:first-of-type .time { left: .15rem; transform: none; }
+  button[aria-pressed='true'] .time { color: var(--accent); font-weight: 700; }
+
+  .prices {
+    position: relative;
+    height: var(--height);
+    min-width: 2rem;
+    border-left: 1px solid var(--rule);
+  }
+
+  .prices span {
+    position: absolute;
+    left: .4rem;
+    transform: translateY(-50%);
+  }
 </style>
