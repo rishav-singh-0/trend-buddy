@@ -27,6 +27,7 @@ target/
 .DS_Store
 
 lab
+.scratch
 
 # Frontend dependencies
 node_modules/

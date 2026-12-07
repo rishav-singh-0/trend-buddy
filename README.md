@@ -8,6 +8,8 @@ docker compose up --build -d
 
 Open [Trend Buddy](http://127.0.0.1:8080) and select **Inspect sample** to follow a buy decision through its simulated order and fill. The sample uses illustrative candles and events while the replay API is being built.
 
+Vite dev and preview servers forward `/api` requests to the app on port 8080. Keep the Compose app running when testing backtests through Vite.
+
 The sidebar reports database connectivity. The health endpoint runs a PostgreSQL query and returns HTTP 200 when it succeeds or HTTP 503 when PostgreSQL is unavailable.
 
 ```sh

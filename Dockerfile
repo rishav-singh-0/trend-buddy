@@ -6,7 +6,7 @@ RUN npm ci --no-audit --no-fund
 COPY frontend/ ./
 RUN npm run build
 
-FROM rust:1.93-bookworm AS backend
+FROM rust:1.100.1-bookworm AS backend
 WORKDIR /build
 COPY backend/ ./
 RUN cargo build --locked --release
