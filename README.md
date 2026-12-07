@@ -6,7 +6,9 @@ Start the local dashboard, API, and PostgreSQL database with Docker Compose.
 docker compose up --build -d
 ```
 
-Open [Trend Buddy](http://127.0.0.1:8080). The page reports database connectivity. The health endpoint runs a PostgreSQL query and returns HTTP 200 when it succeeds or HTTP 503 when PostgreSQL is unavailable.
+Open [Trend Buddy](http://127.0.0.1:8080) and select **Inspect sample** to follow a buy decision through its simulated order and fill. The sample uses illustrative candles and events while the replay API is being built.
+
+The sidebar reports database connectivity. The health endpoint runs a PostgreSQL query and returns HTTP 200 when it succeeds or HTTP 503 when PostgreSQL is unavailable.
 
 ```sh
 curl -fsS http://127.0.0.1:8080/api/health
