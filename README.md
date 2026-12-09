@@ -1,16 +1,36 @@
 # Trend Buddy
 
-Start the local dashboard, API, and PostgreSQL database with Docker Compose.
+## Documentation
+
+- [Glossary](GLOSSARY.md) for trading terms.
+- [Product specification](docs/SPEC.md) for release scope and trading rules.
+- [Design](docs/DESIGN.md) for approved screens and interface rules.
+- [Technical specification](docs/TECHNICAL-SPEC.md) for what runs today and what to build next.
+- [Architecture decisions](docs/adr/) and [research](docs/research/) for the reasoning behind the specs.
+
+## Approved design previews
+
+Run this from the repo root to serve the HTML prototypes.
+
+```sh
+python3 -m http.server 8765 --bind 127.0.0.1 --directory designs
+```
+
+Open the [design board](http://127.0.0.1:8765/index.html#approved).
+
+## Local app
+
+Start the Svelte app, API, and PostgreSQL with Docker Compose.
 
 ```sh
 docker compose up --build -d
 ```
 
-Open [Trend Buddy](http://127.0.0.1:8080) and select **Inspect sample** to follow a buy decision through its simulated order and fill. The sample uses illustrative candles and events while the replay API is being built.
+Open the [local app](http://127.0.0.1:8080). The technical spec lists the screens and endpoints available today. [Current implementation](docs/TECHNICAL-SPEC.md#current-implementation)
 
 Vite dev and preview servers forward `/api` requests to the app on port 8080. Keep the Compose app running when testing backtests through Vite.
 
-The sidebar reports database connectivity. The health endpoint runs a PostgreSQL query and returns HTTP 200 when it succeeds or HTTP 503 when PostgreSQL is unavailable.
+The health endpoint checks PostgreSQL. It returns HTTP 200 on success and HTTP 503 if the database is unavailable.
 
 ```sh
 curl -fsS http://127.0.0.1:8080/api/health

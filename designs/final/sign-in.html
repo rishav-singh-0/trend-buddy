@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en" data-direction="decision">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in | Trend Buddy</title>
+  <link rel="stylesheet" href="../assets/workspace.css">
+</head>
+<body>
+  <main class="signin">
+    <section class="panel" aria-labelledby="signin-title">
+      <div class="brand">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="1" y="1" width="22" height="22" rx="5"/><path d="m5 15 5-5 3 3 6-6"/></svg>
+        Trend Buddy
+      </div>
+      <h1 id="signin-title">Sign in</h1>
+      <p class="quiet">Use your approved GitHub account to open this private workspace.</p>
+      <button type="button" class="primary" id="sign-in">Sign in with GitHub</button>
+      <p class="warning" id="message" role="status"></p>
+      <nav class="preview-tools" aria-label="Sign-in preview states">
+        <a href="sign-in.html" class="text-link" id="signed-out">Signed out</a>
+        <a href="?state=denied" class="text-link" id="denied">Access denied</a>
+      </nav>
+    </section>
+  </main>
+  <script>
+    const params = new URLSearchParams(location.search)
+    if (params.get('state') === 'denied') {
+      document.querySelector('#message').textContent = 'This GitHub account does not have access. Try again with your approved account.'
+    }
+    document.querySelector('#sign-in').addEventListener('click', (event) => {
+      event.currentTarget.disabled = true
+      event.currentTarget.textContent = 'Signing in…'
+      document.querySelector('#message').textContent = ''
+      setTimeout(() => {
+        location.href = 'dashboard.html?state=first'
+      }, 500)
+    })
+  </script>
+</body>
+</html>

@@ -1,0 +1,11 @@
+.comparison-body, .comparison-pair { display: grid; gap: 12px; }
+.comparison-body { margin-top: 10px; }
+.comparison-pair { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+.scope-note { padding: 9px 12px; background: var(--shelf); border: 1px solid var(--line); border-radius: var(--radius); }
+.scope-note.warning { border-inline-start: 3px solid var(--warning); }
+.comparison-body table { min-width: 290px; }
+.comparison-body th[scope="row"] { background: var(--panel); color: var(--ink); }
+.comparison-body .changed td:last-child { background: var(--active); }
+@media (max-width: 760px) {
+  .comparison-pair { grid-template-columns: minmax(0, 1fr); }
+}

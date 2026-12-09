@@ -103,5 +103,3 @@ As a working decision rule, advance a group if at least three of six bring a sec
 ## Sources and limits
 
 This report uses Indian regulator and industry publications for scale, current product documentation for what competitors offer, and first-person app reviews and forum exchanges for what people did. Reviews were selected for a specific, dated action, benefit, failure or workaround. Where available, the evidence briefs pair an older complaint with the vendor's later response or product change. Public ratings and anecdotes do not measure how common a problem is. The English-language material and the concentration of Zerodha users leave other brokers, languages and less engaged investors underrepresented. No interviews, paid trials or hands-on comparisons using customer accounts took place.
-
-The local Wayfinder map records the three research conclusions and the open decision about which customer returns for another review. [Wayfinder decision map](../../.scratch/customer-discovery/map.md)

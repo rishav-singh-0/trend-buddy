@@ -1,85 +1,95 @@
 # Trend Buddy
 
-A trader chooses which strategies to run and tracks the resulting orders and portfolio exposure.
+Trend Buddy lets traders test strategies and see which run placed an order or holds a position.
 
 ## Language
 
-**Strategy**
+**Strategy**:
+The trader's rules for evaluating inputs and deciding when to trade.
 
-The rules a trader writes to decide when to trade. A strategy can use prices, news or other events as inputs.
+**Stock pool**:
+The stocks the trader makes available to a **backtest** or **paper run**.
 
-**Stock pool**
+**Strategy version**:
+A particular revision of a **strategy** that defines its rules, required inputs, and supported parameters.
 
-The stocks the trader makes available to a replay. A **strategy** can choose different stocks from that pool as the run progresses.
+**Strategy preset**:
+A named, reusable set of parameter values for one **strategy version**.
 
-**Strategy version**
+**Strategy run**:
+One execution of a **strategy version**, with its own history and performance record.
 
-A particular revision of a **strategy**. It identifies the rules, inputs and parameters used for a given run.
+**Backtest**:
+A replay of historical market data that simulates execution for one or more **strategy runs** under recorded fill assumptions.
 
-**Strategy run**
+**Snapshot revision**:
+A version of a historical candle snapshot available to a **backtest**. Corrected candles belong to a new revision.
 
-One execution of a **strategy version**. A trader can pause and resume the same run. Starting the version again as a new run creates a separate history and performance record.
+**Backtest timeframe**:
+The candle interval used as input by a **backtest**.
 
-**Strategy decision**
+**Chart timeframe**:
+The candle interval displayed on the chart. It can differ from the **backtest timeframe**.
 
+**Replay cursor**:
+The point in market time through which a **backtest** is being viewed.
+
+**Paper run**:
+A **strategy run** that consumes incoming market data and simulates order execution in a **paper account**.
+
+**Strategy decision**:
 The outcome of a rule evaluation in a **strategy run**, including the reason and the input values the rule used. Holding is a decision even when the strategy places no order.
 
-**Paper account**
+**Skipped evaluation**:
+A rule evaluation that stops before a **strategy decision** because a required input is missing.
 
-An account with simulated cash and holdings. Trend Buddy uses market data and the run's fill assumptions to decide whether an order fills and updates the paper account when it does.
+**Paper account**:
+The persistent **trading account** shared by **paper runs**, with simulated cash and holdings tracked by strategy and run.
 
-**Holding account**
+**Replay account**:
+The simulated **trading account** dedicated to one **backtest**.
 
+**Holding account**:
 The account where the trader records investments held outside active strategies. Its cash and shares are unavailable to strategies.
 
-**Trading account**
+**Trading account**:
+An account that holds cash and records the positions of its **strategy runs**. A **paper account** and a **replay account** are both trading accounts.
 
-The account that holds cash and records each **strategy**'s positions until sale. In the first release it is a **paper account** with its own **trading quota**.
+**Trading quota**:
+The starting cash the trader allocates to the **trading account**.
 
-**Trading quota**
+**Strategy allocation**:
+The capital budget for one **strategy** in a **trading account**, after its settled net results and any manual limit changes.
 
-The starting cash the trader allocates to the **trading account**. The account can reuse settled gains.
+**Strategy position**:
+The total shares of an instrument held by a **strategy** across its **run positions**.
 
-**Strategy allocation**
+**Run position**:
+The shares of one instrument owned by a **strategy run**.
 
-The capital budget for one **strategy** in the **trading account**. The trader sets the starting amount and can change the limit, which rises or falls with that strategy's settled trading results after charges.
+**Closed trade**:
+All fills from a **strategy run**'s first purchase of a stock through the sale of its last share.
 
-**Strategy position**
+**Square-off close**:
+A close of a selected **paper run** that cancels its outstanding orders and sells the shares it still holds.
 
-The total shares of an instrument held by a **strategy** across its runs. Each **strategy run** can sell only the shares it bought and still holds.
+**Soft close**:
+A close of a selected **paper run** that cancels its outstanding orders and retains its **run positions** in the **paper account**.
 
-**Closed trade**
-
-All fills from a **strategy run**'s first purchase of a stock until that run sells its last share. A later purchase starts another trade.
-
-**Square-off close**
-
-A stop that cancels the **strategy**'s outstanding orders and sells its remaining shares.
-
-**Soft close**
-
-A stop that cancels the **strategy**'s outstanding orders and leaves its shares in the **trading account** under that strategy's name. The trader can later choose a **square-off close** to sell them.
-
-**Blocked cash**
-
+**Blocked cash**:
 Cash set aside from a **strategy allocation** for the expected cost and charges of the unfilled portion of an open buy order. That amount also counts toward the **trading account**'s total reservations.
 
-**Available cash**
-
+**Available cash**:
 Settled cash in the **trading account** less **blocked cash** across all its strategies.
 
-**Opening holding**
-
+**Opening holding**:
 Shares the trader records as already owned in the **holding account**. They count toward that account's sector exposure.
 
-**Cash and carry**
-
+**Cash and carry**:
 Zerodha's equity delivery product, also called CNC. The trader pays for purchases in full and can carry the shares overnight.
 
-**Sector weight**
-
+**Sector weight**:
 The share of total portfolio value held in a given sector. A portfolio worth ₹10 lakh with ₹3 lakh in bank shares has a 30% weight in banks.
 
-**Scenario loss**
-
+**Scenario loss**:
 The estimated drop in portfolio value under a stated assumption about prices. One example is a 10% fall in bank shares while other holdings stay flat.
