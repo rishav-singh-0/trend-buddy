@@ -11,13 +11,13 @@ services:
         condition: service_healthy
 
   db:
-    image: postgres:17
+    image: timescale/timescaledb:2.32.3-pg17
     environment:
       POSTGRES_USER: trend_buddy
       POSTGRES_PASSWORD: local_development
       POSTGRES_DB: trend_buddy
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - timescale_data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 2s
@@ -25,4 +25,4 @@ services:
       retries: 15
 
 volumes:
-  postgres_data:
+  timescale_data:

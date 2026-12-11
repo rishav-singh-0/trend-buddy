@@ -8,7 +8,7 @@ Trend Buddy is an open-source tool for traders who write their own strategies. I
 
 ## First release
 
-The first release is a private, desktop-first browser app for one configured GitHub user who writes strategies in Rust. The trader can replay one or more strategies against historical NSE cash equities, then operate strategies on paper when a suitable feed is available. Historical replay can ship first. Show the execution mode on every result.
+Trend Buddy launches as a private, desktop-first browser app for one configured GitHub user who writes strategies in Rust. The trader can replay one or more strategies against historical NSE cash equities and operate strategies on paper with live candlestick charts. Paper operation requires a suitable market data feed at launch. Show the execution mode on every result.
 
 The first release includes one-minute Infosys candles and a saved moving-average backtest. The trader can explain a hold, a skipped evaluation, and a next-open fill, then change a lookback and run it again. The backtest evaluates the crossover at the candle close.
 

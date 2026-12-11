@@ -22,8 +22,11 @@ One execution of a **strategy version**, with its own history and performance re
 **Backtest**:
 A replay of historical market data that simulates execution for one or more **strategy runs** under recorded fill assumptions.
 
+**Candle series**:
+The candles for one instrument from a given data source at a given interval and adjustment policy.
+
 **Snapshot revision**:
-A version of a historical candle snapshot available to a **backtest**. Corrected candles belong to a new revision.
+A fixed set of completed candles available to a **backtest**, created by importing historical data or saving a range of live candles. Corrected candles belong to a new revision.
 
 **Backtest timeframe**:
 The candle interval used as input by a **backtest**.

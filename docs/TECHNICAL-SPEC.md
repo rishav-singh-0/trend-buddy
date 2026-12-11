@@ -1,14 +1,17 @@
 # Trend Buddy technical specification
 
-This spec describes how to build and host private historical replay. The [product specification](SPEC.md) defines the trading rules, and the [approved design](DESIGN.md) defines the screens.
+This spec describes how to build and host private historical replay and live paper operation. The [product specification](SPEC.md) defines the trading rules, and the [approved design](DESIGN.md) defines the screens.
 
 ## Current implementation
 
 - The Svelte app shows a holding screen. The approved layouts are separate HTML prototypes. [Svelte entry point](../frontend/src/App.svelte) · [Design board](../designs/index.html#approved)
 - Axum exposes `GET /api/health` and `POST /api/backtests/amd`. The AMD research endpoint uses NautilusTrader with synthetic or supplied SPY data. It returns entry orders and closed trades in USD. It does not provide the Infosys candle and decision stream, saved run identity, or replay positions and balances. [Application routes](../backend/src/main.rs) · [AMD request and result](../backend/src/amd.rs)
+- Local Compose uses PostgreSQL 17 with TimescaleDB Community Edition. At startup, SQLx applies a migration for the candle-series catalog, historical snapshot tables and live candle hypertable. The import and capture writers still need to enforce immutable publication, including candle coverage and the series metadata used to interpret stored prices and quantities. [Candle migration](../backend/migrations/0001_candle_storage.sql)
 - GitHub sign-in, snapshot revisions, saved backtests, progress streams, and paper commands are still to be built.
 
 ## Implementation order
+
+Historical replay, live candlestick streaming, and paper operation are all required for launch. The steps below describe the order of integration.
 
 1. Build Dashboard and the Compact record replay in Svelte using the approved design. Add or adapt a Rust endpoint for the Infosys replay contract. Verify cursor, event, and account behavior together, including independent chart timeframe changes.
 2. Add compiled strategy and preset selection, snapshot import and coverage, backtest setup, and saved results and comparison. Test access control, overlapping imports, and failed writes. Check that reconnect restores the last committed state and that the same inputs reproduce a saved result.
@@ -19,7 +22,7 @@ This spec describes how to build and host private historical replay. The [produc
 | Purpose | Proposed technology | Responsibility in the first release |
 |---|---|---|
 | Historical import | Python 3.12, uv, yfinance | Fetch completed historical candles locally and export the existing candle snapshot JSON format. Upload the snapshot to the dashboard for Rust validation, revision storage and gap reporting. Saved runs read their stored revisions. [yfinance download API](https://ranaroussi.github.io/yfinance/reference/api/yfinance.download.html) |
-| Storage | PostgreSQL via SQLx | PostgreSQL stores candle revisions, strategies, run events and results. Preserve existing candle revision IDs when bringing saved data forward. The storage module owns SQL, migrations and transactions. Store cash as integer paise and prices as scaled integers with explicit precision. |
+| Storage | PostgreSQL with TimescaleDB via SQLx | One database stores strategies, run events and results. Store immutable replay candles and correctable live candles in separate tables with a shared candle-series catalog. Preserve existing candle revision IDs when bringing saved data forward. The storage module owns SQL, migrations and transactions. Store cash as integer paise and prices as scaled integers with explicit precision. [Database ADR](adr/0004-local-timescaledb.md) |
 | Internal interfaces | Rust domain records and candle snapshot JSON | The application calls storage operations such as reading a candle range or committing a replay step. Strategies and the simulator receive candle records and return events. Database paths, connections and rows stay inside storage. |
 | Strategies and indicators | Cargo-built native Rust strategies | Traders write rules and submit orders through NautilusTrader. Store each evaluation's inputs and decision even when no order follows. Charts read the recorded indicator values. [Strategy authoring decision](adr/0003-rust-strategies-for-replay.md) |
 | Simulated execution | NautilusTrader `v2.0.0rc10` Rust `BacktestEngine`, subject to fixture results | Advance simulated time, submit accepted intents, and translate execution events into run records. Label generated liquidity as simulated. Verify the installed version's bar matching against the product rules. [NautilusTrader backtesting documentation](https://nautilustrader.io/docs/latest/concepts/backtesting/) |
@@ -27,7 +30,7 @@ This spec describes how to build and host private historical replay. The [produc
 | Application API | Axum, Tokio and Serde | Serve the built dashboard and same-origin HTTP/JSON queries and commands. Stream committed replay progress over SSE. On reconnect, the dashboard reloads committed run state. |
 | Dashboard | Svelte, TypeScript, Vite and TradingView Lightweight Charts | Use Svelte state, browser `fetch` and `EventSource`, and plain CSS. Load charts only where needed. Use the approved design for navigation and event inspection. |
 | Access | GitHub OAuth and a secure session cookie | Allow one configured GitHub account ID. Protect replay queries, commands, uploads and SSE with the same session. |
-| Deployment | One Docker web service on Render and managed Render Postgres | Bind Axum to `0.0.0.0:$PORT`. Build the static UI and Rust executables into the image. Connect to PostgreSQL through the internal `DATABASE_URL`. |
+| Local deployment | Docker Compose with one app and one self-hosted PostgreSQL database with TimescaleDB Community Edition | Bind Axum to `0.0.0.0:$PORT`. Build the static UI and Rust executables into the image. Connect through `DATABASE_URL`. Production hosting is a separate decision. |
 | Development and verification | Python 3.12 with uv and pytest, Rust with Cargo and cargo test | Test calculations against hand-calculated fixtures. Exercise import, replay, close and reopen using a disposable PostgreSQL database. |
 
 ## Replay worker
@@ -46,7 +49,8 @@ Replay size depends on the strategy and the trader's selected stock pool, interv
 - Strategy authors call Trend Buddy once per decision to record the outcome, the reason and the input values their rule used. This includes a hold. If missing data prevents evaluation, the replay worker records the missing input and the skipped evaluation.
 - Treat a one-minute candle as the interval starting at its timestamp. Build expected intervals from a versioned NSE session calendar in Asia/Kolkata. At a shared boundary, finish the preceding candles for all stocks, evaluate strategies in a recorded order, then process the next opening prices. This lets a pool-wide rule see all completed inputs and prevents it from seeing the next open while sizing an order.
 - Give each replay one writer. Check account cash and strategy buying power together before reserving a buy. Persist each accepted transition with its events and resulting balances in one database transaction. Deduplicate retried writes by run and sequence. After interruption, recover the worker by replaying the pinned inputs and recorded trader commands up to the last committed step.
-- Save strategy source and local helper modules by content hash. Retain the deploy-built worker artifact by hash in PostgreSQL, with its Cargo.lock, build target, toolchain and runtime compatibility metadata. Load verified artifacts into temporary storage when needed. Pin the worker environment, simulator version, dataset revision including warm-up, adjustment policy, calendar, strategy order, settings, charge schedule and fill assumptions. Corrected candles create a new revision. Repeated imports of identical candles reuse the existing revision.
+- Save strategy source and local helper modules by content hash. Retain the deploy-built worker artifact by hash in PostgreSQL, with its Cargo.lock, build target, toolchain and runtime compatibility metadata. Load verified artifacts into temporary storage when needed. Pin one snapshot revision per input candle series and record its warm-up and replay bounds. Pin the worker environment, simulator version, adjustment policy, calendar, strategy order, settings, charge schedule and fill assumptions. Corrected candles create a new revision. Repeated imports of identical candles reuse the existing revision.
+- Allow the trader to save a range of completed live candles as an immutable snapshot revision for backtests. Subsequent feed corrections update live candle storage. A new capture can include those corrections.
 - Give each decision, intent, order and fill a stable ID. Record the triggering candle and the candle used for execution separately. A persisted trace must explain a missing trade just as completely as a filled one.
 
 ## NautilusTrader adoption test

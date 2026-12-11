@@ -20,7 +20,7 @@ Open the [design board](http://127.0.0.1:8765/index.html#approved).
 
 ## Local app
 
-Start the Svelte app, API, and PostgreSQL with Docker Compose.
+Start the Svelte app, API, and PostgreSQL 17 with TimescaleDB Community Edition using Docker Compose. The API applies SQLx migrations before it starts listening.
 
 ```sh
 docker compose up --build -d
@@ -36,7 +36,7 @@ The health endpoint checks PostgreSQL. It returns HTTP 200 on success and HTTP 5
 curl -fsS http://127.0.0.1:8080/api/health
 ```
 
-Run `docker compose down` to stop the stack. PostgreSQL data stays in the named volume. If Compose is installed as a standalone command, use `docker-compose` in place of `docker compose`.
+Run `docker compose down` to stop the stack. PostgreSQL data stays in the `timescale_data` volume. The previous Compose configuration used `postgres_data`, which still holds any data from the plain PostgreSQL stack. If Compose is installed as a standalone command, use `docker-compose` in place of `docker compose`.
 
 If your network requires an npm mirror and your local npm already uses it, build with that registry before starting the stack.
 

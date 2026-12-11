@@ -1,6 +1,7 @@
 mod amd;
+mod storage;
 
-use std::{env, net::Ipv4Addr, time::Duration};
+use std::{env, net::Ipv4Addr};
 
 use axum::{
     Json, Router,
@@ -9,7 +10,7 @@ use axum::{
     routing::{get, post},
 };
 use serde::Serialize;
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use storage::Storage;
 use tokio::net::TcpListener;
 use tower_http::services::ServeDir;
 
@@ -18,8 +19,8 @@ struct Health {
     database: &'static str,
 }
 
-async fn health(State(pool): State<PgPool>) -> (StatusCode, Json<Health>) {
-    match sqlx::query("SELECT 1").execute(&pool).await {
+async fn health(State(storage): State<Storage>) -> (StatusCode, Json<Health>) {
+    match storage.check_health().await {
         Ok(_) => (StatusCode::OK, Json(Health { database: "ready" })),
         Err(error) => {
             eprintln!("Database health check failed: {error}");
@@ -36,15 +37,13 @@ async fn health(State(pool): State<PgPool>) -> (StatusCode, Json<Health>) {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let port: u16 = env::var("PORT").unwrap_or_else(|_| "8080".into()).parse()?;
-    let pool = PgPoolOptions::new()
-        .acquire_timeout(Duration::from_secs(2))
-        .connect_lazy(&env::var("DATABASE_URL")?)?;
+    let storage = Storage::initialize(&env::var("DATABASE_URL")?).await?;
 
     let app = Router::new()
         .route("/api/health", get(health))
         .route("/api/backtests/amd", post(amd::replay))
         .fallback_service(ServeDir::new("public"))
-        .with_state(pool);
+        .with_state(storage);
 
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await?;
     println!("Listening on {}", listener.local_addr()?);
