@@ -157,13 +157,22 @@ async fn streams_the_committed_recording_and_restarts_for_multiple_viewers(
     assert_eq!(next.len(), events.len());
     assert_eq!(next[1]["candle"], events[1]["candle"]);
     assert_eq!(next[3]["correction"], true);
-    let response = app
-        .oneshot(Request::get(format!("/market-data/snapshots/{revision}")).body(Body::empty())?)
-        .await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    let persisted: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
-    assert_eq!(persisted["candles"], frozen["candles"]);
-    assert_eq!(persisted["gaps"], frozen["gaps"]);
+    let session_date = frozen["sessionDate"].as_str().unwrap();
+    for query in [String::new(), format!("?sessionDate={session_date}")] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/market-data/snapshots/{revision}{query}"))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let persisted: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+        assert_eq!(persisted["expectedCount"], frozen["expectedCount"]);
+        assert_eq!(persisted["candles"], frozen["candles"]);
+        assert_eq!(persisted["gaps"], frozen["gaps"]);
+    }
     Ok(())
 }
 

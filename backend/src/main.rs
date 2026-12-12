@@ -24,7 +24,7 @@ mod snapshot_import;
 
 fn app(pool: PgPool, auth: auth::Auth) -> Router {
     let api = Router::new()
-        .route("/market-data/infosys", get(market_data::infosys))
+        .route("/market-data/infosys", get(snapshot_import::infosys))
         .route(
             "/market-data/snapshots",
             post(snapshot_import::publish).layer(DefaultBodyLimit::max(256 * 1024)),

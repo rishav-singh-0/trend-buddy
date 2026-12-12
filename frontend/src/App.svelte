@@ -9,7 +9,7 @@
   import ReplayComparison from './ReplayComparison.svelte'
   import ReplayPanel from './ReplayPanel.svelte'
   import SnapshotImport from './SnapshotImport.svelte'
-  import { candleGaps, loadSnapshot, marketDate, marketTime, type Snapshot, type SnapshotState } from './market-data'
+  import { loadSnapshot, marketDate, marketTime, type Snapshot, type SnapshotState } from './market-data'
 
   let state = $state<SnapshotState>({ kind: 'loading' })
   type Session = { mode: 'local' | 'github'; user: { login: string } | null }
@@ -59,6 +59,7 @@
   let request: AbortController | undefined
   const requestedRevision = query.get('revision')
   let activeRevision = $state(requestedRevision && /^[0-9a-f]{64}$/i.test(requestedRevision) ? requestedRevision : undefined)
+  let activeSessionDate = $state(query.get('sessionDate') ?? undefined)
   const price = new Intl.NumberFormat('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
   const quantity = new Intl.NumberFormat('en-IN')
 
@@ -121,7 +122,7 @@
     state = { kind: 'loading' }
 
     try {
-      const result = await loadSnapshot(signal, activeRevision)
+      const result = await loadSnapshot(signal, activeRevision, activeSessionDate)
       if (signal.aborted) return
       if (result.kind === 'signed-out') {
         expireSession()
@@ -137,7 +138,9 @@
   function openSnapshot(snapshot?: Snapshot) {
     request?.abort()
     activeRevision = snapshot?.revision
+    activeSessionDate = undefined
     const url = new URL(window.location.href)
+    url.searchParams.delete('sessionDate')
     if (activeRevision) url.searchParams.set('revision', activeRevision)
     else url.searchParams.delete('revision')
     window.history.replaceState(null, '', url)
@@ -270,7 +273,7 @@
         {@const first = candles[0]}
         {@const last = candles[candles.length - 1]}
         {@const missing = snapshot.expectedCount - snapshot.observedCount}
-        {@const gaps = snapshot.gaps ?? candleGaps(candles)}
+        {@const gaps = snapshot.gaps}
 
         <section class="panel" aria-labelledby="snapshot-title">
           <header class="panel-heading">
@@ -295,7 +298,7 @@
           <div class="coverage">
             {#if gaps.length > 0}
               <details>
-                <summary class="warning">{quantity.format(missing)} missing candles · {gaps.length} {gaps.length === 1 ? 'gap' : 'gaps'}{snapshot.gaps ? '' : ' within the observed range'}</summary>
+                <summary class="warning">{quantity.format(missing)} missing candles · {gaps.length} {gaps.length === 1 ? 'gap' : 'gaps'}</summary>
                 <ul>
                   {#each gaps as gap (gap.first)}
                     <li>{marketTime(gap.first)}{gap.last !== gap.first ? ` to ${marketTime(gap.last)}` : ''} IST · {gap.count} {gap.count === 1 ? 'candle' : 'candles'}</li>

@@ -2,14 +2,16 @@ use std::collections::BTreeMap;
 use std::time::SystemTime;
 
 use axum::Json;
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, State};
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256, digest::Output};
 use sqlx::{FromRow, PgPool, Postgres, QueryBuilder, Transaction};
+
+use crate::market_data::{self, StoredCandle};
 
 const MINUTE: i64 = 60;
 const REGULAR_MINUTES: usize = 375;
@@ -94,16 +96,6 @@ struct Series {
     id: i64,
     price_scale: i16,
     quantity_scale: i16,
-}
-
-#[derive(Debug, FromRow, PartialEq, Eq)]
-struct StoredCandle {
-    starts_at: DateTime<Utc>,
-    open_price: i64,
-    high_price: i64,
-    low_price: i64,
-    close_price: i64,
-    volume: i64,
 }
 
 #[derive(Serialize)]
@@ -364,9 +356,16 @@ struct SnapshotMetadata {
     price_scale: i16,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SnapshotQuery {
+    session_date: Option<String>,
+}
+
 pub async fn get(
     State(pool): State<PgPool>,
     Path(revision): Path<String>,
+    query: Result<Query<SnapshotQuery>, QueryRejection>,
 ) -> Result<Json<Snapshot>, ApiError> {
     if revision.len() != 64 || !revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(api_error(
@@ -375,6 +374,30 @@ pub async fn get(
         ));
     }
 
+    let Query(query) = query.map_err(|error| api_error(error.status(), error.body_text()))?;
+    let date = query
+        .session_date
+        .map(|value| {
+            NaiveDate::parse_from_str(&value, "%Y-%m-%d")
+                .ok()
+                .filter(|date| value.len() == 10 && date.to_string() == value && date.year() > 0)
+                .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Use YYYY-MM-DD for sessionDate"))
+        })
+        .transpose()?;
+    read(&pool, &revision, date).await
+}
+
+pub async fn infosys(State(pool): State<PgPool>) -> Result<Json<Snapshot>, ApiError> {
+    let date = market_data::infosys_bounds().0.date_naive();
+    read(&pool, market_data::REVISION, Some(date)).await
+}
+
+async fn read(
+    pool: &PgPool,
+    revision: &str,
+    date: Option<NaiveDate>,
+) -> Result<Json<Snapshot>, ApiError> {
+    let mut connection = pool.acquire().await.map_err(database_error)?;
     let stored: StoredSnapshot = sqlx::query_as(
         "SELECT revision.id AS revision_id, series.id AS series_id, coverage.starts_at,
                 coverage.ends_at, instrument.symbol, instrument.currency, source.code AS source,
@@ -393,8 +416,8 @@ pub async fn get(
                WHERE other.snapshot_revision_id = revision.id AND other.series_id <> series.id
            )",
     )
-    .bind(&revision)
-    .fetch_optional(&pool)
+    .bind(revision)
+    .fetch_optional(&mut *connection)
     .await
     .map_err(database_error)?
     .ok_or_else(not_found)?;
@@ -403,26 +426,32 @@ pub async fn get(
     let session = if stored.metadata.source == RECORDED_SOURCE
         && stored.metadata.adjustment_policy == RECORDED_POLICY
     {
-        Session::recorded_window(stored.starts_at, stored.ends_at).ok_or_else(not_found)?
+        Session::recorded_window(stored.starts_at, stored.ends_at)
+            .filter(|session| date.is_none_or(|date| date == session.date))
+            .ok_or_else(not_found)?
     } else {
-        let session = Session::regular(stored.starts_at.date_naive());
-        if stored.starts_at != session.starts_at || stored.ends_at != session.ends_at {
+        let session = Session::regular(date.unwrap_or_else(|| stored.starts_at.date_naive()));
+        let covered = if date.is_some() {
+            session.date.weekday().number_from_monday() <= 5
+                && stored.starts_at <= session.starts_at
+                && session.ends_at <= stored.ends_at
+        } else {
+            // A revision-only link selects the window only when it stores one session.
+            stored.starts_at == session.starts_at && stored.ends_at == session.ends_at
+        };
+        if !covered {
             return Err(not_found());
         }
         session
     };
 
-    let candles = sqlx::query_as(
-        "SELECT starts_at, open_price, high_price, low_price, close_price, volume
-         FROM historical_candles
-         WHERE snapshot_revision_id = $1 AND series_id = $2 AND starts_at >= $3 AND starts_at < $4
-         ORDER BY starts_at",
+    let candles = market_data::read_candles(
+        &mut connection,
+        stored.revision_id,
+        stored.series_id,
+        session.starts_at,
+        session.ends_at,
     )
-    .bind(stored.revision_id)
-    .bind(stored.series_id)
-    .bind(session.starts_at)
-    .bind(session.ends_at)
-    .fetch_all(&pool)
     .await
     .map_err(database_error)?;
 
