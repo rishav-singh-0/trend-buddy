@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import CandleChart from './CandleChart.svelte'
-  import { loadSnapshot, marketDate, type Snapshot } from './market-data'
+  import { loadSnapshot, marketDate, marketTime, type Snapshot } from './market-data'
   import { isActive, needsFeedReview, type FeedStatus, type PlaybackStatus, type RunStatus } from './paper-runs'
   import { summarizeReplay, type ReplayResult, type ReplaySummary } from './replay-comparison'
 
@@ -33,6 +33,7 @@
   let request: AbortController | undefined
 
   const currency = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', signDisplay: 'exceptZero' })
+  const quantity = new Intl.NumberFormat('en-IN')
   const feedLabels = {
     ready: 'Unavailable',
     available: 'Recorded feed playing',
@@ -136,6 +137,21 @@
       <h2 id="dashboard-chart-title">Infosys <span class="instrument-symbol">INFY · NSE</span></h2>
       {#if snapshot}<span class="muted">1 min · {marketDate(snapshot.sessionDate)}</span>{/if}
     </header>
+    {#if snapshot}
+      <div class="dashboard-coverage">
+        <p class="muted">{quantity.format(snapshot.observedCount)} of {quantity.format(snapshot.expectedCount)} expected candles present</p>
+        {#if snapshot.gaps.length}
+          <details>
+            <summary class="warning">{quantity.format(snapshot.expectedCount - snapshot.observedCount)} missing candles · {snapshot.gaps.length} {snapshot.gaps.length === 1 ? 'gap' : 'gaps'}</summary>
+            <ul>
+              {#each snapshot.gaps as gap (gap.first)}
+                <li>{marketTime(gap.first)}{gap.last !== gap.first ? ` to ${marketTime(gap.last)}` : ''} IST · {gap.count} {gap.count === 1 ? 'candle' : 'candles'}</li>
+              {/each}
+            </ul>
+          </details>
+        {/if}
+      </div>
+    {/if}
     {#if snapshot?.candles.length}
       <CandleChart candles={snapshot.candles} />
       <footer class="chart-credits dashboard-credits">
@@ -284,6 +300,8 @@
   .alerts { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
   .alerts li { display: grid; justify-items: start; }
   .dashboard-chart :global(.chart) { height: clamp(320px, 49vh, 560px); }
+  .dashboard-coverage { padding: 8px 14px; border-bottom: 1px solid var(--grid); }
+  .dashboard-coverage ul { margin-block: 4px 0; padding-inline-start: 20px; }
   .dashboard-credits { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 4px 12px; padding: 8px 14px; }
   .dashboard-credits summary { color: var(--quiet); }
   .dashboard-placeholder { display: grid; place-content: center; min-height: 290px; }
