@@ -16,6 +16,7 @@ export type ReplaySummary = {
   endSessionDate?: string
   calendarId?: string
   observedCount?: number
+  stockPool?: { symbol: string; revision: string; source: string; adjustmentPolicy: string; observedCount: number }[]
   status: 'ready' | 'running' | 'completed'
   cursor: number
   totalSteps: number
@@ -32,6 +33,7 @@ type Fill = {
   cutoff: boolean
 }
 type ReplayCandle = { openPaise: number; closePaise: number }
+type ReplayEvent = Fill | { type: 'hold' | 'skipped' | 'signal' | 'intent' | 'openingMissed' }
 
 export type ReplayResult = ReplaySummary & {
   initialCashPaise: number
@@ -40,7 +42,11 @@ export type ReplayResult = ReplaySummary & {
   frames: {
     candle: ReplayCandle | null
     equityPaise: number
-    events: (Fill | { type: 'hold' | 'skipped' | 'signal' | 'intent' | 'openingMissed' })[]
+    events: ReplayEvent[]
+    stockPool?: {
+      stocks: { symbol: string; candle: ReplayCandle | null; shares: number }[]
+      events: (ReplayEvent & { symbol: string })[]
+    }
   }[]
 }
 
@@ -87,6 +93,40 @@ function buyAndHold(startingCash: number, candles: ReplayCandle[]) {
   }
 }
 
+function buyAndHoldPool(run: ReplayResult, pool: NonNullable<ReplaySummary['stockPool']>) {
+  const startingCash = BigInt(run.initialCashPaise)
+  const budget = startingCash / BigInt(pool.length)
+  const holdings = new Map<string, { residual: bigint; shares: bigint; lastClose: bigint }>()
+  const closingEquities: number[] = []
+  for (const frame of run.frames) {
+    let observed = false
+    for (const { symbol, candle } of frame.stockPool?.stocks ?? []) {
+      if (!candle) continue
+      if (!validPrice(candle.openPaise) || !validPrice(candle.closePaise)) return undefined
+      observed = true
+      const holding = holdings.get(symbol)
+      if (holding) holding.lastClose = BigInt(candle.closePaise)
+      else {
+        const open = BigInt(candle.openPaise)
+        holdings.set(symbol, { residual: budget % open, shares: budget / open, lastClose: BigInt(candle.closePaise) })
+      }
+    }
+    if (observed) {
+      let equity = startingCash - BigInt(holdings.size) * budget
+      for (const { residual, shares, lastClose } of holdings.values()) equity += residual + shares * lastClose
+      if (equity > Number.MAX_SAFE_INTEGER) return undefined
+      closingEquities.push(Number(equity))
+    }
+  }
+  if (holdings.size !== pool.length || !closingEquities.length) return undefined
+  const netPnlPaise = closingEquities[closingEquities.length - 1] - run.initialCashPaise
+  return {
+    netPnlPaise,
+    netReturn: netPnlPaise / run.initialCashPaise,
+    ...drawdownAtCloses(run.initialCashPaise, closingEquities),
+  }
+}
+
 function closedTrades(fills: Fill[]) {
   const strategy = { wins: 0, closed: 0 }
   const all = { wins: 0, closed: 0 }
@@ -116,6 +156,24 @@ function closedTrades(fills: Fill[]) {
   return buy ? undefined : { strategy, all }
 }
 
+function closedPoolTrades(pool: NonNullable<ReplaySummary['stockPool']>, fills: Map<string, Fill[]>) {
+  const strategy = { wins: 0, closed: 0 }
+  const all = { wins: 0, closed: 0 }
+  for (const { symbol } of pool) {
+    const trades = closedTrades(fills.get(symbol) ?? [])
+    if (!trades) return undefined
+    strategy.wins += trades.strategy.wins
+    strategy.closed += trades.strategy.closed
+    all.wins += trades.all.wins
+    all.closed += trades.all.closed
+  }
+  return { strategy, all }
+}
+
+export function stockPoolLabel(run: ReplaySummary) {
+  return run.stockPool?.map(({ symbol }) => symbol).join(', ') ?? run.symbol ?? 'Unknown stock'
+}
+
 export type TradeCounts = NonNullable<ReturnType<typeof closedTrades>>['all']
 
 export function summarizeReplay(run: ReplayResult) {
@@ -124,14 +182,22 @@ export function summarizeReplay(run: ReplayResult) {
   }
 
   const fills: Fill[] = []
+  const stockFills = new Map<string, Fill[]>()
   const candles: ReplayCandle[] = []
   const closingEquities: number[] = []
   for (const frame of run.frames) {
     for (const event of frame.events) {
       if (event.type === 'fill') fills.push(event)
     }
-    if (frame.candle) {
-      candles.push(frame.candle)
+    if (frame.candle) candles.push(frame.candle)
+    for (const event of frame.stockPool?.events ?? []) {
+      if (event.type !== 'fill') continue
+      fills.push(event)
+      const forStock = stockFills.get(event.symbol) ?? []
+      forStock.push(event)
+      stockFills.set(event.symbol, forStock)
+    }
+    if (frame.candle || frame.stockPool?.stocks.some(({ candle }) => candle)) {
       closingEquities.push(frame.equityPaise)
     }
   }
@@ -140,7 +206,7 @@ export function summarizeReplay(run: ReplayResult) {
   const chargesPaise = fills.reduce((sum, fill) => sum + fill.chargesPaise, 0)
   const zeroCosts = run.chargePaise === 0 && run.slippagePaise === 0
     && fills.every((fill) => fill.chargesPaise === 0 && fill.slippagePaise === 0)
-  // Only the original single-stock, one-share replay is covered by these calculations.
+  // The compiled SMA trades one share at a time under the recorded zero-cost assumptions.
   const supported = zeroCosts && run.strategy === 'infosys-sma-cross-v1'
     && run.initialCashPaise === 1_000_000
   const closingEquityPaise = run.frames.at(-1)?.equityPaise ?? run.initialCashPaise
@@ -154,7 +220,7 @@ export function summarizeReplay(run: ReplayResult) {
     netPnlPaise,
     netReturn: run.initialCashPaise > 0 ? netPnlPaise / run.initialCashPaise : undefined,
     ...drawdownAtCloses(run.initialCashPaise, closingEquities),
-    benchmark: supported ? buyAndHold(run.initialCashPaise, candles) : undefined,
-    trades: supported ? closedTrades(fills) : undefined,
+    benchmark: supported ? (run.stockPool ? buyAndHoldPool(run, run.stockPool) : buyAndHold(run.initialCashPaise, candles)) : undefined,
+    trades: supported ? (run.stockPool ? closedPoolTrades(run.stockPool, stockFills) : closedTrades(fills)) : undefined,
   }
 }

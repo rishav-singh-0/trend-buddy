@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::io::{self, Write};
 use std::ops::Range;
@@ -24,7 +25,7 @@ use crate::auth::SessionLease;
 use crate::market_data::{self, StoredCandle};
 use crate::replay_engine::{
     CHARGES_PAISE, INITIAL_CASH_PAISE, ReplayCandle, ReplayConfig, ReplayFrame, SLIPPAGE_PAISE,
-    run_replay, run_scheduled_replay, validate_schedule,
+    run_replay, run_scheduled_replay, run_stock_pool, validate_schedule,
 };
 
 use crate::snapshot_import::{self, ApiError, api_error};
@@ -33,6 +34,8 @@ pub(crate) const STRATEGY: &str = "infosys-sma-cross-v1";
 // Bump when the runner, execution dependencies, or input decoding change replay behavior.
 const ENGINE_VERSION: i16 = 1;
 const SCHEDULED_ENGINE_VERSION: i16 = 2;
+const STOCK_POOL_ENGINE_VERSION: i16 = 3;
+const REGULAR_SESSION_ID: &str = "nse-declared-regular-session-v1";
 const WRITER_LOCK: i64 = 741692584;
 const INDIA_OFFSET: FixedOffset = FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap();
 const WORKER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -78,6 +81,7 @@ struct Run {
     calendar_id: Option<String>,
     session_windows: Option<SqlJson<Vec<Range<i64>>>>,
     observed_count: Option<i16>,
+    stock_pool: Option<SqlJson<Vec<PinnedStock>>>,
     revision: Option<String>,
     symbol: Option<String>,
     venue: Option<String>,
@@ -110,6 +114,8 @@ struct RunSummary {
     calendar_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     observed_count: Option<i16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stock_pool: Option<Vec<StockCoverage>>,
     start_time: DateTime<Utc>,
     end_time: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -147,7 +153,9 @@ impl Run {
         if self.cursor == self.total_steps {
             return None;
         }
-        let expected_engine = if self.session_windows.is_some() {
+        let expected_engine = if self.stock_pool.is_some() {
+            STOCK_POOL_ENGINE_VERSION
+        } else if self.session_windows.is_some() {
             SCHEDULED_ENGINE_VERSION
         } else {
             ENGINE_VERSION
@@ -194,7 +202,15 @@ impl Run {
             session_date: self.start_time.with_timezone(&INDIA_OFFSET).date_naive(),
             end_session_date: self.end_time.with_timezone(&INDIA_OFFSET).date_naive(),
             calendar_id: self.calendar_id.clone(),
-            observed_count: self.observed_count,
+            observed_count: self
+                .stock_pool
+                .is_none()
+                .then_some(self.observed_count)
+                .flatten(),
+            stock_pool: self
+                .stock_pool
+                .as_ref()
+                .map(|pool| pool.0.iter().map(|stock| stock.coverage.clone()).collect()),
             start_time: self.start_time,
             end_time: self.end_time,
             resume_issue: issue.map(ResumeIssue::message),
@@ -287,6 +303,7 @@ struct StartReplay {
     fast_period: usize,
     slow_period: usize,
     selection: Option<Selection>,
+    pool: Option<PoolSelection>,
 }
 
 #[derive(Deserialize)]
@@ -298,6 +315,40 @@ struct Selection {
     revision: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PoolSelection {
+    session_date: String,
+    end_session_date: Option<String>,
+    stocks: Vec<StockSelection>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StockSelection {
+    symbol: String,
+    revision: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct StockCoverage {
+    symbol: String,
+    revision: String,
+    source: String,
+    adjustment_policy: String,
+    observed_count: i16,
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct PinnedStock {
+    coverage: StockCoverage,
+    revision_id: i64,
+    series_id: i64,
+    price_scale: i16,
+    fingerprint: [u8; 32],
+}
+
 struct ReplayInput {
     revision_id: i64,
     series_id: i64,
@@ -306,6 +357,9 @@ struct ReplayInput {
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     calendar_id: Option<String>,
+    declared_calendar: Option<String>,
+    source: String,
+    adjustment_policy: String,
     windows: Vec<Range<i64>>,
 }
 
@@ -327,6 +381,9 @@ async fn resolve_input(
             start,
             end,
             calendar_id: None,
+            declared_calendar: None,
+            source: String::new(),
+            adjustment_policy: String::new(),
             windows: vec![start.timestamp()..end.timestamp()],
         });
     };
@@ -368,6 +425,7 @@ async fn resolve_input(
             "Choose an ordered range from one verified revision with both dates on trading sessions",
         )
     };
+    let declared_calendar = stored.range.as_ref().map(|range| range.calendar_id.clone());
     let (end, calendar_id, windows) = if end_date == date {
         let regular = snapshot_import::Session::regular(date);
         if session.starts_at != regular.starts_at || session.ends_at != regular.ends_at {
@@ -417,8 +475,96 @@ async fn resolve_input(
         start: session.starts_at,
         end,
         calendar_id,
+        declared_calendar,
+        source: stored.metadata.source,
+        adjustment_policy: stored.metadata.adjustment_policy,
         windows,
     })
+}
+
+impl ReplayInput {
+    fn pool_calendar(&self) -> &str {
+        self.declared_calendar
+            .as_deref()
+            .unwrap_or(REGULAR_SESSION_ID)
+    }
+}
+
+async fn resolve_pool_inputs(
+    connection: &mut PgConnection,
+    pool: PoolSelection,
+) -> Result<Vec<(ReplayInput, String)>, ApiError> {
+    let mut symbols = BTreeSet::new();
+    if pool.stocks.len() < 2
+        || pool
+            .stocks
+            .iter()
+            .any(|stock| !symbols.insert(&stock.symbol))
+    {
+        return Err(api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Choose one snapshot revision for each of at least two distinct stocks",
+        ));
+    }
+    let mut inputs = Vec::with_capacity(pool.stocks.len());
+    for stock in pool.stocks {
+        let revision = stock.revision.to_ascii_lowercase();
+        let input = resolve_input(
+            connection,
+            Some(Selection {
+                symbol: stock.symbol,
+                session_date: pool.session_date.clone(),
+                end_session_date: pool.end_session_date.clone(),
+                revision: revision.clone(),
+            }),
+        )
+        .await?;
+        inputs.push((input, revision));
+    }
+    let (first, _) = &inputs[0];
+    if inputs.iter().any(|(input, _)| {
+        input.pool_calendar() != first.pool_calendar() || input.windows != first.windows
+    }) {
+        return Err(api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Choose snapshot revisions with the same trading calendar and session windows",
+        ));
+    }
+    Ok(inputs)
+}
+
+fn pin_stock(
+    input: &ReplayInput,
+    revision: String,
+    rows: &[StoredCandle],
+) -> anyhow::Result<PinnedStock> {
+    Ok(PinnedStock {
+        coverage: StockCoverage {
+            symbol: input.symbol.clone(),
+            revision,
+            source: input.source.clone(),
+            adjustment_policy: input.adjustment_policy.clone(),
+            observed_count: i16::try_from(rows.len())?,
+        },
+        revision_id: input.revision_id,
+        series_id: input.series_id,
+        price_scale: input.price_scale,
+        fingerprint: candle_fingerprint(
+            rows,
+            &input.symbol,
+            input.price_scale,
+            input.start,
+            input.end,
+            Some((input.pool_calendar(), &input.windows)),
+        ),
+    })
+}
+
+fn pool_fingerprint(stocks: &[PinnedStock]) -> anyhow::Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    hash.update(b"trend-buddy/replay-candles/v3\0");
+    hash.update(serde_json::to_vec(stocks)?);
+    Ok(hash.finalize().into())
 }
 
 pub fn routes(pool: PgPool) -> Router {
@@ -481,8 +627,8 @@ async fn create(
         return view(&pool, run).await;
     }
 
-    let (config, selection) = request.map_or_else(
-        || (ReplayConfig::default(), None),
+    let (config, selection, pool_selection) = request.map_or_else(
+        || (ReplayConfig::default(), None, None),
         |Json(request)| {
             (
                 ReplayConfig {
@@ -490,13 +636,21 @@ async fn create(
                     slow_period: request.slow_period,
                 },
                 request.selection,
+                request.pool,
             )
         },
     );
-    let is_example = selection.is_none();
+    if selection.is_some() && pool_selection.is_some() {
+        return Err(api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Choose either a single stock or a stock pool",
+        ));
+    }
+    let is_example = selection.is_none() && pool_selection.is_none();
     if is_example && let Some(run) = &existing {
         let (start, end) = market_data::infosys_bounds();
-        if run.symbol.as_deref() != Some("INFY")
+        if run.stock_pool.is_some()
+            || run.symbol.as_deref() != Some("INFY")
             || run.revision.as_deref() != Some(market_data::REVISION)
             || run.start_time != start
             || run.end_time != end
@@ -504,7 +658,18 @@ async fn create(
             return Err(active_mismatch());
         }
     }
-    let input = resolve_input(&mut transaction, selection).await?;
+    let pool_inputs = if let Some(selection) = pool_selection {
+        resolve_pool_inputs(&mut transaction, selection).await?
+    } else {
+        Vec::new()
+    };
+    let single_input;
+    let input = if let Some((first, _)) = pool_inputs.first() {
+        first
+    } else {
+        single_input = resolve_input(&mut transaction, selection).await?;
+        &single_input
+    };
     let total_steps = i16::try_from(
         input
             .windows
@@ -520,6 +685,27 @@ async fn create(
         )
     })?;
 
+    let calendar_id = if pool_inputs.is_empty() {
+        input.calendar_id.as_deref()
+    } else {
+        Some(input.pool_calendar())
+    };
+    let mut pins = Vec::new();
+    for (stock, revision) in &pool_inputs {
+        let rows = market_data::read_candles(
+            &mut transaction,
+            stock.revision_id,
+            stock.series_id,
+            stock.start,
+            stock.end,
+        )
+        .await
+        .map_err(database_error)?;
+        let pin = pin_stock(stock, revision.clone(), &rows).map_err(internal_error)?;
+        validate_stock_candles(rows, stock, config)?;
+        pins.push(pin);
+    }
+
     let id = if let Some(run) = existing {
         if run.strategy != STRATEGY
             || config != run.config()
@@ -527,7 +713,11 @@ async fn create(
             || input.series_id != run.series_id
             || input.start != run.start_time
             || input.end != run.end_time
-            || input.calendar_id != run.calendar_id
+            || calendar_id != run.calendar_id.as_deref()
+            || run
+                .stock_pool
+                .as_ref()
+                .map_or(!pins.is_empty(), |pool| pool.0 != pins)
             || run
                 .session_windows
                 .as_ref()
@@ -537,51 +727,51 @@ async fn create(
         }
         run.id
     } else {
-        let rows = market_data::read_candles(
-            &mut transaction,
-            input.revision_id,
-            input.series_id,
-            input.start,
-            input.end,
-        )
-        .await
-        .map_err(database_error)?;
-        if rows.is_empty() {
-            return Err(if is_example {
-                snapshot_missing()
-            } else {
-                api_error(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "This revision has no candles in the selected range. Choose another range or revision",
-                )
-            });
-        }
-        let fingerprint = candle_fingerprint(
-            &rows,
-            &input.symbol,
-            input.price_scale,
-            input.start,
-            input.end,
-            input
-                .calendar_id
-                .as_deref()
-                .map(|calendar| (calendar, input.windows.as_slice())),
-        );
-        let observed_count = i16::try_from(rows.len()).map_err(internal_error)?;
-        replay_candles(rows, input.price_scale)
-            .and_then(|candles| validate_schedule(&candles, &input.windows, config))
-            .map_err(|error| {
-                api_error(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    format!("{error}. Choose another snapshot revision or session"),
-                )
-            })?;
+        let (fingerprint, observed_count, engine_version) = if let Some(primary) = pins.first() {
+            (
+                pool_fingerprint(&pins).map_err(internal_error)?,
+                primary.coverage.observed_count,
+                STOCK_POOL_ENGINE_VERSION,
+            )
+        } else {
+            let rows = market_data::read_candles(
+                &mut transaction,
+                input.revision_id,
+                input.series_id,
+                input.start,
+                input.end,
+            )
+            .await
+            .map_err(database_error)?;
+            if rows.is_empty() && is_example {
+                return Err(snapshot_missing());
+            }
+            let fingerprint = candle_fingerprint(
+                &rows,
+                &input.symbol,
+                input.price_scale,
+                input.start,
+                input.end,
+                calendar_id.map(|calendar| (calendar, input.windows.as_slice())),
+            );
+            let observed_count = i16::try_from(rows.len()).map_err(internal_error)?;
+            validate_stock_candles(rows, input, config)?;
+            (
+                fingerprint,
+                observed_count,
+                if calendar_id.is_some() {
+                    SCHEDULED_ENGINE_VERSION
+                } else {
+                    ENGINE_VERSION
+                },
+            )
+        };
         sqlx::query_scalar::<_, i64>(
             "INSERT INTO replay_runs (
                 snapshot_revision_id, series_id, start_time, end_time, strategy,
                 fast_period, slow_period, initial_cash_paise, charge_paise, slippage_paise, total_steps,
-                engine_version, candle_fingerprint, calendar_id, session_windows, observed_count
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                engine_version, candle_fingerprint, calendar_id, session_windows, observed_count, stock_pool
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
              RETURNING id",
         )
         .bind(input.revision_id)
@@ -595,17 +785,45 @@ async fn create(
         .bind(i64::try_from(CHARGES_PAISE).map_err(internal_error)?)
         .bind(i64::try_from(SLIPPAGE_PAISE).map_err(internal_error)?)
         .bind(total_steps)
-        .bind(if input.calendar_id.is_some() { SCHEDULED_ENGINE_VERSION } else { ENGINE_VERSION })
+        .bind(engine_version)
         .bind(fingerprint.as_slice())
-        .bind(input.calendar_id.as_deref())
-        .bind(input.calendar_id.as_ref().map(|_| SqlJson(&input.windows)))
-        .bind(input.calendar_id.as_ref().map(|_| observed_count))
+        .bind(calendar_id)
+        .bind(calendar_id.map(|_| SqlJson(&input.windows)))
+        .bind(calendar_id.map(|_| observed_count))
+        .bind((!pins.is_empty()).then_some(SqlJson(&pins)))
         .fetch_one(&mut *transaction)
         .await
         .map_err(database_error)?
     };
     transaction.commit().await.map_err(database_error)?;
     view(&pool, load_run(&pool, id).await?).await
+}
+
+fn validate_stock_candles(
+    rows: Vec<StoredCandle>,
+    input: &ReplayInput,
+    config: ReplayConfig,
+) -> Result<(), ApiError> {
+    if rows.is_empty() {
+        return Err(api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "The {} revision has no candles in the selected range. Choose another range or revision",
+                input.symbol
+            ),
+        ));
+    }
+    replay_candles(rows, input.price_scale)
+        .and_then(|candles| validate_schedule(&candles, &input.windows, config))
+        .map_err(|error| {
+            api_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!(
+                    "{}: {error}. Choose another snapshot revision or session",
+                    input.symbol
+                ),
+            )
+        })
 }
 
 async fn read(State(pool): State<PgPool>, Path(id): Path<i64>) -> Result<Json<RunView>, ApiError> {
@@ -874,7 +1092,7 @@ async fn execute_command(command: WorkerCommand) -> anyhow::Result<WorkerResult>
         Ok(candles) => candles,
         Err(issue) => return Ok(WorkerResult::Blocked { issue }),
     };
-    let frames = match compute_frames(&run, candles.rows) {
+    let frames = match compute_frames(&run, candles.data) {
         Ok(frames) => frames,
         Err(error) => {
             eprintln!("Could not compute saved replay {}: {error:#}", run.id);
@@ -934,8 +1152,13 @@ async fn resume_issue(
 }
 
 struct VerifiedCandles {
-    rows: Vec<StoredCandle>,
+    data: ReplayData,
     fingerprint: [u8; 32],
+}
+
+enum ReplayData {
+    Single(Vec<StoredCandle>),
+    Pool(Vec<(InstrumentId, Vec<ReplayCandle>)>),
 }
 
 async fn verify_candles(
@@ -944,6 +1167,9 @@ async fn verify_candles(
 ) -> sqlx::Result<Result<VerifiedCandles, ResumeIssue>> {
     if let Some(issue) = run.metadata_issue() {
         return Ok(Err(issue));
+    }
+    if let Some(pool) = &run.stock_pool {
+        return verify_stock_pool(connection, run, &pool.0).await;
     }
     let (Some(symbol), Some(price_scale)) = (&run.symbol, run.price_scale) else {
         return Ok(Err(ResumeIssue::UnavailableCandles));
@@ -981,7 +1207,90 @@ async fn verify_candles(
     {
         return Ok(Err(ResumeIssue::ChangedCandles));
     }
-    Ok(Ok(VerifiedCandles { rows, fingerprint }))
+    Ok(Ok(VerifiedCandles {
+        data: ReplayData::Single(rows),
+        fingerprint,
+    }))
+}
+
+async fn verify_stock_pool(
+    connection: &mut PgConnection,
+    run: &Run,
+    stocks: &[PinnedStock],
+) -> sqlx::Result<Result<VerifiedCandles, ResumeIssue>> {
+    let invalid_data =
+        |error| sqlx::Error::Protocol(format!("Could not verify stock pool: {error}"));
+    let fingerprint = pool_fingerprint(stocks).map_err(invalid_data)?;
+    if run.candle_fingerprint.as_deref() != Some(fingerprint.as_slice()) {
+        return Ok(Err(ResumeIssue::ChangedCandles));
+    }
+    let session_date = run
+        .start_time
+        .with_timezone(&INDIA_OFFSET)
+        .date_naive()
+        .to_string();
+    let end_session_date = run
+        .end_time
+        .with_timezone(&INDIA_OFFSET)
+        .date_naive()
+        .to_string();
+    let mut data = Vec::with_capacity(stocks.len());
+    for stock in stocks {
+        let input = match resolve_input(
+            connection,
+            Some(Selection {
+                symbol: stock.coverage.symbol.clone(),
+                revision: stock.coverage.revision.clone(),
+                session_date: session_date.clone(),
+                end_session_date: Some(end_session_date.clone()),
+            }),
+        )
+        .await
+        {
+            Ok(input) => input,
+            Err((status, _)) if status.is_server_error() => {
+                return Err(sqlx::Error::Protocol(format!(
+                    "Could not resolve pinned stock: {status}"
+                )));
+            }
+            Err(_) => return Ok(Err(ResumeIssue::UnavailableCandles)),
+        };
+        if Some(input.pool_calendar()) != run.calendar_id.as_deref()
+            || run
+                .session_windows
+                .as_ref()
+                .is_none_or(|windows| input.windows != windows.0)
+        {
+            return Ok(Err(ResumeIssue::ChangedCandles));
+        }
+        let rows = market_data::read_candles(
+            connection,
+            input.revision_id,
+            input.series_id,
+            input.start,
+            input.end,
+        )
+        .await?;
+        if rows.is_empty() {
+            return Ok(Err(ResumeIssue::UnavailableCandles));
+        }
+        let pin =
+            pin_stock(&input, stock.coverage.revision.clone(), &rows).map_err(invalid_data)?;
+        if pin != *stock {
+            return Ok(Err(ResumeIssue::ChangedCandles));
+        }
+        let (Ok(instrument), Ok(candles)) = (
+            equity_id(&input.symbol),
+            replay_candles(rows, input.price_scale),
+        ) else {
+            return Ok(Err(ResumeIssue::IncompatibleCandles));
+        };
+        data.push((instrument, candles));
+    }
+    Ok(Ok(VerifiedCandles {
+        data: ReplayData::Pool(data),
+        fingerprint,
+    }))
 }
 
 fn candle_fingerprint(
@@ -1026,7 +1335,30 @@ fn candle_fingerprint(
     hash.finalize().into()
 }
 
-fn compute_frames(run: &Run, rows: Vec<StoredCandle>) -> anyhow::Result<Vec<ReplayFrame>> {
+fn compute_frames(run: &Run, data: ReplayData) -> anyhow::Result<Vec<ReplayFrame>> {
+    let frames = match data {
+        ReplayData::Pool(stocks) => {
+            let windows = &run
+                .session_windows
+                .as_ref()
+                .context("Missing stock pool schedule")?
+                .0;
+            let stocks: Vec<_> = stocks
+                .iter()
+                .map(|(instrument, candles)| (*instrument, candles.as_slice()))
+                .collect();
+            run_stock_pool(&stocks, windows, run.config())?
+        }
+        ReplayData::Single(rows) => compute_single_frames(run, rows)?,
+    };
+    ensure!(
+        frames.len() == usize::try_from(run.total_steps)?,
+        "Replay frame count mismatch"
+    );
+    Ok(frames)
+}
+
+fn compute_single_frames(run: &Run, rows: Vec<StoredCandle>) -> anyhow::Result<Vec<ReplayFrame>> {
     let price_scale = run
         .price_scale
         .context("Saved candle price scale unavailable")?;
@@ -1036,8 +1368,8 @@ fn compute_frames(run: &Run, rows: Vec<StoredCandle>) -> anyhow::Result<Vec<Repl
         .as_deref()
         .context("Saved candle symbol unavailable")?;
     let instrument = equity_id(symbol)?;
-    let frames = if let Some(windows) = &run.session_windows {
-        run_scheduled_replay(instrument, &candles, &windows.0, run.config())?
+    if let Some(windows) = &run.session_windows {
+        run_scheduled_replay(instrument, &candles, &windows.0, run.config())
     } else {
         run_replay(
             instrument,
@@ -1045,13 +1377,8 @@ fn compute_frames(run: &Run, rows: Vec<StoredCandle>) -> anyhow::Result<Vec<Repl
             run.start_time.timestamp(),
             run.end_time.timestamp(),
             run.config(),
-        )?
-    };
-    ensure!(
-        frames.len() == usize::try_from(run.total_steps)?,
-        "Replay frame count mismatch"
-    );
-    Ok(frames)
+        )
+    }
 }
 
 fn equity_id(symbol: &str) -> anyhow::Result<InstrumentId> {

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { marketDateRange } from './market-data'
-  import { summarizeReplay, type ReplayResult, type ReplaySummary, type TradeCounts } from './replay-comparison'
+  import { stockPoolLabel, summarizeReplay, type ReplayResult, type ReplaySummary, type TradeCounts } from './replay-comparison'
 
   let { onSignedOut }: { onSignedOut?: () => void } = $props()
 
@@ -22,8 +22,8 @@
   let canCompare = $derived(firstId !== undefined && secondId !== undefined && firstId !== secondId)
   let scopeDifference = $derived(results.length === 2
     ? [
-        results[0].run.symbol !== results[1].run.symbol ? 'stock pools' : '',
-        results[0].run.revision !== results[1].run.revision ? 'snapshot revisions' : '',
+        stockPoolLabel(results[0].run) !== stockPoolLabel(results[1].run) ? 'stock pools' : '',
+        revisionLabel(results[0].run) !== revisionLabel(results[1].run) ? 'snapshot revisions' : '',
         results[0].run.startTime !== results[1].run.startTime ||
         results[0].run.endTime !== results[1].run.endTime ||
         results[0].run.sessionDate !== results[1].run.sessionDate ||
@@ -35,12 +35,14 @@
     : '')
   let settings = $derived([
     { label: 'Strategy version', values: results.map(({ run }) => run.strategy) },
-    { label: 'Stock pool', values: results.map(({ run }) => run.symbol ?? 'Unavailable') },
-    { label: 'Snapshot revision', values: results.map(({ run }) => run.revision) },
+    { label: 'Stock pool', values: results.map(({ run }) => stockPoolLabel(run)) },
+    { label: 'Snapshot revision', values: results.map(({ run }) => revisionLabel(run)) },
     { label: 'Market range', values: results.map(({ run }) => marketDateRange(run.sessionDate, run.endSessionDate)) },
     { label: 'Candle interval', values: results.map(({ run }) => run.interval ?? 'Unavailable') },
     { label: 'Trading calendar', values: results.map(({ run }) => run.calendarId ?? 'Regular session') },
-    { label: 'Candle coverage', values: results.map(({ run }) => `${run.observedCount ?? run.frames.filter(({ candle }) => candle).length} of ${run.totalSteps}`) },
+    { label: 'Candle coverage', values: results.map(({ run }) => run.stockPool?.map((stock) =>
+      `${stock.symbol} ${stock.observedCount} of ${run.totalSteps}`).join(' · ')
+      ?? `${run.observedCount ?? run.frames.filter(({ candle }) => candle).length} of ${run.totalSteps}`) },
     { label: 'Fast average', values: results.map(({ run }) => `${run.config.fastPeriod} candles`) },
     { label: 'Slow average', values: results.map(({ run }) => `${run.config.slowPeriod} candles`) },
     { label: 'Starting cash', values: results.map(({ run }) => inr(run.initialCashPaise)) },
@@ -83,8 +85,12 @@
     return `${counts.wins} of ${counts.closed} (${winRate})`
   }
 
+  function revisionLabel(run: ReplaySummary) {
+    return run.stockPool?.map(({ symbol, revision }) => `${symbol} ${revision}`).join(' · ') ?? run.revision
+  }
+
   function optionLabel(run: ReplaySummary) {
-    return `Run #${run.id} · ${run.symbol ?? 'Unknown stock'} · ${marketDateRange(run.sessionDate, run.endSessionDate)} · ${run.config.fastPeriod}/${run.config.slowPeriod} candles`
+    return `Run #${run.id} · ${stockPoolLabel(run)} · ${marketDateRange(run.sessionDate, run.endSessionDate)} · ${run.config.fastPeriod}/${run.config.slowPeriod} candles`
   }
 
   async function read<T>(path: string, signal: AbortSignal): Promise<T> {

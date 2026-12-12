@@ -439,6 +439,188 @@ async fn saved_replay_waits_for_the_first_observed_open_across_a_weekend(
     Ok(())
 }
 
+#[sqlx::test]
+#[ignore = "requires DATABASE_URL for a disposable TimescaleDB instance"]
+async fn stock_pool_reopens_with_each_pinned_revision_and_matches_uninterrupted_finish(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let (app, client, base, _) = start_app(&pool).await?;
+    let upload_url = format!(
+        "{}/market-data/snapshots",
+        base.trim_end_matches("/replays")
+    );
+    let candle = |iso: &str, open: i64, close: i64| {
+        let time = chrono::DateTime::parse_from_rfc3339(iso)
+            .unwrap()
+            .timestamp();
+        json!({"time": time, "open": open, "close": close, "high": open.max(close),
+               "low": open.min(close), "volume": 100})
+    };
+    let mut stocks = Vec::new();
+    for (symbol, prices, opening, marks) in [
+        ("TCS", [4900, 4800, 5000], "09:15", [5000, 5300]),
+        ("INFY", [4800, 4700, 4900], "09:16", [6500, 6200]),
+    ] {
+        let upload: Value = client
+            .post(&upload_url)
+            .json(&json!({
+                "symbol": symbol, "venue": "NSE", "interval": "1m", "source": "pool-fixture",
+                "adjustmentPolicy": "raw", "sessionKind": "regular",
+                "instrument": {"tickSize": 0.05, "lotSize": 1},
+                "sessions": [
+                    {"sessionDate": "2026-11-27", "candles": [
+                        candle("2026-11-27T15:27:00+05:30", prices[0], prices[0]),
+                        candle("2026-11-27T15:28:00+05:30", prices[0], prices[1]),
+                        candle("2026-11-27T15:29:00+05:30", prices[1], prices[2])
+                    ]},
+                    {"sessionDate": "2026-11-30", "candles": [
+                        candle(&format!("2026-11-30T{opening}:00+05:30"), marks[0], marks[1])
+                    ]}
+                ]
+            }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        stocks.push(json!({"symbol": symbol, "revision": upload["revision"]}));
+    }
+    let payload = json!({"fastPeriod": 1, "slowPeriod": 2, "pool": {
+        "sessionDate": "2026-11-27", "endSessionDate": "2026-11-30", "stocks": stocks
+    }});
+    let response = client.post(&base).json(&payload).send().await?;
+    let status = response.status();
+    let started: Value = response.json().await?;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    assert_eq!(started["totalSteps"], 750);
+    for i in 0..2 {
+        assert_eq!(started["stockPool"][i]["symbol"], stocks[i]["symbol"]);
+        assert_eq!(started["stockPool"][i]["revision"], stocks[i]["revision"]);
+        assert_eq!(started["stockPool"][i]["observedCount"], 4);
+    }
+    let id = started["id"].as_i64().context("missing run ID")?;
+    let first: Value = client
+        .post(format!("{base}/{id}/advance"))
+        .json(&json!({"action": "step", "expectedCursor": 0}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(first["cursor"], 1);
+
+    let change_second_stock = |operator| {
+        format!(
+            "UPDATE historical_candles candle SET volume = volume {operator} 1
+         FROM snapshot_revisions revision
+         WHERE candle.snapshot_revision_id = revision.id
+           AND revision.content_hash = decode($1, 'hex')
+           AND candle.starts_at = '2026-11-30 03:46:00+00'"
+        )
+    };
+    let second_revision = stocks[1]["revision"]
+        .as_str()
+        .context("missing second revision")?;
+    let changed = sqlx::query(&change_second_stock('+'))
+        .bind(second_revision)
+        .execute(&pool)
+        .await?;
+    assert_eq!(changed.rows_affected(), 1);
+    let blocked: Value = client
+        .get(format!("{base}/{id}"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(blocked["frames"], first["frames"]);
+    assert!(
+        blocked["resumeIssue"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("changed")
+    );
+    let refused = client
+        .post(format!("{base}/{id}/advance"))
+        .json(&json!({"action": "finish", "expectedCursor": 1}))
+        .send()
+        .await?;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    sqlx::query(&change_second_stock('-'))
+        .bind(second_revision)
+        .execute(&pool)
+        .await?;
+
+    drop(app);
+    let (_app, client, base, _) = start_app(&pool).await?;
+    let reopened: Value = client
+        .get(format!("{base}/{id}"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(reopened, first);
+    let finished: Value = client
+        .post(format!("{base}/{id}/advance"))
+        .json(&json!({"action": "finish", "expectedCursor": 1}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(finished["frames"][0], first["frames"][0]);
+    assert_eq!(finished["frames"][374]["spendableCashPaise"], 10_000);
+    assert_eq!(
+        finished["frames"][375]["stockPool"]["stocks"][0]["shares"],
+        1
+    );
+    assert!(
+        finished["frames"][375]["stockPool"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["symbol"] == "INFY" && event["type"] == "openingMissed")
+    );
+    assert!(
+        finished["frames"][376]["stockPool"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["symbol"] == "INFY" && event["status"] == "insufficientCash")
+    );
+    assert!(
+        finished["frames"][749]["stockPool"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["symbol"] == "TCS"
+                && event["cutoff"] == true
+                && event["pricePaise"] == 530_000)
+    );
+    assert_eq!(finished["equityPaise"], 1_030_000);
+
+    let second: Value = client
+        .post(&base)
+        .json(&payload)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let second_id = second["id"].as_i64().context("missing next run ID")?;
+    let uninterrupted: Value = client
+        .post(format!("{base}/{second_id}/advance"))
+        .json(&json!({"action": "finish", "expectedCursor": 0}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(uninterrupted["frames"], finished["frames"]);
+    Ok(())
+}
+
 async fn start_app(
     pool: &PgPool,
 ) -> anyhow::Result<(tokio::process::Child, Client, String, Value)> {

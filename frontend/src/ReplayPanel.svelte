@@ -3,7 +3,7 @@
   import CandleChart, { type CandleMarker } from './CandleChart.svelte'
   import EquityChart from './EquityChart.svelte'
   import ReplayPresets from './ReplayPresets.svelte'
-  import { exampleQuery, loadSnapshot, loadWorkspaceExample, replaySelectionIssue, marketDate, marketDateRange, marketDateTime, marketTime, SECONDS_PER_MINUTE, type Candle, type Snapshot, type SnapshotState, type WorkspaceExample } from './market-data'
+  import { exampleQuery, loadSnapshot, loadWorkspaceExample, replaySelectionIssue, marketDate, marketDateRange, marketDateTime, marketTime, SECONDS_PER_MINUTE, type Candle, type Snapshot, type SnapshotCatalogEntry, type SnapshotState, type WorkspaceExample } from './market-data'
 
   import { summarizeReplay, type ReplayResult, type TradeCounts } from './replay-comparison'
   import { validateLookbacks } from './replay-settings'
@@ -24,17 +24,23 @@
     | { type: 'intent'; orderId: string; side: Side; status: keyof typeof intentLabels }
     | { type: 'openingMissed'; orderId: string; scheduledOpenTime: number }
     | { type: 'fill'; orderId: string; side: Side; shares: number; pricePaise: number; chargesPaise: number; slippagePaise: number; executionCandleTime: number; cutoff: boolean }
+  type ReplayCandle = { time: number; openPaise: number; highPaise: number; lowPaise: number; closePaise: number; volume: number }
+  type StockSelection = { symbol: string; revision: string }
   type ReplayFrame = {
     time: number
-    candle: { time: number; openPaise: number; highPaise: number; lowPaise: number; closePaise: number; volume: number } | null
+    candle: ReplayCandle | null
     events: ReplayEvent[]
     cashPaise: number
     spendableCashPaise: number
     shares: number
     equityPaise: number
+    stockPool?: {
+      stocks: { symbol: string; candle: ReplayCandle | null; shares: number }[]
+      events: (ReplayEvent & { symbol: string })[]
+    }
   }
   type Replay = Omit<ReplayResult, 'frames'> & { frames: ReplayFrame[] }
-  type Record = { key: string; time: number; event: ReplayEvent }
+  type Record = { key: string; time: number; event: ReplayEvent; symbol?: string }
 
   let {
     mode = 'inspector',
@@ -72,6 +78,7 @@
   let replay = $state.raw<Replay>()
   let cursor = $state(0)
   let selectedKey = $state('')
+  let chartStock = $state('')
   let timeframe = $state<number>(SECONDS_PER_MINUTE)
   let speed = $state(1)
   let fastPeriod = $state<number | undefined>(2)
@@ -93,9 +100,14 @@
   let scheduledTimes = $derived(replay?.calendarId
     ? [...new Set(frames.map(({ time }) => bucket(time - SECONDS_PER_MINUTE, timeframe, startTime)))]
     : undefined)
-  let replayGaps = $derived.by(() => {
+  let chartFrames = $derived(replay?.stockPool ? frames.map((frame) => ({
+    ...frame, candle: candleForStock(frame, chartStock),
+  })) : frames)
+  let replayGaps = $derived(gapsFor(chartFrames))
+
+  function gapsFor(input: { time: number; candle: ReplayCandle | null }[]) {
     const gaps: Snapshot['gaps'] = []
-    for (const { time, candle } of frames) {
+    for (const { time, candle } of input) {
       if (candle) continue
       const missing = time - SECONDS_PER_MINUTE
       const prior = gaps.at(-1)
@@ -105,16 +117,22 @@
       } else gaps.push({ first: missing, last: missing, count: 1 })
     }
     return gaps
-  })
-  let records = $derived(frames.flatMap((frame) => frame.events.map((event, index) => ({
+  }
+
+  function candleForStock(frame: ReplayFrame, symbol?: string) {
+    return frame.stockPool ? frame.stockPool.stocks.find((stock) => stock.symbol === symbol)?.candle ?? null : frame.candle
+  }
+
+  let records = $derived(frames.flatMap((frame) => (frame.stockPool?.events ?? frame.events).map((event, index): Record => ({
     key: `${frame.time}-${index}`, time: frame.time, event,
+    symbol: 'symbol' in event ? event.symbol : undefined,
   }))))
   let selected = $derived(records.find((record) => record.key === selectedKey) ?? records.at(-1))
   let startTime = $derived(replay ? Date.parse(replay.startTime ?? `${replay.sessionDate}T09:15:00+05:30`) / 1000 : 0)
   let endTime = $derived(replay?.endTime ? Date.parse(replay.endTime) / 1000
     : startTime + (replay?.totalSteps ?? 0) * SECONDS_PER_MINUTE)
-  let replayTitle = $derived(replay?.symbol ? `${replay.symbol === 'INFY' ? 'Infosys' : replay.symbol} replay` : 'Saved replay')
-  let candles = $derived(aggregate(frames, timeframe, startTime))
+  let replayTitle = $derived(replay?.stockPool ? `${replay.stockPool.map(({ symbol }) => symbol).join(', ')} replay` : replay?.symbol ? `${replay.symbol === 'INFY' ? 'Infosys' : replay.symbol} replay` : 'Saved replay')
+  let candles = $derived(aggregate(chartFrames, timeframe, startTime))
   let lastCandle = $derived(candles.at(-1))
   let fromTime = $derived(bucket(startTime, timeframe, startTime))
   let throughTime = $derived(currentFrame ? bucket(currentFrame.time - SECONDS_PER_MINUTE, timeframe, startTime) : undefined)
@@ -124,22 +142,23 @@
       currentFrame.time < Math.min(lastCandle.time + timeframe, endTime)
     )))
   let equity = $derived(currentFrame?.equityPaise ?? replay?.initialCashPaise ?? 0)
-  let markers = $derived(chartMarkers(records, selected?.key, timeframe, startTime))
+  let markers = $derived(chartMarkers(records.filter(({ symbol }) => !symbol || symbol === chartStock), selected?.key, timeframe, startTime))
   let canCommit = $derived(Boolean(replay && !replay.resumeIssue && replay.cursor < replay.totalSteps))
   let canAdvance = $derived(Boolean(replay && (cursor < replay.cursor || canCommit)))
   let end = $derived(Boolean(replay?.status === 'completed' && cursor === replay.cursor))
   let savedPerformance = $derived(replay?.status === 'completed' ? summarizeReplay(replay) : undefined)
-  let closingFrames = $derived(frames.filter(({ candle }) => candle !== null))
+  let closingFrames = $derived(frames.filter((frame) => frame.candle || frame.stockPool?.stocks.some(({ candle }) => candle)))
   let fills = $derived(records.filter(({ event }) => event.type === 'fill').length)
   let selectedFrame = $derived(frames.find((frame) => frame.time === selected?.time))
+  let selectedCandle = $derived(selectedFrame && candleForStock(selectedFrame, selected?.symbol))
   let selectedOrderId = $derived(selected && 'orderId' in selected.event
     ? selected.event.orderId : undefined)
   let orderTrace = $derived(selectedOrderId ? records.filter(({ event }) =>
     'orderId' in event && event.orderId === selectedOrderId) : [])
   let originatingOrder = $derived(orderTrace.find(({ event }) =>
     event.type === 'intent' && event.status !== 'submitted' && event.status !== 'liquidatingAtCutoff'))
-  let originatingSignal = $derived(originatingOrder && records.find(({ event, time }) =>
-    event.type === 'signal' && time === originatingOrder?.time))
+  let originatingSignal = $derived(originatingOrder && records.find(({ event, time, symbol }) =>
+    event.type === 'signal' && time === originatingOrder?.time && symbol === originatingOrder?.symbol))
   let validPeriods = $derived(validateLookbacks(fastPeriod, slowPeriod))
 
   let coverage = $state<SnapshotState>({ kind: 'loading' })
@@ -158,6 +177,73 @@
       : chosenSessions.length === 1 ? replaySelectionIssue(chosenSessions[0])
       : observedCount === 0 ? 'This range has no candles. Choose another range or revision.' : ''
   )
+  let catalog = $state.raw<SnapshotCatalogEntry[]>([])
+  let catalogFailure = $state('')
+  let additional = $state.raw<StockSelection[]>([])
+  let nextRevision = $state('')
+  let additionalCoverage = $state.raw<{ stock: StockSelection; observedCount?: number; error?: string }[]>([])
+  let poolReady = $derived(additional.length === additionalCoverage.length
+    && additional.every((stock, index) => additionalCoverage[index]?.stock === stock && !additionalCoverage[index].error))
+  let availableStocks = $derived(catalog.filter((entry) =>
+    entry.symbol !== selectedSnapshot?.symbol
+    && !additional.some(({ symbol }) => entry.symbol === symbol)
+    && chosenSessions.every(({ sessionDate }) => entry.sessionDates?.includes(sessionDate)
+      ?? (sessionDate >= entry.firstDate && sessionDate <= entry.lastDate))
+  ))
+
+  async function loadCatalog(signal: AbortSignal) {
+    try {
+      const response = await fetch('/api/market-data/snapshots', { signal, cache: 'no-store' })
+      if (response.status === 401) onSignedOut?.()
+      if (!response.ok) throw new Error('The snapshot catalog is unavailable.')
+      const entries: SnapshotCatalogEntry[] = await response.json()
+      if (!signal.aborted) catalog = entries
+    } catch {
+      if (!signal.aborted) catalogFailure = 'The snapshot catalog is unavailable.'
+    }
+  }
+
+  async function checkStock(
+    signal: AbortSignal, stock: StockSelection, sessions: Snapshot[], calendarId?: string,
+  ) {
+    try {
+      const states = await Promise.all(sessions.map(({ sessionDate }) => loadSnapshot(signal, stock.revision, sessionDate)))
+      let observedCount = 0
+      for (const [index, state] of states.entries()) {
+        if (state.kind === 'signed-out') onSignedOut?.()
+        if (state.kind !== 'ready') return { stock, error: 'Choose a revision covering the selected sessions.' }
+        const snapshot = state.snapshot
+        if (snapshot.symbol !== stock.symbol || snapshot.currency !== 'INR'
+          || snapshot.range?.calendarId !== calendarId || snapshot.expectedCount !== sessions[index].expectedCount) {
+          return { stock, error: 'Choose a revision with the same NSE trading calendar.' }
+        }
+        observedCount += snapshot.observedCount
+      }
+      return observedCount ? { stock, observedCount } : { stock, error: 'This revision has no candles in the selected range.' }
+    } catch {
+      return { stock, error: 'The snapshot coverage could not load.' }
+    }
+  }
+
+  $effect(() => {
+    const primary = selectedSnapshot
+    const sessions = chosenSessions
+    const stocks = additional
+    additionalCoverage = []
+    if (!primary || !sessions.length || !stocks.length) return
+    const controller = new AbortController()
+    void Promise.all(stocks.map((stock) => checkStock(controller.signal, stock, sessions, primary.range?.calendarId)))
+      .then((checked) => { if (!controller.signal.aborted) additionalCoverage = checked })
+    return () => controller.abort()
+  })
+
+  function addStock() {
+    const entry = availableStocks.find(({ revision }) => revision === nextRevision)
+    if (!entry) return
+    additional = [...additional, { symbol: entry.symbol, revision: entry.revision }]
+    nextRevision = ''
+  }
+
   let setupSelection = $derived.by(() => {
     if (hasDraftSelection) return { revision: draftRevision, sessionDate: draftDate, symbol: draftSymbol }
     if (exactRun) return replay && { revision: replay.revision, sessionDate: replay.sessionDate, symbol: replay.symbol }
@@ -293,6 +379,8 @@
       closeStream()
       fastPeriod = next.config.fastPeriod
       slowPeriod = next.config.slowPeriod
+      chartStock = next.stockPool?.[0].symbol ?? ''
+      if (mode === 'setup') additional = hasDraftSelection ? [] : next.stockPool?.slice(1) ?? []
     }
     const followProgress = follow || cursor === replay?.cursor
     replay = next
@@ -365,13 +453,16 @@
   }
 
   function start() {
-    if (!validPeriods || !selectedSnapshot || selectionIssue) return
+    if (!validPeriods || !selectedSnapshot || selectionIssue || !poolReady) return
     const { symbol, revision } = selectedSnapshot
-    const selection = { symbol, revision, sessionDate: firstSession, endSessionDate: lastSession }
+    const dates = { sessionDate: firstSession, endSessionDate: lastSession }
+    const inputs = additional.length
+      ? { pool: { ...dates, stocks: [{ symbol, revision }, ...additional] } }
+      : { selection: { ...dates, symbol, revision } }
     return query('start', '/api/replays', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...validPeriods, selection }),
+      body: JSON.stringify({ ...validPeriods, ...inputs }),
     })
   }
 
@@ -533,7 +624,10 @@
 
   onMount(() => {
     const controller = new AbortController()
-    if (mode === 'setup') void readExample(controller.signal)
+    if (mode === 'setup') {
+      void readExample(controller.signal)
+      void loadCatalog(controller.signal)
+    }
     if (mode === 'inspector' || exactRun) void load()
     else {
       useDraftPeriods()
@@ -617,6 +711,37 @@
                 {@render gapList(chosenSessions.flatMap(({ gaps }) => gaps))}
               {/if}
               {#if selectionIssue}<p class="warning" role="status">{selectionIssue}</p>{/if}
+              {#each additional as stock, index (stock.symbol)}
+                {@const checked = additionalCoverage[index]}
+                <div class="pool-stock">
+                  <div>
+                    <strong>{stock.symbol}</strong> · <code title={stock.revision}>{stock.revision.slice(0, 12)}</code>
+                    {#if checked?.error}
+                      <p class="warning" role="status">{checked.error}</p>
+                    {:else if checked?.observedCount !== undefined}
+                      <p class="muted">{checked.observedCount} of {expectedCount} one-minute candles · {expectedCount - checked.observedCount} missing</p>
+                    {:else}
+                      <p class="muted" role="status">Checking candle coverage…</p>
+                    {/if}
+                  </div>
+                  <button type="button" class="secondary" aria-label={`Remove ${stock.symbol}`} onclick={() => additional = additional.filter((entry) => entry !== stock)}>Remove</button>
+                </div>
+              {/each}
+              {#if availableStocks.length}
+                <div class="pool-stock">
+                  <label>Additional stock snapshot
+                    <select bind:value={nextRevision}>
+                      <option value="">Choose a revision</option>
+                      {#each availableStocks as stock (stock.revision)}
+                        <option value={stock.revision}>{stock.symbol} · {stock.source} · {stock.adjustmentPolicy} · {stock.revision.slice(0, 12)}</option>
+                      {/each}
+                    </select>
+                  </label>
+                  <button type="button" class="secondary" disabled={!nextRevision} onclick={addStock}>Add stock</button>
+                </div>
+              {:else if catalogFailure}
+                <p class="warning" role="status">{catalogFailure}</p>
+              {/if}
             {:else}
               <p class="muted" role="status">{coverage.kind === 'unavailable' ? coverage.reason : coverage.kind === 'loading' ? 'Checking candle coverage…' : 'Candle coverage is unavailable. Open Market Data to choose a snapshot.'}</p>
             {/if}
@@ -644,10 +769,10 @@
         <div class="setup-content">
           <dl class="settings-metrics" aria-live="polite">
             <div><dt>Moving averages</dt><dd>{fastPeriod ?? '—'} / {slowPeriod ?? '—'} candles</dd></div>
-            <div><dt>Stock pool</dt><dd>{selectedSnapshot ? `${selectedSnapshot.symbol} · ${selectedSnapshot.venue}` : 'Unavailable'}</dd></div>
+            <div><dt>Stock pool</dt><dd>{selectedSnapshot ? `${[selectedSnapshot.symbol, ...additional.map(({ symbol }) => symbol)].join(', ')} · ${selectedSnapshot.venue}` : 'Unavailable'}</dd></div>
             <div><dt>Market range</dt><dd>{selectedSnapshot ? marketDateRange(firstSession, lastSession) : 'Unavailable'}</dd></div>
-            <div><dt>Candle series</dt><dd>{selectedSnapshot ? `${selectedSnapshot.interval} · ${selectedSnapshot.source} · ${selectedSnapshot.adjustmentPolicy}` : 'Unavailable'}</dd></div>
-            <div><dt>Snapshot revision</dt><dd>{#if selectedSnapshot}<code title={selectedSnapshot.revision}>{selectedSnapshot.revision.slice(0, 12)}</code>{:else}Unavailable{/if}</dd></div>
+            <div><dt>{additional.length ? 'First stock series' : 'Candle series'}</dt><dd>{selectedSnapshot ? `${selectedSnapshot.interval} · ${selectedSnapshot.source} · ${selectedSnapshot.adjustmentPolicy}` : 'Unavailable'}</dd></div>
+            <div><dt>{additional.length ? 'First stock revision' : 'Snapshot revision'}</dt><dd>{#if selectedSnapshot}<code title={selectedSnapshot.revision}>{selectedSnapshot.revision.slice(0, 12)}</code>{:else}Unavailable{/if}</dd></div>
             <div><dt>Starting cash</dt><dd>{setupCash}</dd></div>
             <div><dt>Charges / slippage per fill</dt><dd>{setupCharge} / {setupSlippage}</dd></div>
           </dl>
@@ -661,7 +786,7 @@
           {:else if busy}
             <p role="status">{pending === 'start' ? 'Starting replay…' : 'Loading saved settings…'}</p>
           {/if}
-          <button type="submit" form="backtest-settings" disabled={!validPeriods || !selectedSnapshot || Boolean(selectionIssue) || busy || (exactRun && !replay)}>Start backtest</button>
+          <button type="submit" form="backtest-settings" disabled={!validPeriods || !selectedSnapshot || Boolean(selectionIssue) || !poolReady || busy || (exactRun && !replay)}>Start backtest</button>
         </div>
       </section>
     </div>
@@ -699,9 +824,18 @@
         <div class="panel-heading chart-heading">
           <div>
             <h1>{replayTitle}</h1>
-            <p class="muted">{[replay.venue, replay.symbol, replay.strategy].filter(Boolean).join(' · ')}</p>
+            <p class="muted">{[replay.venue, replay.stockPool ? undefined : replay.symbol, replay.strategy].filter(Boolean).join(' · ')}</p>
             <p class="muted">{marketDateRange(replay.sessionDate, replay.endSessionDate)} · {marketTime(startTime)}–{marketTime(endTime)} IST</p>
           </div>
+          {#if replay.stockPool}
+            <label>Chart stock
+              <select bind:value={chartStock}>
+                {#each replay.stockPool as stock (stock.symbol)}
+                  <option value={stock.symbol}>{stock.symbol}</option>
+                {/each}
+              </select>
+            </label>
+          {/if}
           <label>Timeframe
             <select bind:value={timeframe}>
               {#each timeframes as [seconds, label, description] (seconds)}
@@ -733,9 +867,9 @@
             <button type="button" class="secondary" disabled={!canAdvance || busy || playing} onclick={() => canCommit ? advance('finish') : replay && showCursor(replay.cursor)}>Skip to end</button>
           </div>
           {#if candles.length}
-            {#key timeframe}
+            {#key `${chartStock}-${timeframe}`}
               <CandleChart {candles} {markers} {scheduledTimes} {fromTime} {throughTime} intervalSeconds={timeframe}
-                showTime={timeframe < 86400} onMarkerClick={(key) => selectedKey = key} label={`${replayTitle} candlestick chart`}
+                showTime={timeframe < 86400} onMarkerClick={(key) => selectedKey = key} label={`${chartStock || replayTitle} candlestick chart`}
                 fallback="Price chart unavailable. The last closing price is shown below." />
             {/key}
           {:else}
@@ -746,7 +880,7 @@
           <label class="event-picker">Open event
             <select value={selected.key} onchange={(change) => selectedKey = change.currentTarget.value}>
               {#each records as record (record.key)}
-                <option value={record.key}>{recordTime(eventTime(record.event, record.time))} · {eventLabel(record.event)}</option>
+                <option value={record.key}>{recordTime(eventTime(record.event, record.time))} · {record.symbol ? `${record.symbol} · ` : ''}{eventLabel(record.event)}</option>
               {/each}
             </select>
           </label>
@@ -766,7 +900,7 @@
           {@const event = selected.event}
           <div class="evidence" aria-live="polite">
             <div class="verdict">
-              <h3 class:warning={event.type === 'skipped'}>{eventLabel(event)}</h3>
+              <h3 class:warning={event.type === 'skipped'}>{selected.symbol ? `${selected.symbol} · ` : ''}{eventLabel(event)}</h3>
               {#if event.type === 'hold' || event.type === 'skipped'}
                 <p>{event.reason}</p>
               {:else if event.type === 'signal'}
@@ -776,7 +910,7 @@
               {:else if event.type === 'openingMissed'}
                 <p>The order stayed open and waited for the first observed candle.</p>
               {:else}
-                <p>{quantity.format(event.shares)} {replay.symbol ?? ''} {event.shares === 1 ? 'share' : 'shares'} at {inr(event.pricePaise)}</p>
+                <p>{quantity.format(event.shares)} {selected.symbol ?? replay.symbol ?? ''} {event.shares === 1 ? 'share' : 'shares'} at {inr(event.pricePaise)}</p>
               {/if}
             </div>
             {#if event.type === 'hold' || event.type === 'signal'}
@@ -785,7 +919,7 @@
                 <div><dt>Slow average</dt><dd>{inr(event.slowPaise)}</dd></div>
               </dl>
               {#if event.type === 'signal'}
-                {@const order = records.find((record) => record.time === selected.time && record.event.type === 'intent' && record.event.side === event.side && record.event.status !== 'liquidatingAtCutoff')}
+                {@const order = records.find((record) => record.time === selected.time && record.symbol === selected.symbol && record.event.type === 'intent' && record.event.side === event.side && record.event.status !== 'liquidatingAtCutoff')}
                 {#if order}<button class="secondary" type="button" onclick={() => selectedKey = order.key}>Open linked order</button>{/if}
               {/if}
             {:else if event.type === 'skipped'}
@@ -818,8 +952,8 @@
                 {/each}
               </ul>
             {/if}
-            {#if selectedFrame?.candle && event.type !== 'fill'}
-              <p class="event-candle muted">Candle {marketTime(selectedFrame.candle.time)} IST · Close {inr(selectedFrame.candle.closePaise)}</p>
+            {#if selectedCandle && event.type !== 'fill'}
+              <p class="event-candle muted">Candle {marketTime(selectedCandle.time)} IST · Close {inr(selectedCandle.closePaise)}</p>
             {/if}
             {#if event.type === 'hold' || event.type === 'skipped'}
               <p class="event-candle muted">No order was placed for this evaluation.</p>
@@ -861,12 +995,33 @@
         <dl class="account-metrics">
           <div><dt>Fast average</dt><dd>{replay.config.fastPeriod} candles</dd></div>
           <div><dt>Slow average</dt><dd>{replay.config.slowPeriod} candles</dd></div>
-          <div><dt>Candle series</dt><dd>{[replay.symbol, replay.interval, replay.source, replay.adjustmentPolicy].filter(Boolean).join(' · ') || 'Unavailable'}</dd></div>
-          <div><dt>Snapshot revision</dt><dd><code>{replay.revision ?? 'Unavailable'}</code></dd></div>
+          {#if replay.stockPool}
+            <div><dt>Stock evaluation order</dt><dd>{replay.stockPool.map(({ symbol }) => symbol).join(', ')}</dd></div>
+            {#each replay.stockPool as stock (stock.symbol)}
+              <div><dt>{stock.symbol} snapshot</dt><dd>{stock.source} · {replay.interval} · {stock.adjustmentPolicy}<br /><code>{stock.revision}</code></dd></div>
+            {/each}
+          {:else}
+            <div><dt>Candle series</dt><dd>{[replay.symbol, replay.interval, replay.source, replay.adjustmentPolicy].filter(Boolean).join(' · ') || 'Unavailable'}</dd></div>
+            <div><dt>Snapshot revision</dt><dd><code>{replay.revision ?? 'Unavailable'}</code></dd></div>
+          {/if}
           {#if replay.calendarId}<div><dt>Trading calendar</dt><dd>{replay.calendarId}</dd></div>{/if}
         </dl>
       </details>
-      {#if replay.observedCount !== undefined || replay.status === 'completed'}
+      {#if replay.stockPool}
+        <details class="panel" open>
+          <summary>Stock coverage and positions</summary>
+          {#each replay.stockPool as stock (stock.symbol)}
+            {@const byStock = currentFrame?.stockPool?.stocks.find(({ symbol }) => symbol === stock.symbol)}
+            {@const gaps = gapsFor(frames.map((frame) => ({ time: frame.time, candle: candleForStock(frame, stock.symbol) })))}
+            <section aria-label={`${stock.symbol} coverage and position`}>
+              <h3>{stock.symbol}</h3>
+              <p>{stock.observedCount} of {replay.totalSteps} one-minute candles · {replay.totalSteps - stock.observedCount} missing</p>
+              <p>Shares at replay time · {quantity.format(byStock?.shares ?? 0)}</p>
+              {#if gaps.length}{@render gapList(gaps)}{/if}
+            </section>
+          {/each}
+        </details>
+      {:else if replay.observedCount !== undefined || replay.status === 'completed'}
         {@const observed = replay.observedCount ?? replay.frames.filter(({ candle }) => candle).length}
         <details class="panel">
           <summary>Market data coverage</summary>
@@ -888,7 +1043,7 @@
           <div><dt>Starting cash</dt><dd>{inr(replay.initialCashPaise)}</dd></div>
           <div><dt>Cash</dt><dd>{inr(currentFrame?.cashPaise ?? replay.initialCashPaise)}</dd></div>
           <div><dt>Spendable cash</dt><dd>{inr(currentFrame?.spendableCashPaise ?? replay.initialCashPaise)}</dd></div>
-          <div><dt>Shares</dt><dd>{quantity.format(currentFrame?.shares ?? 0)}</dd></div>
+          {#if !replay.stockPool}<div><dt>Shares</dt><dd>{quantity.format(currentFrame?.shares ?? 0)}</dd></div>{/if}
           <div><dt>Equity</dt><dd>{inr(equity)}</dd></div>
         </dl>
       </details>
@@ -925,6 +1080,10 @@
 
 <style>
   .replay { display: grid; gap: 12px; }
+  .pool-stock { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; }
+  .pool-stock label { flex: 1; min-width: min(15rem, 100%); }
+  .pool-stock select { width: 100%; }
+
   .replay-workspace {
     display: grid;
     grid-template-columns: minmax(212px, .62fr) minmax(0, 1.65fr);

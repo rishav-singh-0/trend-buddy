@@ -1,15 +1,5 @@
 <script lang="ts">
-  import { marketDate, type WorkspaceExample } from './market-data'
-
-  interface Entry {
-    symbol: string
-    source: string
-    adjustmentPolicy: string
-    revision: string
-    firstDate: string
-    lastDate: string
-    sessionDates?: string[]
-  }
+  import { marketDate, type SnapshotCatalogEntry, type WorkspaceExample } from './market-data'
 
   let { example, importedRevision, onOpen, onSignedOut }: {
     example?: WorkspaceExample
@@ -18,7 +8,7 @@
     onSignedOut: () => void
   } = $props()
 
-  let entries = $state<Entry[]>()
+  let entries = $state<SnapshotCatalogEntry[]>()
   let failed = $state(false)
   let retry = $state(0)
   let symbol = $state('')
@@ -48,7 +38,7 @@
         return
       }
       if (!response.ok) throw new Error('Snapshot catalog unavailable')
-      const next: Entry[] = await response.json()
+      const next: SnapshotCatalogEntry[] = await response.json()
       if (signal.aborted) return
       entries = next
       if (imported) {

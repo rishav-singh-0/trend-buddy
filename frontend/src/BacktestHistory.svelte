@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { marketDate } from './market-data'
-  import { summarizeReplay, type ReplayResult, type ReplaySummary } from './replay-comparison'
+  import { stockPoolLabel, summarizeReplay, type ReplayResult, type ReplaySummary } from './replay-comparison'
 
   let { onSignedOut, strategy }: { onSignedOut?: () => void; strategy?: string } = $props()
 
@@ -63,11 +63,15 @@
 </script>
 
 {#snippet candleSeries(run: ReplaySummary)}
-  {@const instrument = [run.symbol, run.venue].filter(Boolean).join(' · ')}
+  {@const instrument = [stockPoolLabel(run), run.venue].filter(Boolean).join(' · ')}
   {@const adjustment = run.adjustmentPolicy === 'archive-adjustment-unknown' ? 'Archive adjustment unknown' : run.adjustmentPolicy}
   {@const series = [run.source, run.interval, adjustment].filter(Boolean).join(' · ')}
   <div>{instrument || 'Unknown stock'}</div>
-  <div class="muted">{series || 'Series details unavailable'}</div>
+  {#if run.stockPool}
+    <div class="muted">{run.interval} · {run.stockPool.length} pinned candle series</div>
+  {:else}
+    <div class="muted">{series || 'Series details unavailable'}</div>
+  {/if}
 {/snippet}
 
 {#snippet bounds(run: ReplaySummary)}
@@ -79,7 +83,14 @@
 {/snippet}
 
 {#snippet revision(run: ReplaySummary, label = '')}
-  {#if run.revision}
+  {#if run.stockPool}
+    <details class="revision">
+      <summary>{run.stockPool.length} pinned revisions</summary>
+      {#each run.stockPool as stock (stock.symbol)}
+        <div>{stock.symbol}</div><code>{stock.revision}</code>
+      {/each}
+    </details>
+  {:else if run.revision}
     <details class="revision">
       <summary>{label}<code>{run.revision.slice(0, 12)}</code></summary>
       <code>{run.revision}</code>

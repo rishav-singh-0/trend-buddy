@@ -7,6 +7,16 @@ export interface Candle {
   volume: number
 }
 
+export interface SnapshotCatalogEntry {
+  symbol: string
+  source: string
+  adjustmentPolicy: string
+  revision: string
+  firstDate: string
+  lastDate: string
+  sessionDates?: string[]
+}
+
 export interface Snapshot {
   symbol: string
   venue: string
