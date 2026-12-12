@@ -168,7 +168,7 @@
   <p class="plot-message" role="status">{fallback}</p>
 {:else}
   <div class="chart" bind:this={plot} role="img" aria-label={label}></div>
-  {#if onMarkerClick && visibleMarkers.length}
+  {#if onMarkerClick}
     <div class="marker-lane" role="group" aria-label="Events on the visible chart">
       {#each visibleMarkers as marker (marker.key)}
         <button type="button" class="secondary" style:left={marker.x + 'px'} style:--marker-color={marker.color}

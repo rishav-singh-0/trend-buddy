@@ -42,13 +42,26 @@
     config: { fastPeriod: number; slowPeriod: number }
     frames: ReplayFrame[]
   }
-  type ReplaySummary = Pick<Replay, 'id' | 'strategy' | 'revision' | 'sessionDate' | 'status' | 'cursor' | 'totalSteps' | 'config'>
   type Record = { key: string; time: number; event: ReplayEvent }
 
   let {
+    mode = 'inspector',
     onSignedOut,
     onCheckSession,
-  }: { onSignedOut?: () => void; onCheckSession?: () => Promise<void> } = $props()
+  }: {
+    mode?: 'setup' | 'inspector'
+    onSignedOut?: () => void
+    onCheckSession?: () => Promise<void>
+  } = $props()
+
+  const params = new URLSearchParams(location.search)
+  const requestedId = Number(params.get('run'))
+  const exactRun = Number.isSafeInteger(requestedId) && requestedId > 0
+  const setupPath = '/backtests/setup'
+
+  function replayPath(id: number) {
+    return `/replay?run=${id}`
+  }
 
   const timeframes = [
     [60, '1 minute'], [300, '5 minutes'], [900, '15 minutes'],
@@ -74,9 +87,7 @@
   let stream: EventSource | undefined
   let streamCursor = 0
   let reconnecting = $state(false)
-  let history = $state.raw<ReplaySummary[]>()
-  let historyFailure = $state(false)
-  let historyRequest: AbortController | undefined
+  let refreshOnIdle = false
 
   let frames = $derived(replay?.frames.slice(0, cursor) ?? [])
   let currentFrame = $derived(frames.at(-1))
@@ -98,9 +109,39 @@
   let markers = $derived(chartMarkers(records, selected?.key, timeframe, startTime))
   let canAdvance = $derived(Boolean(replay && cursor < replay.totalSteps))
   let end = $derived(Boolean(replay?.status === 'completed' && cursor === replay.cursor))
+  let fills = $derived(records.filter(({ event }) => event.type === 'fill').length)
+  let selectedFrame = $derived(frames.find((frame) => frame.time === selected?.time))
+  let selectedOrderId = $derived(selected?.event.type === 'intent' || selected?.event.type === 'fill'
+    ? selected.event.orderId : undefined)
+  let orderTrace = $derived(selectedOrderId ? records.filter(({ event }) =>
+    (event.type === 'intent' || event.type === 'fill') && event.orderId === selectedOrderId) : [])
+  let originatingOrder = $derived(orderTrace.find(({ event }) =>
+    event.type === 'intent' && event.status !== 'submitted' && event.status !== 'liquidatingAtCutoff'))
+  let originatingSignal = $derived(originatingOrder && records.find(({ event, time }) =>
+    event.type === 'signal' && time === originatingOrder?.time))
   let validPeriods = $derived(fastPeriod !== undefined && slowPeriod !== undefined
     && Number.isInteger(fastPeriod) && Number.isInteger(slowPeriod)
     && fastPeriod > 0 && fastPeriod < slowPeriod && slowPeriod <= 375)
+
+  let coveragePath = $derived.by(() => {
+    const returnParams = new URLSearchParams({
+      return: 'backtest-setup',
+      fast: fastPeriod?.toString() ?? '',
+      slow: slowPeriod?.toString() ?? '',
+    })
+    if (exactRun) returnParams.set('run', String(requestedId))
+    return `/market-data?${returnParams}`
+  })
+
+  function useDraftPeriods() {
+    for (const name of ['fast', 'slow'] as const) {
+      const value = params.get(name)
+      if (value === null) continue
+      const period = value && Number.isInteger(Number(value)) ? Number(value) : undefined
+      if (name === 'fast') fastPeriod = period
+      else slowPeriod = period
+    }
+  }
 
   function inr(paise: number) {
     return money.format(paise / 100)
@@ -151,8 +192,13 @@
   function chartMarkers(events: Record[], active: string | undefined, interval: number, open: number) {
     const aligned = new Map<number, CandleMarker>()
     for (const { key, time, event } of events) {
-      const point = bucket(time - SECONDS_PER_MINUTE, interval, open)
-      if (aligned.get(point)?.key === active) continue
+      // Use the execution candle once it has closed. At the opening fill,
+      // the closed prefix ends at the previous candle.
+      const candleTime = event.type === 'fill' && (event.cutoff || event.executionCandleTime < (currentFrame?.time ?? 0))
+        ? event.executionCandleTime : time - SECONDS_PER_MINUTE
+      const point = bucket(candleTime, interval, open)
+      const previous = aligned.get(point)
+      if (previous?.key === active || (key !== active && previous?.text === 'F' && event.type !== 'fill')) continue
       const color = key === active ? '#2356bf' : event.type === 'skipped' ? '#80520c' : '#526176'
       const label = eventLabel(event)
       aligned.set(point, {
@@ -160,7 +206,7 @@
         text: event.type === 'skipped' ? '!' : event.type === 'fill' ? 'F' : label[0],
       })
     }
-    return [...aligned.values()]
+    return [...aligned.values()].sort((first, second) => first.time - second.time)
   }
 
   function showCursor(position: number, eventKey = '') {
@@ -195,9 +241,10 @@
         onSignedOut?.()
         throw new Error('Your sign-in expired.')
       }
-      if (response.status === 404 && endpoint === '/api/replays') return true
+      if (response.status === 404 && kind === 'load' && endpoint === '/api/replays') return true
       if (!response.ok) {
         if (response.status === 404 && kind === 'start') throw new Error('The Infosys snapshot is unavailable.')
+        if (response.status === 404) throw new Error('This saved replay is unavailable.')
         if (response.status === 503) throw new Error('The replay service is currently unavailable.')
         if (response.status === 409) throw new Error(kind === 'start'
           ? 'Another replay is active with different settings. Open the latest run to continue.'
@@ -206,10 +253,17 @@
       }
       const next: Replay = await response.json()
       if (controller.signal.aborted) return false
+      if (kind === 'start') {
+        location.assign(replayPath(next.id))
+        return true
+      }
       applyReplay(next, follow)
-      if (next.status === 'completed') closeStream()
-      else connect(next.id)
-      if (history && (kind === 'start' || next.status === 'completed')) void loadHistory()
+      if (mode === 'setup') useDraftPeriods()
+      else {
+        if (!exactRun) history.replaceState(history.state, '', replayPath(next.id))
+        if (next.status === 'completed') closeStream()
+        else connect(next.id)
+      }
       return true
     } catch (error) {
       if (!controller.signal.aborted) failure = error instanceof TypeError
@@ -220,36 +274,21 @@
       if (request === controller) {
         request = undefined
         busy = false
-        if (replay && streamCursor > replay.cursor) void refreshProgress()
+        if (replay && (refreshOnIdle || streamCursor > replay.cursor)) void refreshProgress()
       }
     }
   }
 
   function load() {
-    return query('load', replay ? `/api/replays/${replay.id}` : '/api/replays')
+    const id = replay?.id ?? (exactRun ? requestedId : undefined)
+    return query('load', id ? `/api/replays/${id}` : '/api/replays')
   }
 
   function refreshProgress() {
     if (!replay) return
     streamCursor = 0
+    refreshOnIdle = false
     return query('load', `/api/replays/${replay.id}`, undefined, false)
-  }
-
-  async function loadHistory() {
-    if (historyRequest) return
-    const controller = new AbortController()
-    historyRequest = controller
-    historyFailure = false
-    try {
-      const response = await fetch('/api/replays/history', { signal: controller.signal, cache: 'no-store' })
-      if (response.status === 401) onSignedOut?.()
-      if (!response.ok) throw new Error('History unavailable')
-      history = await response.json()
-    } catch {
-      if (!controller.signal.aborted) historyFailure = true
-    } finally {
-      historyRequest = undefined
-    }
   }
 
   function start() {
@@ -325,6 +364,7 @@
     stream = undefined
     streamCursor = 0
     reconnecting = false
+    refreshOnIdle = false
   }
 
   function connect(id: number) {
@@ -338,7 +378,10 @@
     }
     connection.onopen = () => {
       if (stream !== connection) return
-      if (reconnecting && !busy) void refreshProgress()
+      if (reconnecting) {
+        if (busy) refreshOnIdle = true
+        else void refreshProgress()
+      }
       reconnecting = false
     }
     connection.addEventListener('progress', (message: MessageEvent<string>) => {
@@ -355,13 +398,14 @@
   }
 
   onMount(() => {
-    const requestedId = Number(new URLSearchParams(location.search).get('run'))
-    if (Number.isSafeInteger(requestedId) && requestedId > 0) void query('load', `/api/replays/${requestedId}`)
-    else void load()
+    if (mode === 'inspector' || exactRun) void load()
+    else {
+      useDraftPeriods()
+      busy = false
+    }
     return () => {
       stopPlaying()
       request?.abort()
-      historyRequest?.abort()
       closeStream()
     }
   })
@@ -388,41 +432,64 @@
   </div>
 {/snippet}
 
-<section class="replay" aria-labelledby="replay-title">
-  <header class="panel panel-heading">
-    <div>
-      <h2 id="replay-title">Infosys replay</h2>
-      {#if replay}
-        <p class="muted">NSE · INFY · {replay.strategy} · {marketDate(replay.sessionDate)} · Historical replay</p>
-      {:else}
-        <p class="muted">NSE · INFY · Historical replay</p>
-      {/if}
+<section class="replay" aria-label={mode === 'setup' ? 'Backtest setup' : 'Infosys replay'}>
+  {#if mode === 'setup'}
+    <div class="replay-workspace setup-workspace">
+      <section class="panel" aria-labelledby="replay-settings-title">
+        <header class="panel-heading"><h2 id="replay-settings-title">Backtest settings</h2></header>
+        <div class="setup-content">
+          {#if failure}
+            <p class="warning" role="alert">{failure}</p>
+            {#if pending === 'load'}
+              <button type="button" class="secondary" disabled={busy} onclick={load}>Retry saved settings</button>
+            {:else}
+              <a href="/replay">Open latest replay</a>
+            {/if}
+          {:else if busy}
+            <p role="status">{pending === 'start' ? 'Starting replay…' : 'Loading saved settings…'}</p>
+          {/if}
+          {#if !exactRun || replay}
+            {@render setupForm('Start replay')}
+          {/if}
+        </div>
+      </section>
+      <section class="panel" aria-labelledby="effective-settings-title">
+        <header class="panel-heading"><h2 id="effective-settings-title">Effective settings</h2></header>
+        <div class="setup-content">
+          <dl class="settings-metrics">
+            <div><dt>Stock pool</dt><dd>Infosys · NSE · INFY</dd></div>
+            <div><dt>Candle snapshot</dt><dd>{marketDate(replay?.sessionDate ?? '2025-12-31')} · 1 minute</dd></div>
+            <div><dt>Fast / slow averages</dt><dd>{fastPeriod ?? '—'} / {slowPeriod ?? '—'} candles</dd></div>
+            <div><dt>Starting cash</dt><dd>{inr(replay?.initialCashPaise ?? 1_000_000)}</dd></div>
+            <div><dt>Charges per fill</dt><dd>{inr(replay?.chargePaise ?? 0)}</dd></div>
+            <div><dt>Slippage</dt><dd>{inr(replay?.slippagePaise ?? 0)}</dd></div>
+          </dl>
+          <p class="muted">An eligible market order fills at the next scheduled open when that candle is present. Open positions square off at the last available close.</p>
+          <a href={coveragePath}>Check candle coverage</a>
+        </div>
+      </section>
     </div>
-    {#if replay}
-      <span class="muted" role="status">
-        {end ? 'Saved result' : playing ? 'Playing' : busy && pending === 'advance' ? 'Advancing…' : 'Paused'}
-        · {quantity.format(cursor)} of {quantity.format(replay.totalSteps)} minutes
-      </span>
-    {/if}
-  </header>
-
-  {#if !replay}
-    <div class="panel notice">
-      {#if failure}
-        <p class="warning" role="alert">{failure}</p>
-        {#if pending === 'load'}<button type="button" onclick={load}>Retry</button>{/if}
-      {:else if busy}
-        <p role="status">{pending === 'start' ? 'Starting replay…' : 'Loading replay…'}</p>
-      {/if}
-      {#if !busy && (!failure || pending === 'start')}{@render setupForm('Start replay')}{/if}
-    </div>
+  {:else if !replay}
+    <section class="panel replay-chart" aria-label="Replay price chart">
+      <header class="panel-heading"><h2>Infosys replay</h2></header>
+      <div class="empty-plot">
+        {#if failure}
+          <p class="warning" role="alert">{failure}</p>
+          <button type="button" class="secondary" onclick={load}>Retry</button>
+        {:else if busy}
+          <p role="status">Loading replay…</p>
+        {:else}
+          <p>Configure the built-in Infosys example to open its price chart and strategy decisions.</p>
+          <a class="button" href={setupPath}>Configure the Infosys example</a>
+        {/if}
+      </div>
+    </section>
   {:else}
     {#if failure || reconnecting}
       <div class="panel notice">
         {#if failure}
           <p class="warning" role="alert">{failure}</p>
           <button type="button" class="secondary" disabled={busy} onclick={load}>Reload saved progress</button>
-          {#if pending === 'start'}<button type="button" class="secondary" disabled={busy} onclick={() => query('load', '/api/replays')}>Open latest run</button>{/if}
         {:else}
           <p class="muted" role="status">Reconnecting to replay progress…</p>
         {/if}
@@ -432,11 +499,9 @@
       <section class="panel replay-chart" aria-label="Replay price chart">
         <div class="panel-heading chart-heading">
           <div>
-            <h2>Price chart</h2>
-            <p class="muted">
-              {currentFrame ? `Through ${marketTime(currentFrame.time)} IST` : 'Before the first candle'}
-              · INR{partial ? ' · Last candle partial' : ''}
-            </p>
+            <h2>Infosys replay</h2>
+            <p class="muted">NSE · INFY · {replay.strategy}</p>
+            <p class="muted">{marketDate(replay.sessionDate)} · Historical replay · INR</p>
           </div>
           <label>Timeframe
             <select bind:value={timeframe}>
@@ -445,21 +510,18 @@
               {/each}
             </select>
           </label>
+          <p class="clock muted" role="status">
+            <strong>{end ? 'Saved result' : playing ? 'Playing' : busy && pending === 'advance' ? 'Advancing…' : 'Paused'}</strong>
+            <span>{currentFrame ? `Through ${marketTime(currentFrame.time)} IST` : 'Before the first candle'}</span>
+            <span>{quantity.format(cursor)} of {quantity.format(replay.totalSteps)} minutes</span>
+          </p>
         </div>
         <div class="stage">
-          {#if candles.length}
-            {#key timeframe}
-              <CandleChart {candles} {markers} {fromTime} {throughTime} intervalSeconds={timeframe}
-                showTime={timeframe < 86400} onMarkerClick={(key) => selectedKey = key} label="Infosys replay candlestick chart"
-                fallback="Price chart unavailable. The last closing price is shown below." />
-            {/key}
-          {:else}
-            <p class="empty-plot" role="status">{cursor === 0 ? 'Play or step to reveal the first candle.' : 'No prices at this point in the replay.'}</p>
-          {/if}
+          {#if partial}<p class="chart-message" role="status">Last candle partial</p>{/if}
           <div class="transport" role="group" aria-label="Replay controls">
-            <button type="button" class="secondary" disabled={cursor === 0 || busy || playing} onclick={() => showCursor(cursor - 1)}>Step backward</button>
+            <button type="button" class="secondary" disabled={cursor === 0 || busy || playing} onclick={() => showCursor(cursor - 1)} aria-label="Step backward" title="Step backward"><span aria-hidden="true">|◀</span></button>
             <button type="button" disabled={!playing && (!canAdvance || busy)} onclick={togglePlay}>{playing ? 'Pause' : 'Play'}</button>
-            <button type="button" class="secondary" disabled={!canAdvance || busy || playing} onclick={step}>Step forward</button>
+            <button type="button" class="secondary" disabled={!canAdvance || busy || playing} onclick={step} aria-label="Step forward" title="Step forward"><span aria-hidden="true">▶|</span></button>
             <label>Speed
               <select bind:value={speed} onchange={() => { if (playing && !busy) scheduleStep() }}>
                 <option value={0.5}>0.5×</option>
@@ -471,7 +533,25 @@
             <button type="button" class="secondary" disabled={busy || playing || (!canAdvance && records.at(-1)?.key === selected?.key)} onclick={nextEvent}>Next event</button>
             <button type="button" class="secondary" disabled={!canAdvance || busy || playing} onclick={() => replay?.status === 'completed' ? showCursor(replay.cursor) : advance('finish')}>Skip to end</button>
           </div>
+          {#if candles.length}
+            {#key timeframe}
+              <CandleChart {candles} {markers} {fromTime} {throughTime} intervalSeconds={timeframe}
+                showTime={timeframe < 86400} onMarkerClick={(key) => selectedKey = key} label="Infosys replay candlestick chart"
+                fallback="Price chart unavailable. The last closing price is shown below." />
+            {/key}
+          {:else}
+            <p class="empty-plot" role="status">{cursor === 0 ? 'Play or step to reveal the first candle.' : 'No prices at this point in the replay.'}</p>
+          {/if}
         </div>
+        {#if selected}
+          <label class="event-picker">Open event
+            <select value={selected.key} onchange={(change) => selectedKey = change.currentTarget.value}>
+              {#each records as record (record.key)}
+                <option value={record.key}>{marketTime(record.time)} IST · {eventLabel(record.event)}</option>
+              {/each}
+            </select>
+          </label>
+        {/if}
         <footer class="chart-credits">
           {#if lastCandle}<span>Last close {inr(lastCandle.close * 100)} · </span>{/if}
           <span>Charts by <a href="https://www.tradingview.com/">TradingView</a></span>
@@ -479,60 +559,70 @@
       </section>
 
       <section class="panel replay-record" aria-labelledby="replay-record-title">
-        <header class="panel-heading"><h2 id="replay-record-title">Event details</h2></header>
+        <header class="panel-heading">
+          <h2 id="replay-record-title">Event details</h2>
+          {#if selected}<time class="muted">{marketTime(selected.time)} IST</time>{/if}
+        </header>
         {#if selected}
           {@const event = selected.event}
-          <div class="evidence">
-            <label class="event-picker">Open event
-              <select value={selected.key} onchange={(change) => selectedKey = change.currentTarget.value}>
-                {#each records as record (record.key)}
-                  <option value={record.key}>{marketTime(record.time)} IST · {eventLabel(record.event)}</option>
-                {/each}
-              </select>
-            </label>
-            <div aria-live="polite">
-              <p class="muted">{marketTime(selected.time)} IST</p>
+          <div class="evidence" aria-live="polite">
+            <div class="verdict">
               <h3 class:warning={event.type === 'skipped'}>{eventLabel(event)}</h3>
-              {#if event.type === 'hold' || event.type === 'signal'}
-                {#if event.type === 'hold'}<p>{event.reason}</p>
-                {:else}<p>The fast average crossed {event.side === 'buy' ? 'above' : 'below'} the slow average.</p>{/if}
-                <dl class="evidence-metrics">
-                  <div><dt>Fast average</dt><dd>{inr(event.fastPaise)}</dd></div>
-                  <div><dt>Slow average</dt><dd>{inr(event.slowPaise)}</dd></div>
-                </dl>
-                {#if event.type === 'signal'}
-                  {@const order = records.find((record) => record.time === selected.time && record.event.type === 'intent' && record.event.side === event.side && record.event.status !== 'liquidatingAtCutoff')}
-                  {#if order}<button class="secondary" type="button" onclick={() => selectedKey = order.key}>Open linked order</button>{/if}
-                {/if}
-              {:else if event.type === 'skipped'}
+              {#if event.type === 'hold' || event.type === 'skipped'}
                 <p>{event.reason}</p>
-                <dl class="evidence-metrics">
-                  <div><dt>Required candles</dt><dd>{event.requiredCandles}</dd></div>
-                  <div><dt>Consecutive candles</dt><dd>{event.consecutiveCandles}</dd></div>
-                </dl>
+              {:else if event.type === 'signal'}
+                <p>The fast average crossed {event.side === 'buy' ? 'above' : 'below'} the slow average.</p>
+              {:else if event.type === 'intent'}
+                <p>{intentLabels[event.status]}</p>
               {:else}
-                <p class="muted">{event.orderId}</p>
-                {#if event.type === 'intent'}
-                  <p>{intentLabels[event.status]}</p>
-                {:else}
-                  <dl class="evidence-metrics">
-                    <div><dt>Shares</dt><dd>{quantity.format(event.shares)}</dd></div>
-                    <div><dt>Fill price</dt><dd>{inr(event.pricePaise)}</dd></div>
-                    <div><dt>Charges</dt><dd>{inr(event.chargesPaise)}</dd></div>
-                    <div><dt>Slippage</dt><dd>{inr(event.slippagePaise)}</dd></div>
-                    <div><dt>Execution candle</dt><dd>{marketTime(event.executionCandleTime)} IST</dd></div>
-                    <div><dt>Price basis</dt><dd>{event.cutoff ? 'Last available close' : 'Scheduled open'}</dd></div>
-                  </dl>
-                {/if}
-                <div class="links">
-                  {#each records.filter((record) => (record.event.type === 'intent' || record.event.type === 'fill') && record.event.orderId === event.orderId && record.key !== selected?.key) as related (related.key)}
-                    <button class="secondary" type="button" onclick={() => selectedKey = related.key}>
-                      {marketTime(related.time)} · {related.event.type === 'intent' ? intentLabels[related.event.status] : eventLabel(related.event)}
-                    </button>
-                  {/each}
-                </div>
+                <p>{quantity.format(event.shares)} INFY {event.shares === 1 ? 'share' : 'shares'} at {inr(event.pricePaise)}</p>
               {/if}
             </div>
+            {#if event.type === 'hold' || event.type === 'signal'}
+              <dl class="evidence-metrics">
+                <div><dt>Fast average</dt><dd>{inr(event.fastPaise)}</dd></div>
+                <div><dt>Slow average</dt><dd>{inr(event.slowPaise)}</dd></div>
+              </dl>
+              {#if event.type === 'signal'}
+                {@const order = records.find((record) => record.time === selected.time && record.event.type === 'intent' && record.event.side === event.side && record.event.status !== 'liquidatingAtCutoff')}
+                {#if order}<button class="secondary" type="button" onclick={() => selectedKey = order.key}>Open linked order</button>{/if}
+              {/if}
+            {:else if event.type === 'skipped'}
+              <dl class="evidence-metrics">
+                <div><dt>Required candles</dt><dd>{event.requiredCandles}</dd></div>
+                <div><dt>Consecutive candles</dt><dd>{event.consecutiveCandles}</dd></div>
+              </dl>
+            {:else}
+              <p class="order-id muted">{event.orderId}</p>
+              {#if event.type === 'fill'}
+                <dl class="evidence-metrics">
+                  <div><dt>Charges</dt><dd>{inr(event.chargesPaise)}</dd></div>
+                  <div><dt>Slippage</dt><dd>{inr(event.slippagePaise)}</dd></div>
+                  <div><dt>Execution candle</dt><dd>{marketTime(event.executionCandleTime)} IST</dd></div>
+                  <div><dt>Price basis</dt><dd>{event.cutoff ? 'Last available close' : 'Scheduled open'}</dd></div>
+                </dl>
+              {/if}
+              <ul class="links" aria-label="Order trace">
+                {#if originatingSignal}
+                  <li><button class="secondary" type="button" onclick={() => selectedKey = originatingSignal.key}>
+                    {marketTime(originatingSignal.time)} · Open {eventLabel(originatingSignal.event).toLowerCase()} signal
+                  </button></li>
+                {/if}
+                {#each orderTrace as related (related.key)}
+                  {#if related.key !== selected.key}
+                    <li><button class="secondary" type="button" onclick={() => selectedKey = related.key}>
+                      {marketTime(related.time)} · {related.event.type === 'intent' ? intentLabels[related.event.status] : eventLabel(related.event)}
+                    </button></li>
+                  {/if}
+                {/each}
+              </ul>
+            {/if}
+            {#if selectedFrame?.candle && event.type !== 'fill'}
+              <p class="event-candle muted">Candle {marketTime(selectedFrame.candle.time)} IST · Close {inr(selectedFrame.candle.closePaise)}</p>
+            {/if}
+            {#if event.type === 'hold' || event.type === 'skipped'}
+              <p class="event-candle muted">No order was placed for this evaluation.</p>
+            {/if}
           </div>
         {:else}
           <p class="empty-record muted">Strategy decisions and simulated orders appear here as the replay advances.</p>
@@ -540,98 +630,130 @@
       </section>
     </div>
 
-    <div class="panel replay-context">
-      <details open>
-        <summary>Replay account</summary>
+    {#if end}
+      <section class="panel notice" aria-labelledby="saved-replay-title">
+        <div>
+          <h2 id="saved-replay-title">Saved result</h2>
+          <p>Net P&amp;L <strong>{inr(equity - replay.initialCashPaise)}</strong> · {quantity.format(fills)} fills</p>
+        </div>
+        <a href={`${setupPath}?run=${replay.id}`}>Run again with changes</a>
+      </section>
+    {/if}
+
+    <div class="replay-context">
+      <details class="panel">
+        <summary>Effective settings</summary>
         <dl class="account-metrics">
+          <div><dt>Fast average</dt><dd>{replay.config.fastPeriod} candles</dd></div>
+          <div><dt>Slow average</dt><dd>{replay.config.slowPeriod} candles</dd></div>
+          <div><dt>Snapshot revision</dt><dd><code>{replay.revision}</code></dd></div>
+        </dl>
+      </details>
+      <details class="panel">
+        <summary>Execution assumptions</summary>
+        <p class="muted">An eligible market order fills at the next scheduled open when that candle is present. Open positions square off at the last available close.</p>
+        <dl class="account-metrics">
+          <div><dt>Charge per fill</dt><dd>{inr(replay.chargePaise)}</dd></div>
+          <div><dt>Slippage</dt><dd>{inr(replay.slippagePaise)}</dd></div>
+        </dl>
+      </details>
+      <details class="panel">
+        <summary>Replay account at replay time</summary>
+        <dl class="account-metrics">
+          <div><dt>Starting cash</dt><dd>{inr(replay.initialCashPaise)}</dd></div>
           <div><dt>Cash</dt><dd>{inr(currentFrame?.cashPaise ?? replay.initialCashPaise)}</dd></div>
           <div><dt>Spendable cash</dt><dd>{inr(currentFrame?.spendableCashPaise ?? replay.initialCashPaise)}</dd></div>
           <div><dt>Shares</dt><dd>{quantity.format(currentFrame?.shares ?? 0)}</dd></div>
           <div><dt>Equity</dt><dd>{inr(equity)}</dd></div>
+        </dl>
+      </details>
+      <details class="panel">
+        <summary>Performance at replay time</summary>
+        <dl class="account-metrics">
           <div><dt>Net P&amp;L</dt><dd>{inr(equity - replay.initialCashPaise)}</dd></div>
           {#if replay.initialCashPaise}
             <div><dt>Net return</dt><dd>{percent.format(equity / replay.initialCashPaise - 1)}</dd></div>
           {/if}
-        </dl>
-      </details>
-      <details>
-        <summary>Settings and execution</summary>
-        <dl class="account-metrics">
-          <div><dt>Starting cash</dt><dd>{inr(replay.initialCashPaise)}</dd></div>
-          <div><dt>Fast average</dt><dd>{replay.config.fastPeriod} candles</dd></div>
-          <div><dt>Slow average</dt><dd>{replay.config.slowPeriod} candles</dd></div>
-          <div><dt>Charge per fill</dt><dd>{inr(replay.chargePaise)}</dd></div>
-          <div><dt>Slippage</dt><dd>{inr(replay.slippagePaise)}</dd></div>
-          <div><dt>Snapshot revision</dt><dd><code>{replay.revision}</code></dd></div>
+          <div><dt>Fills</dt><dd>{quantity.format(fills)}</dd></div>
         </dl>
       </details>
     </div>
-    {#if replay.status === 'completed'}
-      <details class="panel replay-context">
-        <summary>Run again with changes</summary>
-        {@render setupForm('Start new replay')}
-      </details>
-    {/if}
   {/if}
-  <details class="panel replay-context" ontoggle={(event) => { if (event.currentTarget.open) void loadHistory() }}>
-    <summary>Replay history</summary>
-    {#if historyFailure}
-      <p class="warning" role="alert">Could not load replay history.</p>
-      <button class="secondary" type="button" onclick={loadHistory}>Retry</button>
-    {:else if !history}
-      <p class="muted" role="status">Loading replay history…</p>
-    {:else if !history.length}
-      <p class="muted">No saved replays yet.</p>
-    {:else}
-      <ul class="history">
-        {#each history as run (run.id)}
-          <li>
-            <span>{marketDate(run.sessionDate)} · {run.config.fastPeriod}/{run.config.slowPeriod} candles
-              <small class="muted">{run.status === 'completed' ? 'Saved result' : `${run.cursor} of ${run.totalSteps} minutes`}</small>
-            </span>
-            <button class="secondary" type="button" disabled={busy || replay?.id === run.id}
-              onclick={() => { stopPlaying(); void query('load', `/api/replays/${run.id}`) }}
-              aria-label={`Open replay ${run.id} from ${marketDate(run.sessionDate)}`}>
-              {replay?.id === run.id ? 'Open now' : 'Open replay'}
-            </button>
-          </li>
-        {/each}
-      </ul>
-    {/if}
-  </details>
 </section>
 
 <style>
   .replay { display: grid; gap: 12px; }
   .replay-workspace {
     display: grid;
-    grid-template-columns: minmax(250px, 29%) minmax(0, 1fr);
+    grid-template-columns: minmax(212px, .62fr) minmax(0, 1.65fr);
     align-items: start;
     gap: 12px;
   }
-  .replay-record { grid-column: 1; grid-row: 1; }
-  .replay-chart { grid-column: 2; grid-row: 1; }
-  .chart-heading { align-items: end; }
-  .stage { position: relative; }
-  .stage :global(.chart) { height: clamp(330px, 55vh, 530px); }
+  .replay-workspace .replay-record { grid-column: 1; grid-row: 1; }
+  .replay-workspace .replay-chart { grid-column: 2; grid-row: 1; }
+  .replay-workspace .panel-heading { align-items: center; padding-block: 8px; }
+  .chart-heading { align-items: center; }
+  .chart-heading h2 { font-size: 22px; }
+  .clock {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 12px;
+    width: 100%;
+    border-top: 1px solid var(--grid);
+    padding-top: 6px;
+  }
+  .clock strong { color: var(--ink); }
+  .stage { position: relative; --plot-height: clamp(320px, 55vh, 620px); }
+  .stage :global(.chart) { height: var(--plot-height); }
+  .stage :global(.plot-message), .stage .empty-plot { min-height: calc(var(--plot-height) + 44px); }
   .empty-plot {
-    min-height: 240px;
-    display: grid;
-    place-items: center;
+    min-height: 260px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    gap: 8px;
     padding: 20px 16px;
+    text-align: center;
     background: var(--shelf);
     color: var(--quiet);
   }
+  .chart-message {
+    position: absolute;
+    z-index: 1;
+    inset: 12px auto auto 12px;
+    padding: 5px 8px;
+    pointer-events: none;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--shelf);
+    color: var(--quiet);
+    font-size: 13px;
+  }
   .transport {
+    position: absolute;
+    z-index: 2;
+    inset: auto 50% 79px auto;
+    transform: translateX(50%);
+    width: max-content;
+    max-width: calc(100% - 16px);
     display: flex;
     flex-wrap: wrap;
-    align-items: end;
+    align-items: center;
+    justify-content: center;
     gap: 4px;
-    padding: 8px;
+    padding: 4px;
     background: var(--panel);
-    border-top: 1px solid var(--grid);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    box-shadow: 0 3px 12px #17283224;
   }
-  .transport button { padding-inline: 8px; }
+  .transport button { white-space: nowrap; padding-inline: 8px; }
+  .transport button.secondary:not(:disabled) { border-color: transparent; color: var(--ink); }
+  .transport button.secondary:hover:not(:disabled) { border-color: var(--line); }
+  .transport button[aria-label] { min-width: 42px; }
+  .transport label, .chart-heading label { display: flex; align-items: center; gap: 5px; }
   select, input {
     display: block;
     min-height: 42px;
@@ -644,37 +766,46 @@
     font: inherit;
   }
   label { color: var(--quiet); font-size: 13px; }
-  .evidence, .empty-record, .replay-context { padding: 12px 16px; }
-  .event-picker { display: block; margin-bottom: 16px; }
-  .event-picker select { width: 100%; }
-  .evidence h3 { font-size: 27px; line-height: 1.15; margin: 4px 0 8px; }
-  .evidence-metrics, .account-metrics {
+  .evidence, .empty-record, .setup-content { padding: 12px 16px; }
+  .event-picker {
     display: flex;
     flex-wrap: wrap;
-    gap: 8px 16px;
-    padding: 8px 0;
-    overflow-wrap: anywhere;
-  }
-  .evidence-metrics dd, .account-metrics dd { font-weight: 650; }
-  .links { display: grid; gap: 4px; }
-  .links button { text-align: start; justify-content: start; }
-  .replay-context { padding-block: 0; }
-  .replay-context details + details { border-top: 1px solid var(--grid); }
-  .periods { display: flex; flex-wrap: wrap; gap: 8px; }
-  .periods input { width: 130px; }
-  .replay-setup { display: grid; justify-items: start; gap: 8px; padding-bottom: 12px; }
-  .history { list-style: none; margin: 0; padding: 0; }
-  .history li {
-    display: flex;
-    justify-content: space-between;
     align-items: center;
     gap: 8px;
-    padding: 6px 0;
-    border-top: 1px solid var(--grid);
+    padding: 5px 12px;
+    border-top: 1px solid var(--line);
   }
-  .history small { display: block; }
+  .event-picker select { flex: 1 1 200px; min-width: 0; }
+  .verdict {
+    padding: 9px 11px;
+    background: var(--shelf);
+    border: 1px solid var(--grid);
+    border-radius: 8px;
+  }
+  .verdict h3 { font-size: 27px; line-height: 1.15; margin: 0 0 4px; }
+  .verdict p { font-size: 14px; }
+  .evidence-metrics, .account-metrics, .settings-metrics {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(106px, 1fr));
+    gap: 8px 12px;
+    padding-block: 8px;
+    overflow-wrap: anywhere;
+  }
+  .evidence-metrics dd, .account-metrics dd, .settings-metrics dd { font-weight: 650; }
+  .event-candle, .order-id { margin-top: 8px; }
+  .links { display: grid; gap: 4px; list-style: none; padding: 0; margin: 8px 0 0; }
+  .links button { text-align: start; justify-content: start; width: 100%; }
+  .replay-context, .setup-workspace { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
+  .replay-context details { padding-inline: 12px; }
+  .replay-context details[open] summary { font-weight: 650; }
+  .replay-context code { font-size: 12px; }
+  .periods { display: flex; flex-wrap: wrap; gap: 8px; }
+  .periods input { width: 145px; }
+  .setup-content, .replay-setup { display: grid; gap: 8px; justify-items: start; }
+  .settings-metrics { width: 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+
   @media (max-width: 720px) {
-    .replay-workspace { grid-template-columns: minmax(0, 1fr); }
-    .replay-chart, .replay-record { grid-column: auto; grid-row: auto; }
+    .replay-workspace, .replay-context { grid-template-columns: minmax(0, 1fr); }
+    .replay-workspace .replay-chart, .replay-workspace .replay-record { grid-column: auto; grid-row: auto; }
   }
 </style>
