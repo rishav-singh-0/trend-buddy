@@ -38,6 +38,17 @@
     ],
   }, null, 2)
 
+  const calendarExample = JSON.stringify({
+    calendar: {
+      source: 'Exchange circular title or URL',
+      days: [
+        { sessionDate: '2026-11-23', kind: 'regular' },
+        { sessionDate: '2026-11-24', kind: 'closed' },
+        { sessionDate: '2026-11-25', kind: 'regular' },
+      ],
+    },
+  }, null, 2)
+
   function clearFeedback() {
     error = ''
     result = ''
@@ -123,8 +134,10 @@
       <p>For a new symbol, set <code>instrument.tickSize</code> to the minimum price increment, using a positive decimal with up to six places. Set <code>instrument.lotSize</code> to the number of shares per lot, using a positive integer. New instruments use INR. You can omit <code>instrument</code> for a symbol already in the catalog.</p>
       <p>Use <code>raw</code> or <code>unknown</code> for the adjustment policy. Use UTC epoch seconds at the start of each minute, positive decimal prices, and integer volume. Plain decimal numbers and quoted decimal prices are accepted.</p>
       <pre><code>{example}</code></pre>
-      <p>For a range, replace the top-level <code>sessionDate</code> and <code>candles</code> with a <code>sessions</code> array. Each entry has its own <code>sessionDate</code> and <code>candles</code>. The verified range covers 23–30 November 2026.</p>
-      <p>List two or more sessions in date order. Include every regular date between the first and last date. Skip 24, 28 and 29 November, when the exchange was closed. Use an empty <code>candles</code> array for a regular session with no data.</p>
+      <p>For a range, replace the top-level <code>sessionDate</code> and <code>candles</code> with a <code>sessions</code> array. Each entry has its own <code>sessionDate</code> and <code>candles</code>.</p>
+      <p>List two to five regular sessions in date order. Include every regular date between the first and last session. Use an empty <code>candles</code> array for a regular session with no data.</p>
+      <p>The bundled NSE calendar covers 23–30 November 2026, with closures on 24, 28 and 29 November. To import a range outside those dates, add a top-level <code>calendar</code> with an exchange source reference and one <code>regular</code> or <code>closed</code> entry for every date. The revision records the calendar as declared on import.</p>
+      <pre><code>{calendarExample}</code></pre>
     </details>
   </div>
 </section>

@@ -71,7 +71,7 @@ For example, this payload contains synthetic candles:
 ```
 
 The verified calendar `nse-cm-2026-11-23-to-30-v1` supports any contiguous
-selection of at least two regular sessions during 23–30 November 2026
+selection of two to five regular sessions during 23–30 November 2026
 inclusive. The regular dates are 23, 25, 26, 27 and 30 November. The exchange
 holiday on the 24th and the weekend on the 28th–29th are recorded as closed
 when they fall between the first and last selected sessions. Use every regular
@@ -87,9 +87,36 @@ circular. Update the calendar ID whenever the verified calendar changes.
 [CMPT76729, p. 6](https://nsearchives.nseindia.in/content/circulars/CMPT76729.pdf#page=6)
 [CMTR77645](https://nsearchives.nseindia.com/content/circulars/CMTR77645.pdf)
 
+For a range outside the bundled dates, include a top-level `calendar` object
+alongside `sessions`. This is an example of the calendar fields for a range
+with regular sessions on 23 and 25 November.
+
+```json
+{
+  "calendar": {
+    "source": "NSE Capital Market circular CMTR71775",
+    "days": [
+      {"sessionDate": "2026-11-23", "kind": "regular"},
+      {"sessionDate": "2026-11-24", "kind": "closed"},
+      {"sessionDate": "2026-11-25", "kind": "regular"}
+    ]
+  }
+}
+```
+
+Use the name or URL of the exchange source as the reference. Include each
+calendar date from the first to the last entry in `sessions` exactly once.
+Include a `sessions` entry for each `regular` date and omit `closed` dates
+from `sessions`. The importer supports completed regular NSE equity hours
+of 09:15–15:30 IST. The trader declares the exchange schedule. The app checks
+its consistency with the selected sessions and candles.
+
 The upload returns the first session and the shared revision ID.
 `GET /api/market-data/snapshots/{revision}?sessionDate=2026-11-30`
 reads just the selected day's candles and gaps. The `range` field on each
 response includes the calendar ID and the dates with their half-open trading
-windows. Closed days have null bounds. Corrected candles publish a new
-revision. Retrying the same normalized input reuses the existing revision.
+windows. Closed days have null bounds. Trader-declared calendars include
+`range.calendarSource` and have a calendar ID derived from the source
+reference and normalized schedule. Changes to the schedule, reference, or
+candles publish a new revision. Retrying the same normalized input reuses
+the existing revision.
