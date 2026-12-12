@@ -3,7 +3,6 @@ use sqlx::{FromRow, PgConnection};
 
 pub(crate) const REVISION: &str =
     "26d9d4fcc827a2fbf67f14b69d70f9eff7d88529708e908db509de1b982c73ff";
-pub(crate) const SESSION_DATE: &str = "2025-12-31";
 const SESSION_START: &str = "2025-12-31T09:15:00+05:30";
 const SESSION_END: &str = "2025-12-31T15:30:00+05:30";
 
@@ -11,8 +10,6 @@ const SESSION_END: &str = "2025-12-31T15:30:00+05:30";
 pub(crate) struct SnapshotSeries {
     pub revision_id: i64,
     pub series_id: i64,
-    pub price_scale: i16,
-    pub quantity_scale: i16,
 }
 
 #[derive(Debug, FromRow, PartialEq, Eq)]
@@ -40,8 +37,7 @@ pub(crate) async fn infosys_series(
     let (start, end) = infosys_bounds();
     sqlx::query_as::<_, SnapshotSeries>(
         r#"
-        SELECT revision.id AS revision_id, series.id AS series_id,
-               series.price_scale, series.quantity_scale
+        SELECT revision.id AS revision_id, series.id AS series_id
         FROM snapshot_revisions revision
         JOIN snapshot_series coverage ON coverage.snapshot_revision_id = revision.id
         JOIN candle_series series ON series.id = coverage.series_id

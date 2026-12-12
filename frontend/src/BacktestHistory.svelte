@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { marketDate } from './market-data'
+  import { marketDate, marketTime } from './market-data'
   import { summarizeReplay, type ReplayResult, type ReplaySummary } from './replay-comparison'
 
   let { onSignedOut, strategy }: { onSignedOut?: () => void; strategy?: string } = $props()
@@ -8,7 +8,6 @@
   const lifecycle = new AbortController()
   const money = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', signDisplay: 'exceptZero' })
   const statusLabels = { ready: 'Ready', running: 'In progress', completed: 'Completed' }
-  const smaVersion = 'infosys-sma-cross-v1'
 
   let runs = $state.raw<ReplaySummary[]>([])
   let netResults = $state<Record<number, number | null>>({})
@@ -93,7 +92,7 @@
         <li>
           <div>
             <h3>Backtest #{run.id}</h3>
-            <p class="muted">{marketDate(run.sessionDate)} · {statusLabels[run.status]}
+            <p class="muted">{run.symbol ?? 'Unknown stock'} · {marketDate(run.sessionDate)} · {run.resumeIssue ? 'Resume blocked' : statusLabels[run.status]}
               {#if typeof netResults[run.id] === 'number'}
                 · <span class:gain={netResults[run.id]! > 0} class:loss={netResults[run.id]! < 0}>{money.format(netResults[run.id]! / 100)} net</span>
               {/if}
@@ -113,6 +112,7 @@
             <th scope="col">Version</th>
             <th scope="col">Stock pool</th>
             <th scope="col">Session</th>
+            <th scope="col">Snapshot revision</th>
             <th scope="col">Status</th>
             <th scope="col" class="value">Net P&amp;L</th>
             <th scope="col">Result</th>
@@ -124,9 +124,18 @@
             <tr>
               <th scope="row">Backtest #{run.id}</th>
               <td>{run.strategy}</td>
-              <td>{run.strategy === smaVersion ? 'INFY' : 'Unavailable'}</td>
-              <td>{marketDate(run.sessionDate)}</td>
-              <td>{statusLabels[run.status]}</td>
+              <td>{run.symbol ?? 'Unavailable'}</td>
+              <td>
+                {marketDate(run.sessionDate)}
+                {#if run.startTime && run.endTime}
+                  <br />{marketTime(Date.parse(run.startTime) / 1000)}–{marketTime(Date.parse(run.endTime) / 1000)} IST
+                {/if}
+              </td>
+              <td>
+                {#if run.revision}<code title={run.revision}>{run.revision.slice(0, 12)}</code>
+                {:else}Unavailable{/if}
+              </td>
+              <td>{run.resumeIssue ? 'Resume blocked' : statusLabels[run.status]}</td>
               <td class="value" class:gain={typeof pnl === 'number' && pnl > 0} class:loss={typeof pnl === 'number' && pnl < 0}>
                 {#if typeof pnl === 'number'}{money.format(pnl / 100)}
                 {:else if run.status !== 'completed'}Pending

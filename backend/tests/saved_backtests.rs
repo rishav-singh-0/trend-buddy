@@ -1,0 +1,178 @@
+use std::time::Duration;
+
+use anyhow::{Context, ensure};
+use reqwest::{Client, StatusCode};
+use serde_json::{Value, json};
+use sqlx::{ConnectOptions, PgPool};
+use tokio::process::Command;
+
+#[sqlx::test]
+#[ignore = "requires DATABASE_URL for a disposable TimescaleDB instance"]
+async fn saved_backtest_uses_its_own_series_revision_and_bounds(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    sqlx::raw_sql(
+        "INSERT INTO venues (code) VALUES ('NSE');
+         INSERT INTO instruments (venue_id, symbol, asset_class, currency, tick_size, lot_size)
+            VALUES (1, 'INFY', 'equity', 'INR', 0.05, 1);
+         INSERT INTO data_sources (code) VALUES ('saved-fixture');
+         INSERT INTO candle_series (instrument_id, data_source_id, interval_code, adjustment_policy, price_scale, quantity_scale)
+            VALUES (1, 1, '1m', 'unadjusted', 2, 0);
+         INSERT INTO snapshot_revisions (content_hash) VALUES (decode(repeat('a1', 32), 'hex'));
+         INSERT INTO snapshot_series
+            VALUES (1, 1, '2025-09-15T04:30:00Z', '2025-09-15T04:33:00Z');
+         INSERT INTO historical_candles
+            SELECT 1, 1, minute, 12500, 12500, 12500, 12500, 100
+            FROM generate_series('2025-09-15T04:30:00Z'::timestamptz,
+                                 '2025-09-15T04:32:00Z'::timestamptz, interval '1 minute') minute;
+         INSERT INTO replay_runs (snapshot_revision_id, series_id, start_time, end_time, strategy,
+                                  fast_period, slow_period, initial_cash_paise, charge_paise, slippage_paise, total_steps)
+            VALUES (1, 1, '2025-09-15T04:30:00Z', '2025-09-15T04:33:00Z', 'infosys-sma-cross-v1',
+                    1, 2, 1000000, 0, 0, 3);",
+    )
+    .execute(&pool)
+    .await?;
+
+    let reservation = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = reservation.local_addr()?.port();
+    drop(reservation);
+    let mut app = Command::new(env!("CARGO_BIN_EXE_trend-buddy"))
+        .env(
+            "DATABASE_URL",
+            pool.connect_options().to_url_lossy().as_str(),
+        )
+        .env("PORT", port.to_string())
+        .env("BIND_HOST", "127.0.0.1")
+        .env_remove("APP_PUBLIC_ORIGIN")
+        .env_remove("GITHUB_CLIENT_ID")
+        .env_remove("GITHUB_CLIENT_SECRET")
+        .env_remove("GITHUB_ALLOWED_USER_ID")
+        .kill_on_drop(true)
+        .spawn()?;
+    let client = Client::builder().timeout(Duration::from_secs(15)).build()?;
+    let base = format!("http://127.0.0.1:{port}/api/replays");
+    let history: Value = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            ensure!(app.try_wait()?.is_none(), "Replay server exited");
+            if let Ok(response) = client.get(format!("{base}/history")).send().await {
+                return Ok::<Value, anyhow::Error>(response.error_for_status()?.json().await?);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await??;
+    let check_inputs = |run: &Value| {
+        assert_eq!(run["revision"], "a1".repeat(32));
+        assert_eq!(run["symbol"], "INFY");
+        assert_eq!(run["sessionDate"], "2025-09-15");
+        assert_eq!(run["startTime"], "2025-09-15T04:30:00Z");
+        assert_eq!(run["endTime"], "2025-09-15T04:33:00Z");
+    };
+    check_inputs(&history[0]);
+    let detail = format!("{base}/1");
+    check_inputs(
+        &client
+            .get(&detail)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?,
+    );
+    let advance = |cursor| {
+        client.post(format!("{detail}/advance")).json(&json!({
+            "action": "step", "expectedCursor": cursor,
+        }))
+    };
+    let first: Value = advance(0).send().await?.error_for_status()?.json().await?;
+    assert_eq!(first["cursor"], 1);
+    assert_eq!(first["frames"][0]["candle"]["openPaise"], 12500);
+    let committed: Value = advance(1).send().await?.error_for_status()?.json().await?;
+    assert_eq!(committed["cursor"], 2);
+    assert_eq!(committed["frames"][0], first["frames"][0]);
+
+    // A changed committed input invalidates the prefix even though the saved reference still resolves.
+    sqlx::query("UPDATE historical_candles SET open_price = 12450, low_price = 12450 WHERE starts_at = '2025-09-15T04:30:00Z'")
+        .execute(&pool)
+        .await?;
+    let conflict = advance(2).send().await?;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    assert!(
+        conflict.json::<Value>().await?["error"]
+            .as_str()
+            .context("missing error")?
+            .contains("committed")
+    );
+    let saved: Value = client
+        .get(&detail)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(saved["frames"], committed["frames"]);
+    assert_eq!(saved["cursor"], 2);
+
+    sqlx::query("UPDATE replay_runs SET strategy = 'fixture-engine-v0' WHERE id = 1")
+        .execute(&pool)
+        .await?;
+    let incompatible: Value = client
+        .get(&detail)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert!(
+        incompatible["resumeIssue"]
+            .as_str()
+            .context("missing resume issue")?
+            .contains("compatible")
+    );
+    assert_eq!(incompatible["frames"], committed["frames"]);
+    let blocked = advance(2).send().await?;
+    assert_eq!(blocked.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        blocked.json::<Value>().await?["error"],
+        incompatible["resumeIssue"]
+    );
+
+    sqlx::query("UPDATE replay_runs SET strategy = 'infosys-sma-cross-v1' WHERE id = 1")
+        .execute(&pool)
+        .await?;
+    sqlx::query("DELETE FROM historical_candles")
+        .execute(&pool)
+        .await?;
+    let missing: Value = client
+        .get(&detail)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert!(
+        missing["resumeIssue"]
+            .as_str()
+            .context("missing resume issue")?
+            .contains("Restore")
+    );
+    assert_eq!(missing["frames"], committed["frames"]);
+    check_inputs(&missing);
+    let blocked = advance(2).send().await?;
+    assert_eq!(blocked.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        blocked.json::<Value>().await?["error"],
+        missing["resumeIssue"]
+    );
+    let history: Value = client
+        .get(format!("{base}/history"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    check_inputs(&history[0]);
+    assert_eq!(history[0]["cursor"], 2);
+    assert_eq!(history[0]["resumeIssue"], missing["resumeIssue"]);
+    Ok(())
+}

@@ -89,7 +89,10 @@
     key: `${frame.time}-${index}`, time: frame.time, event,
   }))))
   let selected = $derived(records.find((record) => record.key === selectedKey) ?? records.at(-1))
-  let startTime = $derived(replay ? Date.parse(`${replay.sessionDate}T09:15:00+05:30`) / 1000 : 0)
+  let startTime = $derived(replay ? Date.parse(replay.startTime ?? `${replay.sessionDate}T09:15:00+05:30`) / 1000 : 0)
+  let endTime = $derived(replay?.endTime ? Date.parse(replay.endTime) / 1000
+    : startTime + (replay?.totalSteps ?? 0) * SECONDS_PER_MINUTE)
+  let replayTitle = $derived(replay?.symbol ? `${replay.symbol === 'INFY' ? 'Infosys' : replay.symbol} replay` : 'Saved replay')
   let candles = $derived(aggregate(frames, timeframe, startTime))
   let lastCandle = $derived(candles.at(-1))
   let fromTime = $derived(bucket(startTime, timeframe, startTime))
@@ -97,11 +100,12 @@
   let partial = $derived(Boolean(lastCandle && currentFrame && timeframe > SECONDS_PER_MINUTE
     && lastCandle.time === throughTime && (
       timeframe === 604800 ||
-      currentFrame.time < Math.min(lastCandle.time + timeframe, startTime + (replay?.totalSteps ?? 0) * SECONDS_PER_MINUTE)
+      currentFrame.time < Math.min(lastCandle.time + timeframe, endTime)
     )))
   let equity = $derived(currentFrame?.equityPaise ?? replay?.initialCashPaise ?? 0)
   let markers = $derived(chartMarkers(records, selected?.key, timeframe, startTime))
-  let canAdvance = $derived(Boolean(replay && cursor < replay.totalSteps))
+  let canCommit = $derived(Boolean(replay && !replay.resumeIssue && replay.cursor < replay.totalSteps))
+  let canAdvance = $derived(Boolean(replay && (cursor < replay.cursor || canCommit)))
   let end = $derived(Boolean(replay?.status === 'completed' && cursor === replay.cursor))
   let savedPerformance = $derived(replay?.status === 'completed' ? summarizeReplay(replay) : undefined)
   let closingFrames = $derived(frames.filter(({ candle }) => candle !== null))
@@ -255,9 +259,10 @@
         if (response.status === 404 && kind === 'start') throw new Error('The Infosys snapshot is unavailable.')
         if (response.status === 404) throw new Error('This saved replay is unavailable.')
         if (response.status === 503) throw new Error('The replay service is currently unavailable.')
-        if (response.status === 409) throw new Error(kind === 'start'
-          ? 'Another replay is active with different settings. Open the latest run to continue.'
-          : 'The replay advanced in another view. Reload saved progress to continue.')
+        if (response.status === 409) {
+          const problem = await response.json().catch(() => null)
+          throw new Error(typeof problem?.error === 'string' ? problem.error : 'Reload saved progress and retry.')
+        }
         throw new Error(kind === 'advance' ? 'Could not advance the replay.' : 'Could not open the replay.')
       }
       const next: Replay = await response.json()
@@ -270,7 +275,7 @@
       if (mode === 'setup') useDraftPeriods()
       else {
         if (!exactRun) history.replaceState(history.state, '', replayPath(next.id))
-        if (next.status === 'completed') closeStream()
+        if (next.status === 'completed' || next.resumeIssue) closeStream()
         else connect(next.id)
       }
       return true
@@ -454,7 +459,7 @@
   </div>
 {/snippet}
 
-<section class="replay" aria-label={mode === 'setup' ? 'Backtest setup' : 'Infosys replay'}>
+<section class="replay" aria-label={mode === 'setup' ? 'Backtest setup' : replayTitle}>
   {#if mode === 'setup'}
     <div class="replay-workspace setup-workspace">
       <div class="setup-column">
@@ -533,10 +538,13 @@
       </div>
     </section>
   {:else}
-    {#if failure || reconnecting}
+    {#if failure || replay.resumeIssue || reconnecting}
       <div class="panel notice">
         {#if failure}
           <p class="warning" role="alert">{failure}</p>
+          <button type="button" class="secondary" disabled={busy} onclick={load}>Reload saved progress</button>
+        {:else if replay.resumeIssue}
+          <p class="warning" role="status">{replay.resumeIssue}</p>
           <button type="button" class="secondary" disabled={busy} onclick={load}>Reload saved progress</button>
         {:else}
           <p class="muted" role="status">Reconnecting to replay progress…</p>
@@ -547,9 +555,9 @@
       <section class="panel replay-chart" aria-label="Replay price chart">
         <div class="panel-heading chart-heading">
           <div>
-            <h1>Infosys replay</h1>
-            <p class="muted">NSE · INFY · {replay.strategy}</p>
-            <p class="muted">{marketDate(replay.sessionDate)} · Historical replay · INR</p>
+            <h1>{replayTitle}</h1>
+            <p class="muted">{[replay.venue, replay.symbol, replay.strategy].filter(Boolean).join(' · ')}</p>
+            <p class="muted">{marketDate(replay.sessionDate)} · {marketTime(startTime)}–{marketTime(endTime)} IST</p>
           </div>
           <label>Timeframe
             <select bind:value={timeframe}>
@@ -579,12 +587,12 @@
               </select>
             </label>
             <button type="button" class="secondary" disabled={busy || playing || (!canAdvance && records.at(-1)?.key === selected?.key)} onclick={nextEvent}>Next event</button>
-            <button type="button" class="secondary" disabled={!canAdvance || busy || playing} onclick={() => replay?.status === 'completed' ? showCursor(replay.cursor) : advance('finish')}>Skip to end</button>
+            <button type="button" class="secondary" disabled={!canAdvance || busy || playing} onclick={() => canCommit ? advance('finish') : replay && showCursor(replay.cursor)}>Skip to end</button>
           </div>
           {#if candles.length}
             {#key timeframe}
               <CandleChart {candles} {markers} {fromTime} {throughTime} intervalSeconds={timeframe}
-                showTime={timeframe < 86400} onMarkerClick={(key) => selectedKey = key} label="Infosys replay candlestick chart"
+                showTime={timeframe < 86400} onMarkerClick={(key) => selectedKey = key} label={`${replayTitle} candlestick chart`}
                 fallback="Price chart unavailable. The last closing price is shown below." />
             {/key}
           {:else}
@@ -623,7 +631,7 @@
               {:else if event.type === 'intent'}
                 <p>{intentLabels[event.status]}</p>
               {:else}
-                <p>{quantity.format(event.shares)} INFY {event.shares === 1 ? 'share' : 'shares'} at {inr(event.pricePaise)}</p>
+                <p>{quantity.format(event.shares)} {replay.symbol ?? ''} {event.shares === 1 ? 'share' : 'shares'} at {inr(event.pricePaise)}</p>
               {/if}
             </div>
             {#if event.type === 'hold' || event.type === 'signal'}
@@ -708,7 +716,8 @@
         <dl class="account-metrics">
           <div><dt>Fast average</dt><dd>{replay.config.fastPeriod} candles</dd></div>
           <div><dt>Slow average</dt><dd>{replay.config.slowPeriod} candles</dd></div>
-          <div><dt>Snapshot revision</dt><dd><code>{replay.revision}</code></dd></div>
+          <div><dt>Candle series</dt><dd>{[replay.symbol, replay.interval, replay.source, replay.adjustmentPolicy].filter(Boolean).join(' · ') || 'Unavailable'}</dd></div>
+          <div><dt>Snapshot revision</dt><dd><code>{replay.revision ?? 'Unavailable'}</code></dd></div>
         </dl>
       </details>
       <details class="panel">

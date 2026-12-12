@@ -1,7 +1,17 @@
 export type ReplaySummary = {
   id: number
   strategy: string
-  revision: string
+  revision: string | null
+  symbol?: string | null
+  venue?: string | null
+  currency?: string | null
+  interval?: string | null
+  source?: string | null
+  adjustmentPolicy?: string | null
+  seriesId?: number
+  startTime?: string
+  endTime?: string
+  resumeIssue?: string
   sessionDate: string
   status: 'ready' | 'running' | 'completed'
   cursor: number
