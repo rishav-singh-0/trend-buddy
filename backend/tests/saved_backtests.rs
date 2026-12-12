@@ -621,6 +621,177 @@ async fn stock_pool_reopens_with_each_pinned_revision_and_matches_uninterrupted_
     Ok(())
 }
 
+#[sqlx::test]
+#[ignore = "requires DATABASE_URL for a disposable TimescaleDB instance"]
+async fn stock_pool_replays_the_shared_sessions_of_differently_bounded_calendars(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let (app, client, base, _) = start_app(&pool).await?;
+    let upload_url = format!(
+        "{}/market-data/snapshots",
+        base.trim_end_matches("/replays")
+    );
+    let friday = json!({"sessionDate": "2026-11-27", "candles": [
+        {"time": 1795751100, "open": 100, "high": 100, "low": 100, "close": 100, "volume": 100}
+    ]});
+    let monday = json!({"sessionDate": "2026-11-30", "candles": [
+        {"time": 1796010300, "open": 110, "high": 110, "low": 110, "close": 110, "volume": 100}
+    ]});
+    let mut stocks = Vec::new();
+    for (symbol, source, extra_session) in [
+        ("INFY", "calendar-a", Some(("2026-11-26", false))),
+        ("TCS", "calendar-b", None),
+        ("TCS", "calendar-c", Some(("2026-11-28", true))),
+    ] {
+        let mut days = vec![
+            json!({"sessionDate": "2026-11-27", "kind": "regular"}),
+            json!({"sessionDate": "2026-11-28", "kind": "closed"}),
+            json!({"sessionDate": "2026-11-29", "kind": "closed"}),
+            json!({"sessionDate": "2026-11-30", "kind": "regular"}),
+        ];
+        let mut sessions = vec![friday.clone(), monday.clone()];
+        if let Some((date, inside_range)) = extra_session {
+            let index = usize::from(inside_range);
+            sessions.insert(index, json!({"sessionDate": date, "candles": []}));
+            if inside_range {
+                days[index]["kind"] = json!("regular");
+            } else {
+                days.insert(index, json!({"sessionDate": date, "kind": "regular"}));
+            }
+        }
+        let response = client
+            .post(&upload_url)
+            .json(&json!({
+                "symbol": symbol, "venue": "NSE", "interval": "1m", "source": "pool-fixture",
+                "adjustmentPolicy": "raw", "sessionKind": "regular",
+                "instrument": {"tickSize": 0.05, "lotSize": 1},
+                "sessions": sessions, "calendar": {"source": source, "days": days}
+            }))
+            .send()
+            .await?;
+        let status = response.status();
+        let uploaded: Value = response.json().await?;
+        assert_eq!(status, StatusCode::CREATED, "{uploaded}");
+        stocks.push(json!({"symbol": symbol, "revision": uploaded["revision"]}));
+    }
+    let mismatch = client
+        .post(&base)
+        .json(&json!({"fastPeriod": 1, "slowPeriod": 2, "pool": {
+            "sessionDate": "2026-11-27", "endSessionDate": "2026-11-30",
+            "stocks": [stocks[0], stocks[2]]
+        }}))
+        .send()
+        .await?;
+    assert_eq!(mismatch.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let mismatch: Value = mismatch.json().await?;
+    assert!(
+        mismatch["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("session windows")
+    );
+
+    let payload = json!({"fastPeriod": 1, "slowPeriod": 2, "pool": {
+        "sessionDate": "2026-11-27", "endSessionDate": "2026-11-30", "stocks": stocks[..2]
+    }});
+    let response = client.post(&base).json(&payload).send().await?;
+    let status = response.status();
+    let started: Value = response.json().await?;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    assert_eq!(started["totalSteps"], 750);
+    let id = started["id"].as_i64().context("missing run ID")?;
+
+    let change_calendar_id = "UPDATE snapshot_ranges ranges SET calendar_id = $2
+        FROM snapshot_revisions revision
+        WHERE ranges.snapshot_revision_id = revision.id
+          AND revision.content_hash = decode($1, 'hex')";
+    let secondary_revision = stocks[1]["revision"]
+        .as_str()
+        .context("missing TCS revision")?;
+    let secondary_calendar_id: String = sqlx::query_scalar(
+        "SELECT ranges.calendar_id FROM snapshot_ranges ranges
+         JOIN snapshot_revisions revision ON ranges.snapshot_revision_id = revision.id
+         WHERE revision.content_hash = decode($1, 'hex')",
+    )
+    .bind(secondary_revision)
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query(change_calendar_id)
+        .bind(secondary_revision)
+        .bind("changed-calendar")
+        .execute(&pool)
+        .await?;
+    let refused = client
+        .post(format!("{base}/{id}/advance"))
+        .json(&json!({"action": "finish", "expectedCursor": 0}))
+        .send()
+        .await?;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    sqlx::query(change_calendar_id)
+        .bind(secondary_revision)
+        .bind(secondary_calendar_id)
+        .execute(&pool)
+        .await?;
+
+    drop(app);
+    let (_app, client, base, _) = start_app(&pool).await?;
+    let reopened: Value = client
+        .get(format!("{base}/{id}"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(reopened, started);
+    let completed: Value = client
+        .post(format!("{base}/{id}/advance"))
+        .json(&json!({"action": "finish", "expectedCursor": 0}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(completed["cursor"], 750);
+    assert_eq!(
+        completed["frames"][0]["stockPool"]["stocks"][1]["candle"]["closePaise"],
+        10_000
+    );
+    assert_eq!(
+        completed["frames"][375]["stockPool"]["stocks"][1]["candle"]["closePaise"],
+        11_000
+    );
+    let regular: Value = client
+        .post(format!(
+            "{}/market-data/snapshots",
+            base.trim_end_matches("/replays")
+        ))
+        .json(&json!({
+            "symbol": "TCS", "venue": "NSE", "interval": "1m", "source": "pool-fixture",
+            "adjustmentPolicy": "raw", "sessionKind": "regular",
+            "instrument": {"tickSize": 0.05, "lotSize": 1},
+            "sessionDate": "2026-11-27", "candles": friday["candles"]
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let single_session: Value = client
+        .post(&base)
+        .json(&json!({"fastPeriod": 1, "slowPeriod": 2, "pool": {
+            "sessionDate": "2026-11-27",
+            "stocks": [{"symbol": "TCS", "revision": regular["revision"]}, stocks[0]]
+        }}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(single_session["totalSteps"], 375);
+    assert!(single_session["resumeIssue"].is_null());
+    Ok(())
+}
+
 async fn start_app(
     pool: &PgPool,
 ) -> anyhow::Result<(tokio::process::Child, Client, String, Value)> {

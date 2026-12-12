@@ -522,12 +522,13 @@ async fn resolve_pool_inputs(
         inputs.push((input, revision));
     }
     let (first, _) = &inputs[0];
-    if inputs.iter().any(|(input, _)| {
-        input.pool_calendar() != first.pool_calendar() || input.windows != first.windows
-    }) {
+    if inputs
+        .iter()
+        .any(|(input, _)| input.windows != first.windows)
+    {
         return Err(api_error(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "Choose snapshot revisions with the same trading calendar and session windows",
+            "Choose snapshot revisions with the same selected NSE session windows",
         ));
     }
     Ok(inputs)
@@ -1235,7 +1236,7 @@ async fn verify_stock_pool(
         .date_naive()
         .to_string();
     let mut data = Vec::with_capacity(stocks.len());
-    for stock in stocks {
+    for (index, stock) in stocks.iter().enumerate() {
         let input = match resolve_input(
             connection,
             Some(Selection {
@@ -1255,7 +1256,9 @@ async fn verify_stock_pool(
             }
             Err(_) => return Ok(Err(ResumeIssue::UnavailableCandles)),
         };
-        if Some(input.pool_calendar()) != run.calendar_id.as_deref()
+        if (index == 0 && Some(input.pool_calendar()) != run.calendar_id.as_deref())
+            || input.start != run.start_time
+            || input.end != run.end_time
             || run
                 .session_windows
                 .as_ref()

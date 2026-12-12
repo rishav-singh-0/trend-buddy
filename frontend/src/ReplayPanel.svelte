@@ -203,19 +203,35 @@
     }
   }
 
-  async function checkStock(
-    signal: AbortSignal, stock: StockSelection, sessions: Snapshot[], calendarId?: string,
-  ) {
+  function selectedWindows(snapshot: Snapshot, firstDate: string, lastDate: string) {
+    return snapshot.range?.days.filter(({ sessionDate, startsAt }) =>
+      startsAt !== null && sessionDate >= firstDate && sessionDate <= lastDate)
+      ?? [{
+        sessionDate: snapshot.sessionDate,
+        startsAt: `${snapshot.sessionDate}T03:45:00Z`,
+        endsAt: `${snapshot.sessionDate}T10:00:00Z`,
+      }]
+  }
+
+  async function checkStock(signal: AbortSignal, stock: StockSelection, sessions: Snapshot[]) {
     try {
       const states = await Promise.all(sessions.map(({ sessionDate }) => loadSnapshot(signal, stock.revision, sessionDate)))
+      const firstDate = sessions[0].sessionDate
+      const lastDate = sessions[sessions.length - 1].sessionDate
+      const expectedWindows = selectedWindows(sessions[0], firstDate, lastDate)
+      const mismatch = { stock, error: 'Choose a revision with the same selected NSE session windows.' }
       let observedCount = 0
       for (const [index, state] of states.entries()) {
         if (state.kind === 'signed-out') onSignedOut?.()
         if (state.kind !== 'ready') return { stock, error: 'Choose a revision covering the selected sessions.' }
         const snapshot = state.snapshot
         if (snapshot.symbol !== stock.symbol || snapshot.currency !== 'INR'
-          || snapshot.range?.calendarId !== calendarId || snapshot.expectedCount !== sessions[index].expectedCount) {
-          return { stock, error: 'Choose a revision with the same NSE trading calendar.' }
+          || snapshot.expectedCount !== sessions[index].expectedCount) return mismatch
+        if (index === 0) {
+          const windows = selectedWindows(snapshot, firstDate, lastDate)
+          if (windows.length !== expectedWindows.length || windows.some(({ sessionDate, startsAt, endsAt }, i) =>
+            sessionDate !== expectedWindows[i].sessionDate || startsAt !== expectedWindows[i].startsAt
+            || endsAt !== expectedWindows[i].endsAt)) return mismatch
         }
         observedCount += snapshot.observedCount
       }
@@ -232,7 +248,7 @@
     additionalCoverage = []
     if (!primary || !sessions.length || !stocks.length) return
     const controller = new AbortController()
-    void Promise.all(stocks.map((stock) => checkStock(controller.signal, stock, sessions, primary.range?.calendarId)))
+    void Promise.all(stocks.map((stock) => checkStock(controller.signal, stock, sessions)))
       .then((checked) => { if (!controller.signal.aborted) additionalCoverage = checked })
     return () => controller.abort()
   })
