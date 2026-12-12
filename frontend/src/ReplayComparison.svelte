@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { marketDateRange } from './market-data'
-  import { costProfileLabel, stockPoolLabel, summarizeReplay, type ReplayResult, type ReplaySummary, type TradeCounts } from './replay-comparison'
+  import { marketDateRange, marketDateTime } from './market-data'
+  import { costProfileLabel, replayCandleDataLabel, replayInputDifferences, stockPoolLabel, summarizeReplay, type ReplayResult, type ReplaySummary, type TradeCounts } from './replay-comparison'
 
   let { onSignedOut }: { onSignedOut?: () => void } = $props()
 
@@ -21,26 +21,21 @@
 
   let canCompare = $derived(firstId !== undefined && secondId !== undefined && firstId !== secondId)
   let scopeDifference = $derived(results.length === 2
-    ? [
-        stockPoolLabel(results[0].run) !== stockPoolLabel(results[1].run) ? 'stock pools' : '',
-        revisionLabel(results[0].run) !== revisionLabel(results[1].run) ? 'snapshot revisions' : '',
-        results[0].run.startTime !== results[1].run.startTime ||
-        results[0].run.endTime !== results[1].run.endTime ||
-        results[0].run.sessionDate !== results[1].run.sessionDate ||
-        results[0].run.endSessionDate !== results[1].run.endSessionDate ? 'market ranges' : '',
-        results[0].run.calendarId !== results[1].run.calendarId ? 'market calendars' : '',
-        results[0].run.compiledBuild && results[1].run.compiledBuild &&
-        results[0].run.compiledBuild.workerChecksum !== results[1].run.compiledBuild.workerChecksum ? 'compiled worker builds' : '',
-        results[0].run.interval !== results[1].run.interval ? 'candle intervals' : '',
-        results[0].run.initialCashPaise !== results[1].run.initialCashPaise ? 'starting cash' : '',
-      ].filter(Boolean).join(', ')
+    ? replayInputDifferences(results[0].run, results[1].run).join(', ')
     : '')
   let settings = $derived([
     { label: 'Strategy version', values: results.map(({ run }) => run.strategy) },
-    { label: 'Worker checksum', values: results.map(({ run }) => run.compiledBuild?.workerChecksum.slice(0, 12) ?? 'Unrecorded') },
+    { label: 'Worker checksum', values: results.map(({ run }) => run.compiledBuild?.workerChecksum ?? 'Unrecorded') },
     { label: 'Stock pool', values: results.map(({ run }) => stockPoolLabel(run)) },
-    { label: 'Snapshot revision', values: results.map(({ run }) => revisionLabel(run)) },
+    { label: 'Snapshot revision', values: results.map(({ run }) => replayCandleDataLabel(run, 'revision')) },
+    { label: 'Candle source', values: results.map(({ run }) => replayCandleDataLabel(run, 'source')) },
+    { label: 'Candle adjustment', values: results.map(({ run }) => replayCandleDataLabel(run, 'adjustmentPolicy')) },
+    { label: 'Venue', values: results.map(({ run }) => run.venue ?? 'Unavailable') },
+    { label: 'Currency', values: results.map(({ run }) => run.currency ?? 'Unavailable') },
     { label: 'Market range', values: results.map(({ run }) => marketDateRange(run.sessionDate, run.endSessionDate)) },
+    { label: 'Replay window', values: results.map(({ run }) => run.startTime && run.endTime
+      ? `${marketDateTime(Date.parse(run.startTime) / 1000)} – ${marketDateTime(Date.parse(run.endTime) / 1000)}`
+      : 'Unavailable') },
     { label: 'Candle interval', values: results.map(({ run }) => run.interval ?? 'Unavailable') },
     { label: 'Trading calendar', values: results.map(({ run }) => run.calendarId ?? 'Regular session') },
     { label: 'Candle coverage', values: results.map(({ run }) => run.stockPool?.map((stock) =>
@@ -50,6 +45,7 @@
     { label: 'Slow average', values: results.map(({ run }) => `${run.config.slowPeriod} candles`) },
     { label: 'Starting cash', values: results.map(({ run }) => inr(run.initialCashPaise)) },
     { label: 'Simulation cost profile', values: results.map(({ run }) => costProfileLabel(run.costProfile)) },
+    { label: 'Simulation cost model', values: results.map(({ run }) => run.costProfile?.model ?? 'Legacy settings') },
     { label: 'Fixed charge per executed order', values: results.map(({ run }) => inr(run.chargePaise)) },
     { label: 'Adverse slippage per share', values: results.map(({ run }) => inr(run.slippagePaise)) },
   ])
@@ -88,10 +84,6 @@
     if (!counts) return 'Unavailable'
     const winRate = counts.closed ? rate(counts.wins / counts.closed) : 'win rate unavailable'
     return `${counts.wins} of ${counts.closed} (${winRate})`
-  }
-
-  function revisionLabel(run: ReplaySummary) {
-    return run.stockPool?.map(({ symbol, revision }) => `${symbol} ${revision}`).join(' · ') ?? run.revision
   }
 
   function optionLabel(run: ReplaySummary) {
@@ -216,9 +208,9 @@
 
     {#if results.length}
       {#if scopeDifference}
-        <p class="scope warning" role="status">The runs use different {scopeDifference}. Consider these differences when interpreting the results.</p>
+        <p class="scope warning" role="status">These runs differ in {scopeDifference}.</p>
       {:else}
-        <p class="scope muted" role="status">These runs use the same stock pool, snapshot revision, market session, and starting cash.</p>
+        <p class="scope muted" role="status">The recorded data and simulation baselines match.</p>
       {/if}
       <table aria-label="Saved backtest settings and results">
         <thead>

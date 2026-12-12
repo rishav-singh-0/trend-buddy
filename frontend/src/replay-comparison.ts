@@ -215,6 +215,37 @@ export function stockPoolLabel(run: ReplaySummary) {
   return run.stockPool?.map(({ symbol }) => symbol).join(', ') ?? run.symbol ?? 'Unknown stock'
 }
 
+type CandleDataField = 'revision' | 'source' | 'adjustmentPolicy'
+
+export function replayCandleDataLabel(run: ReplaySummary, field: CandleDataField) {
+  return run.stockPool?.map((stock) => `${stock.symbol} ${stock[field]}`).join(' · ')
+    ?? run[field] ?? 'Unavailable'
+}
+
+export function replayInputDifferences(first: ReplayResult, second: ReplayResult) {
+  const data = (run: ReplayResult, field: CandleDataField) =>
+    JSON.stringify(run.stockPool?.map((stock) => stock[field]) ?? [run[field]])
+
+  return [
+    stockPoolLabel(first) !== stockPoolLabel(second) ? 'stock pools' : '',
+    data(first, 'revision') !== data(second, 'revision') ? 'snapshot revisions' : '',
+    data(first, 'source') !== data(second, 'source') ? 'candle sources' : '',
+    data(first, 'adjustmentPolicy') !== data(second, 'adjustmentPolicy') ? 'candle adjustments' : '',
+    first.startTime !== second.startTime || first.endTime !== second.endTime
+      || first.sessionDate !== second.sessionDate
+      || (first.endSessionDate ?? first.sessionDate) !== (second.endSessionDate ?? second.sessionDate)
+      ? 'market ranges' : '',
+    first.calendarId !== second.calendarId ? 'market calendars' : '',
+    first.compiledBuild?.workerChecksum !== second.compiledBuild?.workerChecksum ? 'compiled worker builds' : '',
+    first.venue !== second.venue ? 'venues' : '',
+    first.currency !== second.currency ? 'currencies' : '',
+    first.interval !== second.interval ? 'candle intervals' : '',
+    first.initialCashPaise !== second.initialCashPaise ? 'starting cash' : '',
+    first.chargePaise !== second.chargePaise || first.slippagePaise !== second.slippagePaise
+      || first.costProfile?.model !== second.costProfile?.model ? 'simulation costs' : '',
+  ].filter(Boolean)
+}
+
 export type TradeCounts = NonNullable<ReturnType<typeof closedTrades>>['all']
 
 export function summarizeReplay(run: ReplayResult) {

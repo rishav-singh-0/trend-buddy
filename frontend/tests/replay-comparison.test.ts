@@ -1,7 +1,7 @@
 import { deepStrictEqual } from 'node:assert'
 import { test } from 'node:test'
 
-import { summarizeReplay, type ReplayResult } from '../src/replay-comparison.ts'
+import { replayInputDifferences, summarizeReplay, type ReplayResult } from '../src/replay-comparison.ts'
 
 const profile = {
   id: 1,
@@ -133,4 +133,30 @@ test('buy-and-hold is unavailable when the simulated cutoff sale cannot execute'
     }
     deepStrictEqual(summarizeReplay(run).benchmark, undefined)
   }
+})
+
+
+test('comparison identifies different data and execution assumptions from the saved runs', () => {
+  const stockPool = ['INFY', 'TCS'].map((symbol) => ({
+    symbol, revision: 'revision-1', source: 'original', adjustmentPolicy: 'raw', observedCount: 2,
+  }))
+  const original: ReplayResult = { ...singleStock, stockPool }
+  const changed: ReplayResult = {
+    ...original,
+    stockPool: [stockPool[0], { ...stockPool[1], source: 'revised', adjustmentPolicy: 'adjusted' }],
+    costProfile: { ...profile, model: 'another-model' },
+    chargePaise: 6_000,
+  }
+  deepStrictEqual(replayInputDifferences(original, changed), [
+    'candle sources', 'candle adjustments', 'simulation costs',
+  ])
+})
+
+test('comparison keeps lookback changes comparable when the saved inputs match', () => {
+  const rerun = {
+    ...singleStock,
+    endSessionDate: singleStock.sessionDate,
+    config: { fastPeriod: 3, slowPeriod: 5 },
+  }
+  deepStrictEqual(replayInputDifferences(singleStock, rerun), [])
 })
