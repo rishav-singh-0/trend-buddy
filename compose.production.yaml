@@ -1,0 +1,37 @@
+name: trend-buddy-production
+
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    environment:
+      PORT: "8080"
+      BIND_HOST: "0.0.0.0"
+      DATABASE_URL: postgres://trend_buddy:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@db:5432/trend_buddy
+      APP_PUBLIC_ORIGIN: https://${APP_PUBLIC_HOST:?Set APP_PUBLIC_HOST to the public DNS name}
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:?Set GITHUB_CLIENT_ID}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:?Set GITHUB_CLIENT_SECRET}
+      GITHUB_ALLOWED_USER_ID: ${GITHUB_ALLOWED_USER_ID:?Set GITHUB_ALLOWED_USER_ID}
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: timescale/timescaledb:2.32.3-pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: trend_buddy
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      POSTGRES_DB: trend_buddy
+    volumes:
+      - timescale_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+
+volumes:
+  timescale_data:
