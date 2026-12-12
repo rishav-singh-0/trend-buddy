@@ -936,24 +936,7 @@ async fn stock_pool_replays_the_shared_sessions_of_differently_bounded_calendars
 async fn saved_replay_pins_the_selected_cost_profile_and_commits_costed_fills(
     pool: PgPool,
 ) -> anyhow::Result<()> {
-    sqlx::raw_sql(
-        "INSERT INTO venues (code) VALUES ('NSE');
-         INSERT INTO instruments (venue_id, symbol, asset_class, currency, tick_size, lot_size)
-            VALUES (1, 'INFY', 'equity', 'INR', 0.05, 1);
-         INSERT INTO data_sources (code) VALUES ('saved-fixture');
-         INSERT INTO candle_series (instrument_id, data_source_id, interval_code, adjustment_policy, price_scale, quantity_scale)
-            VALUES (1, 1, '1m', 'unadjusted', 2, 0);
-         INSERT INTO snapshot_revisions (content_hash) VALUES (decode(repeat('a1', 32), 'hex'));
-         INSERT INTO snapshot_series
-            VALUES (1, 1, '2025-09-15T03:45:00Z', '2025-09-15T10:00:00Z');
-         INSERT INTO historical_candles VALUES
-            (1, 1, '2025-09-15T03:45:00Z', 10000, 10000, 10000, 10000, 100),
-            (1, 1, '2025-09-15T03:46:00Z', 10000, 10000, 9000, 9000, 100),
-            (1, 1, '2025-09-15T03:47:00Z', 9000, 11000, 9000, 11000, 100),
-            (1, 1, '2025-09-15T03:48:00Z', 12000, 14000, 12000, 14000, 100);",
-    )
-    .execute(&pool)
-    .await?;
+    seed_cost_profile_candles(&pool).await?;
 
     let (_app, client, base, _) = start_app(&pool).await?;
     let profiles = format!("{base}/cost-profiles");
@@ -1070,6 +1053,138 @@ async fn saved_replay_pins_the_selected_cost_profile_and_commits_costed_fills(
         .json()
         .await?;
     assert!(listed.contains(&original) && listed.contains(&replacement));
+    Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires DATABASE_URL for a disposable TimescaleDB instance"]
+async fn broker_profiles_are_available_and_pinned_on_saved_replays(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    seed_cost_profile_candles(&pool).await?;
+    let (_app, client, base, _) = start_app(&pool).await?;
+    let profiles = format!("{base}/cost-profiles");
+    let listed: Vec<Value> = client
+        .get(&profiles)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let mut draft = json!({
+        "fastPeriod": 1, "slowPeriod": 2,
+        "selection": { "symbol": "INFY", "sessionDate": "2025-09-15", "revision": "a1".repeat(32) }
+    });
+    let zerodha = listed
+        .iter()
+        .find(|profile| profile["model"] == "zerodha-nse-cash-v1")
+        .context("Zerodha must be available without creating a profile")?;
+    assert_eq!(zerodha["id"], -1);
+    assert_eq!(zerodha["broker"]["type"], "zerodhaNseCashV1");
+
+    let custom: Value = client
+        .post(&profiles)
+        .json(&json!({
+            "name": "Side-specific", "buyChargePaise": 20, "sellChargePaise": 50,
+            "slippagePaise": 5
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(custom["model"], "custom-side-charge-v1");
+    assert_eq!(
+        custom["broker"],
+        json!({
+            "type": "custom", "buyChargePaise": 20, "sellChargePaise": 50
+        })
+    );
+    for invalid in [
+        json!({"name": "Mixed", "chargePaise": 10, "buyChargePaise": 20, "sellChargePaise": 50, "slippagePaise": 5}),
+        json!({"name": "Missing sell", "buyChargePaise": 20, "slippagePaise": 5}),
+        json!({"name": "All zero", "buyChargePaise": 0, "sellChargePaise": 0, "slippagePaise": 0}),
+        json!({"name": "Too high", "buyChargePaise": 0, "sellChargePaise": 1_000_001, "slippagePaise": 0}),
+    ] {
+        assert_eq!(
+            client.post(&profiles).json(&invalid).send().await?.status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
+    for (profile, expected_cash) in [(&custom, 1_001_920), (zerodha, 1_001_989)] {
+        draft["costProfileId"] = profile["id"].clone();
+        let run: Value = client
+            .post(&base)
+            .json(&draft)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(run["costProfile"], *profile);
+        assert_eq!(run["engineVersion"], 6);
+        let endpoint = format!("{base}/{}/advance", run["id"]);
+        let step: Value = client
+            .post(&endpoint)
+            .json(&json!({"action": "step", "expectedCursor": 0}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(step["costProfile"], *profile);
+        if profile == &custom {
+            // Simulate removing a saved profile. The committed run owns its broker parameters.
+            sqlx::query("DELETE FROM replay_cost_profiles WHERE id = $1")
+                .bind(profile["id"].as_i64().context("missing saved profile ID")?)
+                .execute(&pool)
+                .await?;
+            let resumed: Value = client
+                .post(&base)
+                .json(&draft)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            assert_eq!(resumed["id"], run["id"]);
+            assert_eq!(resumed["costProfile"], *profile);
+        }
+        let finished: Value = client
+            .post(&endpoint)
+            .json(&json!({"action": "finish", "expectedCursor": 1}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(finished["costProfile"], *profile);
+        assert_eq!(finished["frames"][0], step["frames"][0]);
+        assert_eq!(finished["cashPaise"], expected_cash);
+    }
+    Ok(())
+}
+
+async fn seed_cost_profile_candles(pool: &PgPool) -> anyhow::Result<()> {
+    sqlx::raw_sql(
+        "INSERT INTO venues (code) VALUES ('NSE');
+         INSERT INTO instruments (venue_id, symbol, asset_class, currency, tick_size, lot_size)
+            VALUES (1, 'INFY', 'equity', 'INR', 0.05, 1);
+         INSERT INTO data_sources (code) VALUES ('saved-fixture');
+         INSERT INTO candle_series (instrument_id, data_source_id, interval_code, adjustment_policy, price_scale, quantity_scale)
+            VALUES (1, 1, '1m', 'unadjusted', 2, 0);
+         INSERT INTO snapshot_revisions (content_hash) VALUES (decode(repeat('a1', 32), 'hex'));
+         INSERT INTO snapshot_series
+            VALUES (1, 1, '2025-09-15T03:45:00Z', '2025-09-15T10:00:00Z');
+         INSERT INTO historical_candles VALUES
+            (1, 1, '2025-09-15T03:45:00Z', 10000, 10000, 10000, 10000, 100),
+            (1, 1, '2025-09-15T03:46:00Z', 10000, 10000, 9000, 9000, 100),
+            (1, 1, '2025-09-15T03:47:00Z', 9000, 11000, 9000, 11000, 100),
+            (1, 1, '2025-09-15T03:48:00Z', 12000, 14000, 12000, 14000, 100);",
+    )
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
