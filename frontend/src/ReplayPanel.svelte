@@ -54,7 +54,6 @@
   const draftRevision = params.get('revision')
   const draftDate = params.get('sessionDate')
   const draftSymbol = params.get('symbol')
-  const draftStrategy = params.get('strategy')
   const hasDraftSelection = draftRevision !== null || draftDate !== null || draftSymbol !== null
 
   function replayPath(id: number, from?: number) {
@@ -145,7 +144,6 @@
       slow: slowPeriod?.toString() ?? '',
     })
     if (exactRun) draft.set('run', String(requestedId))
-    if (draftStrategy) draft.set('strategy', draftStrategy)
     return draft
   }
 
@@ -513,7 +511,7 @@
         <section class="panel" aria-labelledby="replay-settings-title">
           <header class="panel-heading"><h2 id="replay-settings-title">Strategy and parameters</h2></header>
           <div class="setup-content">
-            <p class="muted">Moving-average crossover · {draftStrategy ?? replay?.strategy ?? example?.strategy ?? 'infosys-sma-cross-v1'}</p>
+            <p class="muted">Moving-average crossover · {replay?.strategy ?? example?.strategy ?? 'infosys-sma-cross-v1'}</p>
             {#if !exactRun || replay}{@render setupForm()}{/if}
           </div>
         </section>

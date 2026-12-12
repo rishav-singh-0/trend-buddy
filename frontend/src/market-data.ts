@@ -48,8 +48,8 @@ export async function loadWorkspaceExample(signal: AbortSignal, onSignedOut?: ()
 }
 
 export function exampleQuery(example: WorkspaceExample, query = new URLSearchParams()) {
-  const { strategy, symbol, revision, sessionDate } = example
-  for (const [key, value] of Object.entries({ strategy, symbol, revision, sessionDate })) {
+  const { symbol, revision, sessionDate } = example
+  for (const [key, value] of Object.entries({ symbol, revision, sessionDate })) {
     query.set(key, value)
   }
   return query
@@ -93,7 +93,7 @@ export async function loadSnapshot(
   const path = `/api/market-data/snapshots/${encodeURIComponent(revision)}`
   const query = sessionDate === undefined ? '' : `?${new URLSearchParams({ sessionDate })}`
   const endpoint = path + query
-  const response = await fetch(endpoint, { signal })
+  const response = await fetch(endpoint, { signal, cache: 'no-store' })
 
   if (response.status === 401) return { kind: 'signed-out' }
   if (response.status === 404) {

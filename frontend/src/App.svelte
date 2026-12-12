@@ -45,7 +45,7 @@
     { href: '/paper', label: 'Paper', active: paperPage },
   ]
   const setupDraft = new URLSearchParams()
-  for (const key of ['fast', 'slow', 'run', 'strategy']) {
+  for (const key of ['fast', 'slow', 'run']) {
     const value = query.get(key)
     if (value !== null) setupDraft.set(key, value)
   }
