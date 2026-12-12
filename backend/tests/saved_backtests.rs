@@ -499,6 +499,12 @@ async fn stock_pool_reopens_with_each_pinned_revision_and_matches_uninterrupted_
         assert_eq!(started["stockPool"][i]["observedCount"], 4);
     }
     let id = started["id"].as_i64().context("missing run ID")?;
+    let engine_version: i16 =
+        sqlx::query_scalar("SELECT engine_version FROM replay_runs WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(engine_version, 4);
     let first: Value = client
         .post(format!("{base}/{id}/advance"))
         .json(&json!({"action": "step", "expectedCursor": 0}))
@@ -583,7 +589,7 @@ async fn stock_pool_reopens_with_each_pinned_revision_and_matches_uninterrupted_
             .any(|event| event["symbol"] == "INFY" && event["type"] == "openingMissed")
     );
     assert!(
-        finished["frames"][376]["stockPool"]["events"]
+        finished["frames"][375]["stockPool"]["events"]
             .as_array()
             .unwrap()
             .iter()
@@ -618,6 +624,36 @@ async fn stock_pool_reopens_with_each_pinned_revision_and_matches_uninterrupted_
         .json()
         .await?;
     assert_eq!(uninterrupted["frames"], finished["frames"]);
+
+    let legacy: Value = client
+        .post(&base)
+        .json(&payload)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let legacy_id = legacy["id"].as_i64().context("missing legacy run ID")?;
+    sqlx::query("UPDATE replay_runs SET engine_version = 3 WHERE id = $1")
+        .bind(legacy_id)
+        .execute(&pool)
+        .await?;
+    let legacy_finished: Value = client
+        .post(format!("{base}/{legacy_id}/advance"))
+        .json(&json!({"action": "finish", "expectedCursor": 0}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert!(
+        legacy_finished["frames"][376]["stockPool"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["symbol"] == "INFY" && event["status"] == "insufficientCash")
+    );
+    assert_eq!(legacy_finished["equityPaise"], finished["equityPaise"]);
     Ok(())
 }
 
