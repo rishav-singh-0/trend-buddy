@@ -16,6 +16,8 @@ This spec describes how to build and host private historical replay and live pap
 
 Historical replay, live candlestick streaming, and paper operation are required end-product capabilities. The sequence below describes the order of integration and the checks at each layer. See the [product scope](SPEC.md#end-product-scope) for the complete set of confirmed capabilities.
 
+For a multi-session backtest, select one immutable snapshot revision per symbol that covers the entire requested range. If the source data is supplied as separate daily files, publish the range as a single revision before creating the backtest.
+
 1. Verify the [replay adoption fixtures](#nautilustrader-adoption-test) headlessly through the native strategy submission path. Use the labeled synthetic fixture with 362 of 375 candles for gap cases and the 31 December 2025 archive for the built-in example.
 2. Connect candle storage, the replay worker, and Axum commands, queries, and committed progress. Verify deterministic recovery from pinned inputs and preservation of existing candle revision IDs.
 3. Build Dashboard and the Compact record replay in Svelte using the approved design. Verify cursor, event, and account behavior together, including independent chart timeframe changes.
