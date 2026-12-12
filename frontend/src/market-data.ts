@@ -51,6 +51,7 @@ export interface WorkspaceExample {
   symbol: string
   revision: string
   sessionDate: string
+  endSessionDate?: string
 }
 
 export const workspaceExamplePath = '/api/workspace/example'
@@ -63,10 +64,12 @@ export async function loadWorkspaceExample(signal: AbortSignal, onSignedOut?: ()
 }
 
 export function exampleQuery(example: WorkspaceExample, query = new URLSearchParams()) {
-  const { symbol, revision, sessionDate } = example
+  const { symbol, revision, sessionDate, endSessionDate } = example
   for (const [key, value] of Object.entries({ symbol, revision, sessionDate })) {
     query.set(key, value)
   }
+  if (endSessionDate) query.set('endSessionDate', endSessionDate)
+  else query.delete('endSessionDate')
   return query
 }
 

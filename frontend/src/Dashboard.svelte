@@ -28,7 +28,7 @@
   let runs = $state.raw<ReplaySummary[]>()
   let example = $state<WorkspaceExample>()
   let exampleLabel = $derived(example?.symbol === 'INFY' ? 'Infosys' : example?.symbol)
-  let canRunExample = $derived(snapshot && !replaySelectionIssue(snapshot))
+  let canRunExample = $derived(snapshot && (example?.endSessionDate || !replaySelectionIssue(snapshot)))
   let snapshot = $state.raw<Snapshot>()
   let latestNet = $state<number>()
   let unavailable = $state<string[]>([])
@@ -125,6 +125,9 @@
 {#snippet exampleCard()}
   <section class="panel example-body" aria-labelledby="example-title">
     <h2 id="example-title">{exampleLabel ? `${exampleLabel} example` : 'Workspace example'}</h2>
+    {#if example?.endSessionDate}
+      <p>Saved range · {marketDateRange(example.sessionDate, example.endSessionDate)}</p>
+    {/if}
     {#if example && canRunExample}
       <p class="muted">Follow a moving-average buy signal through to its simulated fill.</p>
       <a class="button" href={`/backtests/setup?${exampleQuery(example)}`}>Run {exampleLabel} example</a>
@@ -147,7 +150,7 @@
   <section class="panel dashboard-chart" aria-labelledby="dashboard-chart-title">
     <header class="panel-heading">
       <h2 id="dashboard-chart-title">{exampleLabel ?? 'Example prices'} {#if example}<span class="instrument-symbol">{example.symbol === 'INFY' ? 'INFY · NSE' : 'NSE'}</span>{/if}</h2>
-      {#if snapshot}<span class="muted">1 min · {marketDate(snapshot.sessionDate)}</span>{/if}
+      {#if snapshot}<span class="muted">1 min · {example?.endSessionDate ? 'First session · ' : ''}{marketDate(snapshot.sessionDate)}</span>{/if}
     </header>
     {#if snapshot}
       <div class="dashboard-coverage">

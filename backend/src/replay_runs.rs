@@ -425,12 +425,6 @@ async fn resolve_input(
             "Choose an NSE equity snapshot priced in INR",
         ));
     }
-    let invalid_range = || {
-        api_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "Choose an ordered range from one verified revision with both dates on trading sessions",
-        )
-    };
     let declared_calendar = stored.range.as_ref().map(|range| range.calendar_id.clone());
     let (end, calendar_id, windows) = if end_date == date {
         let regular = snapshot_import::Session::regular(date);
@@ -446,32 +440,12 @@ async fn resolve_input(
             vec![session.starts_at.timestamp()..session.ends_at.timestamp()],
         )
     } else {
-        let coverage = stored.range.ok_or_else(invalid_range)?;
-        let days: Vec<_> = coverage
-            .days
+        let (days, end) = stored.range_bounds(&session, end_date)?;
+        let windows: Vec<_> = days
             .iter()
-            .filter(|day| day.session_date >= date && day.session_date <= end_date)
-            .collect();
-        let mut dates = date.iter_days().take_while(|day| *day <= end_date);
-        if days
-            .iter()
-            .any(|day| Some(day.session_date) != dates.next())
-            || dates.next().is_some()
-        {
-            return Err(invalid_range());
-        }
-        let end = days
-            .last()
-            .and_then(|day| day.ends_at)
-            .ok_or_else(invalid_range)?;
-        if end > stored.ends_at || session.starts_at < stored.starts_at {
-            return Err(invalid_range());
-        }
-        let windows = days
-            .into_iter()
             .filter_map(|day| Some(day.starts_at?.timestamp()..day.ends_at?.timestamp()))
             .collect();
-        (end, Some(coverage.calendar_id), windows)
+        (end, declared_calendar.clone(), windows)
     };
     Ok(ReplayInput {
         revision_id: stored.revision_id,

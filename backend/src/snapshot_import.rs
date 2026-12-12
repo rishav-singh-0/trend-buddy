@@ -539,6 +539,43 @@ pub(crate) struct StoredSnapshot {
     pub(crate) range: Option<RangeCoverage>,
 }
 
+impl StoredSnapshot {
+    pub(crate) fn range_bounds(
+        &self,
+        start: &Session,
+        end: NaiveDate,
+    ) -> Result<(&[RangeDay], DateTime<Utc>), ApiError> {
+        let invalid_range = || {
+            api_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Choose an ordered range from one verified revision with both dates on trading sessions",
+            )
+        };
+        let coverage = self.range.as_ref().ok_or_else(invalid_range)?;
+        let first = coverage
+            .days
+            .partition_point(|day| day.session_date < start.date);
+        let last = coverage.days.partition_point(|day| day.session_date <= end);
+        let days = coverage.days.get(first..last).ok_or_else(invalid_range)?;
+        let mut dates = start.date.iter_days().take_while(|day| *day <= end);
+        if days
+            .iter()
+            .any(|day| Some(day.session_date) != dates.next())
+            || dates.next().is_some()
+        {
+            return Err(invalid_range());
+        }
+        let close = days
+            .last()
+            .and_then(|day| day.ends_at)
+            .ok_or_else(invalid_range)?;
+        if close > self.ends_at || start.starts_at < self.starts_at {
+            return Err(invalid_range());
+        }
+        Ok((days, close))
+    }
+}
+
 #[derive(FromRow)]
 pub(crate) struct SnapshotMetadata {
     pub(crate) symbol: String,

@@ -60,6 +60,7 @@
   const setupPath = '/backtests/setup'
   const draftRevision = params.get('revision')
   const draftDate = params.get('sessionDate')
+  const draftEndDate = params.get('endSessionDate') ?? undefined
   const draftSymbol = params.get('symbol')
   const hasDraftSelection = draftRevision !== null || draftDate !== null || draftSymbol !== null
 
@@ -179,7 +180,12 @@
   )
   let catalog = $state.raw<SnapshotCatalogEntry[]>([])
   let catalogFailure = $state('')
-  let additional = $state.raw<StockSelection[]>([])
+  let additional = $state.raw<StockSelection[]>(params.getAll('stock').flatMap((entry) => {
+    const split = entry.lastIndexOf(':')
+    const symbol = entry.slice(0, split)
+    const revision = entry.slice(split + 1)
+    return split > 0 && /^[0-9a-f]{64}$/i.test(revision) ? [{ symbol, revision }] : []
+  }).filter(({ symbol }, index, stocks) => stocks.findIndex((stock) => stock.symbol === symbol) === index))
   let nextRevision = $state('')
   let additionalCoverage = $state.raw<{ stock: StockSelection; observedCount?: number; error?: string }[]>([])
   let poolReady = $derived(additional.length === additionalCoverage.length
@@ -261,8 +267,8 @@
   }
 
   let setupSelection = $derived.by(() => {
-    if (hasDraftSelection) return { revision: draftRevision, sessionDate: draftDate, symbol: draftSymbol }
-    if (exactRun) return replay && { revision: replay.revision, sessionDate: replay.sessionDate, symbol: replay.symbol }
+    if (hasDraftSelection) return { revision: draftRevision, sessionDate: draftDate, endSessionDate: draftEndDate, symbol: draftSymbol }
+    if (exactRun) return replay && { revision: replay.revision, sessionDate: replay.sessionDate, endSessionDate: replay.endSessionDate, symbol: replay.symbol }
     return example
   })
   let setupCash = $derived(inr(replay?.initialCashPaise ?? 1_000_000))
@@ -279,10 +285,19 @@
   }
 
   let coveragePath = $derived.by(() => {
-    const search = setupDraft()
-    search.set('return', 'backtest-setup')
-    if (setupSelection?.revision) search.set('revision', setupSelection.revision)
-    if (setupSelection?.sessionDate) search.set('sessionDate', setupSelection.sessionDate)
+    const draft = setupDraft()
+    const revision = setupSelection?.revision
+    const start = firstSession || setupSelection?.sessionDate
+    const end = lastSession || setupSelection?.endSessionDate
+    const symbol = selectedSnapshot?.symbol ?? setupSelection?.symbol
+    if (revision) draft.set('revision', revision)
+    if (symbol) draft.set('symbol', symbol)
+    if (start) draft.set('sessionDate', start)
+    if (end && end !== start) draft.set('endSessionDate', end)
+    for (const stock of additional) draft.append('stock', `${stock.symbol}:${stock.revision}`)
+    const search = new URLSearchParams({ return: 'backtest-setup', setupDraft: draft.toString() })
+    if (revision) search.set('revision', revision)
+    if (start) search.set('sessionDate', start)
     return `/market-data?${search}`
   })
 
@@ -396,7 +411,7 @@
       fastPeriod = next.config.fastPeriod
       slowPeriod = next.config.slowPeriod
       chartStock = next.stockPool?.[0].symbol ?? ''
-      if (mode === 'setup') additional = hasDraftSelection ? [] : next.stockPool?.slice(1) ?? []
+      if (mode === 'setup' && !hasDraftSelection) additional = next.stockPool?.slice(1) ?? []
     }
     const followProgress = follow || cursor === replay?.cursor
     replay = next
@@ -579,7 +594,7 @@
     })
   }
 
-  async function readCoverage(signal: AbortSignal, revision: string, sessionDate: string, symbol?: string | null) {
+  async function readCoverage(signal: AbortSignal, revision: string, sessionDate: string, endSessionDate?: string, symbol?: string | null) {
     try {
       const snapshot = await loadSnapshot(signal, revision, sessionDate)
       if (signal.aborted) return
@@ -595,6 +610,10 @@
       const selected = snapshot.snapshot
       const dates = selected.range?.days.filter((day) => day.startsAt).map((day) => day.sessionDate)
         ?? [selected.sessionDate]
+      if (endSessionDate && (endSessionDate < sessionDate || !dates.includes(endSessionDate))) {
+        coverage = { kind: 'unavailable', reason: 'Choose an ordered range with both dates in this revision.' }
+        return
+      }
       const sessions = await Promise.all(dates.map((date) => date === selected.sessionDate
         ? snapshot : loadSnapshot(signal, revision, date)))
       if (signal.aborted) return
@@ -609,7 +628,7 @@
       }
       sessionSnapshots = available
       firstSession = selected.sessionDate
-      lastSession = exactRun && !hasDraftSelection ? replay?.endSessionDate ?? firstSession : firstSession
+      lastSession = endSessionDate ?? firstSession
       coverage = snapshot
     } catch {
       if (!signal.aborted) coverage = { kind: 'error' }
@@ -618,14 +637,14 @@
 
   $effect(() => {
     if (mode !== 'setup' || !setupSelection) return
-    const { revision, sessionDate, symbol } = setupSelection
+    const { revision, sessionDate, endSessionDate, symbol } = setupSelection
     if (!revision || !sessionDate) {
       coverage = { kind: 'unavailable', reason: 'Choose a snapshot revision and session in Market Data.' }
       return
     }
     coverage = { kind: 'loading' }
     const controller = new AbortController()
-    void readCoverage(controller.signal, revision, sessionDate, symbol)
+    void readCoverage(controller.signal, revision, sessionDate, endSessionDate, symbol)
     return () => controller.abort()
   })
 
@@ -762,7 +781,7 @@
               <p class="muted" role="status">{coverage.kind === 'unavailable' ? coverage.reason : coverage.kind === 'loading' ? 'Checking candle coverage…' : 'Candle coverage is unavailable. Open Market Data to choose a snapshot.'}</p>
             {/if}
             <a class="button secondary" href={coveragePath}>Choose market data</a>
-            {#if examplePath && (setupSelection?.revision !== example?.revision || setupSelection?.sessionDate !== example?.sessionDate)}
+            {#if examplePath && (setupSelection?.revision !== example?.revision || firstSession !== example?.sessionDate || (lastSession || firstSession) !== (example?.endSessionDate ?? example?.sessionDate))}
               <a href={examplePath}>Use workspace example</a>
             {/if}
           </div>
