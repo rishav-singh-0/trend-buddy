@@ -34,7 +34,7 @@
   const paperPage = path === '/paper' || path.startsWith('/paper/')
   const marketDataPage = path === '/market-data'
   const page = dashboardPage ? 'Dashboard' : strategiesPage ? 'Strategies' : historyPage ? 'Backtests'
-    : setupPage ? 'Configure backtest' : replayPage ? 'Replay' : comparisonPage ? 'Compare backtests'
+    : setupPage ? 'Backtest setup' : replayPage ? 'Replay' : comparisonPage ? 'Compare backtests'
     : paperPage ? 'Paper' : marketDataPage ? 'Market Data' : 'Page unavailable'
   const navigation = [
     { href: '/', label: 'Dashboard', active: dashboardPage },
@@ -166,6 +166,17 @@
   Trend Buddy
 {/snippet}
 
+{#snippet accountControls()}
+  {#if session?.mode === 'github' && session.user}
+    <div class="account">
+      <span class="muted">{session.user.login}</span>
+      <button class="secondary" type="button" disabled={signingOut} onclick={signOut}>
+        {signingOut ? 'Signing out…' : 'Sign out'}
+      </button>
+    </div>
+  {/if}
+{/snippet}
+
 {#if session?.mode === 'github' && !session.user}
   <main class="signin">
     <section class="panel signin-card" aria-labelledby="signin-title">
@@ -183,30 +194,29 @@
     </section>
   </main>
 {:else}
-<div class="workspace-layout">
-  <aside class="workspace-sidebar">
-    <a class="workspace-brand" href="/">{@render brand()}</a>
-    {#if session}
-      <nav class="workspace-nav" aria-label="Workspace">
-        {#each navigation as entry (entry.href)}
-          <a href={entry.href} aria-current={entry.active ? 'page' : undefined}>{entry.label}</a>
-        {/each}
-      </nav>
-    {/if}
-    {#if session?.mode === 'github' && session.user}
-      <div class="account">
-        <span class="muted">{session.user.login}</span>
-        <button class="secondary" type="button" disabled={signingOut} onclick={signOut}>
-          {signingOut ? 'Signing out…' : 'Sign out'}
-        </button>
-      </div>
-    {/if}
-  </aside>
+<div class="workspace-layout" class:standalone-layout={replayPage}>
+  {#if !replayPage}
+    <aside class="workspace-sidebar">
+      <a class="workspace-brand" href="/">{@render brand()}</a>
+      {#if session}
+        <nav class="workspace-nav" aria-label="Workspace">
+          {#each navigation as entry (entry.href)}
+            <a href={entry.href} aria-current={entry.active ? 'page' : undefined}>{entry.label}</a>
+          {/each}
+        </nav>
+      {/if}
+      {@render accountControls()}
+    </aside>
+  {/if}
 
   <main class="workspace" id="workspace-main">
-    {#if !session || dashboardPage || marketDataPage || replayPage || setupPage || page === 'Page unavailable'}
-      <header class="page-heading">
-        <h1>{page}</h1>
+    {#if !session || dashboardPage || marketDataPage || setupPage || page === 'Page unavailable'}
+      <header class="page-heading" class:dashboard-heading={dashboardPage}>
+        {#if setupPage && session}
+          <div><a class="setup-back" href="/strategies/infosys-sma-cross-v1">Strategy detail</a><h1>{page}</h1></div>
+        {:else}
+          <h1>{page}</h1>
+        {/if}
         {#if session && marketDataPage && setupReturn}
           <a class="button secondary" href={setupReturn}>Return to backtest setup</a>
         {/if}
@@ -339,6 +349,15 @@
         <button class="secondary" type="button" onclick={() => openSnapshot()}>Open the archived Infosys session</button>
       {/if}
       <LiveRecorded onSessionExpired={expireSession} onStreamError={checkSession} />
+    {/if}
+    {#if replayPage && session}
+      <footer class="replay-footer">
+        <nav aria-label="Workspace">
+          <a href="/">Dashboard</a>
+          <a href="/backtests">Backtests</a>
+        </nav>
+        {@render accountControls()}
+      </footer>
     {/if}
   </main>
 </div>

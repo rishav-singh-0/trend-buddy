@@ -3,7 +3,7 @@
   import CandleChart, { type CandleMarker } from './CandleChart.svelte'
   import EquityChart from './EquityChart.svelte'
   import ReplayPresets from './ReplayPresets.svelte'
-  import { marketDate, marketTime, SECONDS_PER_MINUTE, type Candle } from './market-data'
+  import { loadSnapshot, marketDate, marketTime, SECONDS_PER_MINUTE, type Candle, type SnapshotState } from './market-data'
 
   import { summarizeReplay, type ReplayResult, type TradeCounts } from './replay-comparison'
   import { validateLookbacks } from './replay-settings'
@@ -57,8 +57,8 @@
   }
 
   const timeframes = [
-    [60, '1 minute'], [300, '5 minutes'], [900, '15 minutes'],
-    [3600, '1 hour'], [86400, '1 day'], [604800, '1 week'],
+    [60, '1m', '1 minute'], [300, '5m', '5 minutes'], [900, '15m', '15 minutes'],
+    [3600, '1h', '1 hour'], [86400, '1D', '1 day'], [604800, '1W', '1 week'],
   ] as const
   const money = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' })
   const percent = new Intl.NumberFormat('en-IN', { style: 'percent', maximumFractionDigits: 2 })
@@ -116,6 +116,12 @@
   let originatingSignal = $derived(originatingOrder && records.find(({ event, time }) =>
     event.type === 'signal' && time === originatingOrder?.time))
   let validPeriods = $derived(validateLookbacks(fastPeriod, slowPeriod))
+
+  let coverage = $state<SnapshotState>({ kind: 'loading' })
+  let setupDate = $derived(marketDate(replay?.sessionDate ?? '2025-12-31'))
+  let setupCash = $derived(inr(replay?.initialCashPaise ?? 1_000_000))
+  let setupCharge = $derived(inr(replay?.chargePaise ?? 0))
+  let setupSlippage = $derived(inr(replay?.slippagePaise ?? 0))
 
   let coveragePath = $derived.by(() => {
     const returnParams = new URLSearchParams({
@@ -400,13 +406,27 @@
     })
   }
 
+  async function readCoverage(signal: AbortSignal) {
+    try {
+      const snapshot = await loadSnapshot(signal)
+      if (signal.aborted) return
+      if (snapshot.kind === 'signed-out') onSignedOut?.()
+      coverage = snapshot
+    } catch {
+      if (!signal.aborted) coverage = { kind: 'error' }
+    }
+  }
+
   onMount(() => {
+    const coverageRequest = new AbortController()
+    if (mode === 'setup') void readCoverage(coverageRequest.signal)
     if (mode === 'inspector' || exactRun) void load()
     else {
       useDraftPeriods()
       busy = false
     }
     return () => {
+      coverageRequest.abort()
       stopPlaying()
       request?.abort()
       closeStream()
@@ -414,13 +434,13 @@
   })
 </script>
 
-{#snippet setupForm(label: string)}
+{#snippet setupForm()}
   <div class="replay-setup">
     <ReplayPresets {fastPeriod} {slowPeriod} {onSignedOut} onSelect={(preset) => {
       fastPeriod = preset.fastPeriod
       slowPeriod = preset.slowPeriod
     }} />
-    <form class="replay-setup" onsubmit={(event) => { event.preventDefault(); void start() }}>
+    <form class="replay-setup" id="backtest-settings" onsubmit={(event) => { event.preventDefault(); void start() }}>
       <div class="periods">
         <label>Fast average (candles)
           <input type="number" min="1" max="374" required bind:value={fastPeriod} />
@@ -430,7 +450,6 @@
         </label>
       </div>
       {#if !validPeriods}<p class="warning" role="status">Use a fast period shorter than the slow period. Both periods must fit within the 375-minute session.</p>{/if}
-      <button type="submit" disabled={!validPeriods || busy}>{label}</button>
     </form>
   </div>
 {/snippet}
@@ -438,9 +457,52 @@
 <section class="replay" aria-label={mode === 'setup' ? 'Backtest setup' : 'Infosys replay'}>
   {#if mode === 'setup'}
     <div class="replay-workspace setup-workspace">
-      <section class="panel" aria-labelledby="replay-settings-title">
-        <header class="panel-heading"><h2 id="replay-settings-title">Backtest settings</h2></header>
+      <div class="setup-column">
+        <section class="panel" aria-labelledby="replay-settings-title">
+          <header class="panel-heading"><h2 id="replay-settings-title">Strategy and parameters</h2></header>
+          <div class="setup-content">
+            <p class="muted">Moving-average crossover · {replay?.strategy ?? 'infosys-sma-cross-v1'}</p>
+            {#if !exactRun || replay}{@render setupForm()}{/if}
+          </div>
+        </section>
+        <section class="panel" aria-labelledby="replay-data-title">
+          <header class="panel-heading"><h2 id="replay-data-title">Market data and coverage</h2></header>
+          <div class="setup-content">
+            <dl class="fixed-settings">
+              <div><dt>Stock pool</dt><dd>INFY · NSE</dd></div>
+              <div><dt>Candle snapshot</dt><dd>INFY · {setupDate} · 1 minute</dd></div>
+            </dl>
+            {#if coverage.kind === 'ready'}
+              {@const { expectedCount, observedCount } = coverage.snapshot}
+              <p class="muted" class:warning={observedCount < expectedCount}>{observedCount} of {expectedCount} candles{observedCount < expectedCount ? ` · ${expectedCount - observedCount} missing` : ''}</p>
+            {:else}
+              <p class="muted" role="status">{coverage.kind === 'loading' ? 'Checking candle coverage…' : 'Candle coverage is unavailable.'}</p>
+            {/if}
+            <a class="button secondary" href={coveragePath}>Check candle coverage</a>
+          </div>
+        </section>
+        <section class="panel" aria-labelledby="replay-assumptions-title">
+          <header class="panel-heading"><h2 id="replay-assumptions-title">Cash and fill assumptions</h2></header>
+          <div class="setup-content">
+            <dl class="fixed-settings field-pair">
+              <div><dt>Starting cash</dt><dd>{setupCash}</dd></div>
+              <div><dt>Order size</dt><dd>1 share</dd></div>
+              <div><dt>Charges per fill</dt><dd>{setupCharge}</dd></div>
+              <div><dt>Slippage per fill</dt><dd>{setupSlippage}</dd></div>
+            </dl>
+            <p class="muted">Eligible market orders fill at the next scheduled open when that candle is present. Open positions square off at the last available close.</p>
+          </div>
+        </section>
+      </div>
+      <section class="panel setup-review" aria-labelledby="effective-settings-title">
+        <header class="panel-heading"><h2 id="effective-settings-title">Effective settings</h2></header>
         <div class="setup-content">
+          <dl class="settings-metrics" aria-live="polite">
+            <div><dt>Moving averages</dt><dd>{fastPeriod ?? '—'} / {slowPeriod ?? '—'} candles</dd></div>
+            <div><dt>Snapshot</dt><dd>INFY · {setupDate} · 1 minute</dd></div>
+            <div><dt>Starting cash</dt><dd>{setupCash}</dd></div>
+            <div><dt>Charges / slippage per fill</dt><dd>{setupCharge} / {setupSlippage}</dd></div>
+          </dl>
           {#if failure}
             <p class="warning" role="alert">{failure}</p>
             {#if pending === 'load'}
@@ -451,30 +513,13 @@
           {:else if busy}
             <p role="status">{pending === 'start' ? 'Starting replay…' : 'Loading saved settings…'}</p>
           {/if}
-          {#if !exactRun || replay}
-            {@render setupForm('Start replay')}
-          {/if}
-        </div>
-      </section>
-      <section class="panel" aria-labelledby="effective-settings-title">
-        <header class="panel-heading"><h2 id="effective-settings-title">Effective settings</h2></header>
-        <div class="setup-content">
-          <dl class="settings-metrics">
-            <div><dt>Stock pool</dt><dd>Infosys · NSE · INFY</dd></div>
-            <div><dt>Candle snapshot</dt><dd>{marketDate(replay?.sessionDate ?? '2025-12-31')} · 1 minute</dd></div>
-            <div><dt>Fast / slow averages</dt><dd>{fastPeriod ?? '—'} / {slowPeriod ?? '—'} candles</dd></div>
-            <div><dt>Starting cash</dt><dd>{inr(replay?.initialCashPaise ?? 1_000_000)}</dd></div>
-            <div><dt>Charges per fill</dt><dd>{inr(replay?.chargePaise ?? 0)}</dd></div>
-            <div><dt>Slippage</dt><dd>{inr(replay?.slippagePaise ?? 0)}</dd></div>
-          </dl>
-          <p class="muted">An eligible market order fills at the next scheduled open when that candle is present. Open positions square off at the last available close.</p>
-          <a href={coveragePath}>Check candle coverage</a>
+          <button type="submit" form="backtest-settings" disabled={!validPeriods || busy || (exactRun && !replay)}>Start backtest</button>
         </div>
       </section>
     </div>
   {:else if !replay}
     <section class="panel replay-chart" aria-label="Replay price chart">
-      <header class="panel-heading"><h2>Infosys replay</h2></header>
+      <header class="panel-heading chart-heading"><h1>Infosys replay</h1></header>
       <div class="empty-plot">
         {#if failure}
           <p class="warning" role="alert">{failure}</p>
@@ -502,14 +547,14 @@
       <section class="panel replay-chart" aria-label="Replay price chart">
         <div class="panel-heading chart-heading">
           <div>
-            <h2>Infosys replay</h2>
+            <h1>Infosys replay</h1>
             <p class="muted">NSE · INFY · {replay.strategy}</p>
             <p class="muted">{marketDate(replay.sessionDate)} · Historical replay · INR</p>
           </div>
           <label>Timeframe
             <select bind:value={timeframe}>
-              {#each timeframes as [seconds, label] (seconds)}
-                <option value={seconds}>{label}</option>
+              {#each timeframes as [seconds, label, description] (seconds)}
+                <option value={seconds} aria-label={description}>{label}</option>
               {/each}
             </select>
           </label>
@@ -722,20 +767,20 @@
     grid-template-columns: minmax(212px, .62fr) minmax(0, 1.65fr);
     align-items: start;
     gap: 12px;
+    reading-flow: grid-rows;
   }
-  .replay-workspace .replay-record { grid-column: 1; grid-row: 1; }
+  .replay-workspace .replay-record { grid-column: 1; grid-row: 1; align-self: stretch; }
   .replay-workspace .replay-chart { grid-column: 2; grid-row: 1; }
-  .replay-workspace .panel-heading { align-items: center; padding-block: 8px; }
-  .chart-heading { align-items: center; }
-  .chart-heading h2 { font-size: 22px; }
+  .replay-workspace .panel-heading { align-items: baseline; padding: 8px 15px; border-bottom-color: var(--line); }
+  .chart-heading h1 { font-weight: 680; letter-spacing: -.025em; }
+  .chart-heading h1 + p { margin-top: 4px; }
+  .chart-heading label { margin-inline-start: auto; }
   .clock {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 4px 12px;
-    width: 100%;
-    border-top: 1px solid var(--grid);
-    padding-top: 6px;
+    font-size: 12px;
   }
   .clock strong { color: var(--ink); }
   .stage { position: relative; --plot-height: clamp(320px, 55vh, 620px); }
@@ -812,12 +857,12 @@
   .event-picker select { flex: 1 1 200px; min-width: 0; }
   .verdict {
     padding: 9px 11px;
-    background: var(--shelf);
-    border: 1px solid var(--grid);
+    background: var(--active);
     border-radius: 8px;
   }
-  .verdict h3 { font-size: 27px; line-height: 1.15; margin: 0 0 4px; }
-  .verdict p { font-size: 14px; }
+  .verdict h3 { color: var(--accent); font-size: 27px; font-weight: 680; line-height: 1.05; letter-spacing: -.025em; margin: 0 0 6px; }
+  .verdict h3.warning { color: var(--warning); }
+  .verdict p { color: var(--quiet); font-size: 13px; }
   .evidence-metrics, .account-metrics, .settings-metrics {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(106px, 1fr));
@@ -829,17 +874,29 @@
   .event-candle, .order-id { margin-top: 8px; }
   .links { display: grid; gap: 4px; list-style: none; padding: 0; margin: 8px 0 0; }
   .links button { text-align: start; justify-content: start; width: 100%; }
-  .replay-context, .setup-workspace { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
-  .replay-context details { padding-inline: 12px; }
+  .replay-context { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 18px; align-items: start; }
+  .setup-workspace { grid-template-columns: minmax(0, 1.5fr) minmax(240px, 1fr); }
+  .setup-review { border-top: 3px solid var(--accent); }
+  .replay-context > details { background: transparent; border: 0; border-top: 1px solid var(--line); border-radius: 0; padding-inline: 4px; }
+  .replay-context > details > summary { color: var(--ink); font-weight: 650; }
   .replay-context details[open] summary { font-weight: 650; }
   .replay-context code { font-size: 12px; }
   .result-links { display: flex; flex-wrap: wrap; gap: 8px; }
   .result-metrics { padding: 12px 16px; }
   .equity-table { overflow: auto; max-height: 260px; }
-  .periods { display: flex; flex-wrap: wrap; gap: 8px; }
-  .periods input { width: 145px; }
-  .setup-content, .replay-setup { display: grid; gap: 8px; justify-items: start; }
-  .settings-metrics { width: 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .setup-column { display: grid; gap: 12px; min-width: 0; }
+  .periods, .field-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .periods label { display: grid; gap: 8px; }
+  .periods input { width: 100%; }
+  .setup-content, .replay-setup, .fixed-settings { display: grid; gap: 8px; }
+  .setup-content > :is(a, button) { justify-self: start; }
+  .fixed-settings.field-pair { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .fixed-settings dd { margin-top: 4px; padding: 7px 8px; background: var(--shelf); border: 1px solid var(--line); border-radius: 8px; overflow-wrap: anywhere; }
+  .settings-metrics { grid-template-columns: minmax(0, 1fr); padding-block: 0; }
+
+  @media (max-width: 800px) {
+    .setup-workspace { grid-template-columns: minmax(0, 1fr); }
+  }
 
   @media (max-width: 720px) {
     .replay-workspace, .replay-context { grid-template-columns: minmax(0, 1fr); }

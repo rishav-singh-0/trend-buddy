@@ -34,11 +34,12 @@
 
   const currency = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', signDisplay: 'exceptZero' })
   const feedLabels = {
-    ready: 'Recorded feed ready',
+    ready: 'Unavailable',
     available: 'Recorded feed playing',
     interrupted: 'Recorded feed interrupted',
     exhausted: 'Recorded feed complete',
   }
+  let firstVisit = $derived(runs?.length === 0 && active?.length === 0)
   let completed = $derived(runs?.filter((run) => run.status === 'completed'))
   let inProgress = $derived(runs?.find((run) => run.status !== 'completed'))
   const balances = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' })
@@ -113,15 +114,24 @@
   })
 </script>
 
+{#snippet exampleCard()}
+  <section class="panel example-body" aria-labelledby="example-title">
+    <h2 id="example-title">Infosys example</h2>
+    <p class="muted">Follow a moving-average buy signal through to its simulated fill.</p>
+    <a class="button" href="/backtests/setup">Run Infosys example</a>
+    {#if inProgress}<a href={`/replay?run=${inProgress.id}`}>Continue replay #{inProgress.id}</a>{/if}
+  </section>
+{/snippet}
+
 <dl class="panel dashboard-summary" aria-label="Workspace status">
-  <div><dt>Recent backtests</dt><dd>{completed ? `${completed.length} completed` : loading ? 'Checking…' : 'Unavailable'}</dd></div>
+  <div><dt>Backtests</dt><dd>{runs?.length === 0 ? 'None yet' : completed ? `${completed.length} completed` : loading ? 'Checking…' : 'Unavailable'}</dd></div>
   <div><dt>Last backtest net P&amp;L</dt><dd class:positive={latestNet !== undefined && latestNet > 0}>{latestNet === undefined ? '—' : currency.format(latestNet / 100)}</dd></div>
   <div><dt>Paper feed</dt><dd>{paper ? feedLabels[paper.playback.status] : loading ? 'Checking…' : 'Unavailable'}</dd></div>
   <div><dt>Active paper runs</dt><dd>{active?.length ?? '—'}</dd></div>
 </dl>
 
 <div class="dashboard-grid">
-  <section class="panel" aria-labelledby="dashboard-chart-title">
+  <section class="panel dashboard-chart" aria-labelledby="dashboard-chart-title">
     <header class="panel-heading">
       <h2 id="dashboard-chart-title">Infosys <span class="instrument-symbol">INFY · NSE</span></h2>
       {#if snapshot}<span class="muted">1 min · {marketDate(snapshot.sessionDate)}</span>{/if}
@@ -130,7 +140,11 @@
       <CandleChart candles={snapshot.candles} />
       <footer class="chart-credits dashboard-credits">
         <span>Archive prices in INR · Times in IST</span>
-        <a href="https://www.tradingview.com/">Charts by TradingView</a>
+        <details>
+          <summary>Chart credits</summary>
+          <span>TradingView Lightweight Charts™</span><br />
+          <a href="https://www.tradingview.com/">TradingView, Inc.</a>
+        </details>
       </footer>
     {:else}
       <p class="plot-message dashboard-placeholder" role="status">{loading ? 'Loading Infosys prices…' : snapshot ? 'This snapshot has no candles.' : 'Infosys prices are unavailable.'}</p>
@@ -138,8 +152,12 @@
   </section>
 
   <aside class="dashboard-actions" aria-label="Dashboard actions">
-    <section class="panel" aria-labelledby="attention-title">
-      <header class="panel-heading"><h2 id="attention-title">Needs attention</h2></header>
+    {#if firstVisit}{@render exampleCard()}{/if}
+    <section class="panel" class:has-issue={needsReview?.length || paper?.playback.status === 'interrupted'} aria-labelledby="attention-title">
+      <header class="panel-heading">
+        <h2 id="attention-title">{firstVisit ? 'Paper trading' : 'Needs attention'}</h2>
+        {#if needsReview?.length}<span class="muted warning">{needsReview.length} {needsReview.length === 1 ? 'issue' : 'issues'}</span>{/if}
+      </header>
       <div class="dashboard-body">
         {#if needsReview?.length}
           <ul class="alerts">
@@ -159,9 +177,16 @@
           <a href="/paper">Review paper account</a>
         {:else if loading}
           <p class="muted" role="status">Checking workspace status…</p>
+        {:else if paper?.playback.status === 'ready'}
+          <div>
+            <h3>Paper feed unavailable</h3>
+            <p class="muted">Start the shared recording in <a href="/paper">Paper</a> to try a paper run.</p>
+          </div>
         {:else if paper}
-          <p class="muted">No active paper runs need attention.</p>
-          <a href="/paper">Open paper account</a>
+          <div>
+            <h3>No open issues</h3>
+            <p class="muted">No active paper runs need attention.</p>
+          </div>
         {/if}
         {#if unavailable.length}
           <p role="status">{unavailable.join(', ')} could not load.</p>
@@ -169,12 +194,13 @@
         {/if}
       </div>
     </section>
-    <section class="panel dashboard-body" aria-labelledby="example-title">
-      <h2 id="example-title">Infosys example</h2>
-      <p class="muted">Follow a moving-average decision to its simulated fill using the archived Infosys session.</p>
-      <a class="button" href="/backtests/setup">Run Infosys example</a>
-      {#if inProgress}<a href={`/replay?run=${inProgress.id}`}>Continue replay #{inProgress.id}</a>{/if}
-    </section>
+    {#if !firstVisit}{@render exampleCard()}{/if}
+    {#if firstVisit}
+      <section class="panel example-body" aria-labelledby="import-title">
+        <h2 id="import-title">Run your own backtest</h2>
+        <p class="muted">Import an NSE candle snapshot in <a href="/market-data">Market Data</a> to check its coverage.</p>
+      </section>
+    {/if}
   </aside>
 
   {#if active?.length}
@@ -208,15 +234,17 @@
     </header>
     {#if runs?.length}
       <!-- svelte-ignore a11y_no_noninteractive_tabindex (Allow keyboard scrolling in every browser.) -->
-      <div class="table-scroll" role="region" aria-label="Recent backtests" tabindex="0">
+      <div class="table-scroll recent-runs" role="region" aria-label="Recent backtests" tabindex="0">
         <table>
-          <thead><tr><th scope="col">Backtest</th><th scope="col">Dataset date</th><th scope="col">Status</th><th scope="col">Result</th></tr></thead>
+          <thead><tr><th scope="col">Backtest</th><th scope="col">Interval</th><th scope="col">Sample date</th><th scope="col">Status</th><th scope="col">Net P&amp;L</th><th scope="col">Result</th></tr></thead>
           <tbody>
             {#each runs.slice(0, 4) as run (run.id)}
               <tr>
                 <th scope="row">INFY moving-average crossover #{run.id}</th>
+                <td>1 min</td>
                 <td>{marketDate(run.sessionDate)}</td>
                 <td>{run.status === 'completed' ? 'Completed' : run.status === 'running' ? 'In progress' : 'Ready'}</td>
+                <td>{run.id === completed?.[0]?.id && latestNet !== undefined ? currency.format(latestNet / 100) : '—'}</td>
                 <td><a href={`/replay?run=${run.id}`}>{run.status === 'completed' ? 'Open result' : 'Open replay'} <span class="visually-hidden">#{run.id}</span></a></td>
               </tr>
             {/each}
@@ -228,8 +256,7 @@
         {#if loading}
           <p role="status">Loading recent work…</p>
         {:else if runs}
-          <p>No backtests yet.</p>
-          <a href="/market-data">Review candle coverage in Market Data</a>
+          <div><h3>No backtests yet</h3><p class="muted">Review candle coverage in <a href="/market-data">Market Data</a> before starting a backtest.</p></div>
         {:else}
           <p role="status">Recent work is unavailable.</p>
         {/if}
@@ -241,26 +268,36 @@
 <style>
   .dashboard-summary {
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    padding: 12px 16px;
-    gap: 12px 16px;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 
+  .dashboard-summary div { padding: 9px 14px; }
+  .dashboard-summary div + div { border-inline-start: 1px solid var(--grid); }
   dd { font-weight: 650; }
+  .dashboard-summary dd { font-size: 16px; }
   .positive { color: var(--up); }
-  .dashboard-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(230px, 1fr); gap: 12px; align-items: start; }
+  .dashboard-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(215px, 23%); gap: 12px; align-items: start; }
   .dashboard-actions { display: grid; gap: 12px; min-width: 0; }
-  .dashboard-body { display: grid; gap: 8px; justify-items: start; padding: 12px 16px; }
+  .dashboard-body, .example-body { display: grid; gap: 3px; justify-items: start; padding: 13px 16px; }
+  .example-body .button { margin-top: 4px; }
+  .has-issue { box-shadow: inset 3px 0 var(--warning); }
   .alerts { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
   .alerts li { display: grid; justify-items: start; }
-  .dashboard-credits { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; }
+  .dashboard-chart :global(.chart) { height: clamp(320px, 49vh, 560px); }
+  .dashboard-credits { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 4px 12px; padding: 8px 14px; }
+  .dashboard-credits summary { color: var(--quiet); }
   .dashboard-placeholder { display: grid; place-content: center; min-height: 290px; }
   .dashboard-recent, .dashboard-paper { grid-column: 1 / -1; }
   .table-scroll { overflow-x: auto; }
+  .recent-runs table { min-width: 570px; }
+  .recent-runs :is(th, td) { text-align: start; padding: 7px 14px; }
+  .recent-runs thead th { color: var(--quiet); font-size: 13px; font-weight: 600; }
   table a, .alerts a, .dashboard-recent header a, .dashboard-paper header a { display: inline-flex; min-height: 42px; align-items: center; }
 
   @media (max-width: 720px) {
     .dashboard-grid { grid-template-columns: minmax(0, 1fr); }
-    .dashboard-summary { grid-template-columns: repeat(2, 1fr); }
+    .dashboard-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .dashboard-summary div:nth-child(3) { border-inline-start: 0; }
+    .dashboard-summary div:nth-child(n+3) { border-top: 1px solid var(--grid); }
   }
 </style>

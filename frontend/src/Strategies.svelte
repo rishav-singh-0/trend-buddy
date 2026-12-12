@@ -183,11 +183,11 @@
   .page-header { display: grid; justify-items: start; align-content: center; min-height: 42px; }
   .group, .column, .configuration, form, .rules { display: grid; gap: 12px; align-content: start; }
   .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 270px), 1fr)); gap: 12px; }
-  .strategy-card { display: grid; align-content: start; gap: 12px; padding: 16px; }
+  .strategy-card { display: grid; align-content: start; gap: 10px; padding: 14px; }
   .parameters, .actions, .lookbacks { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
   .parameters div, .lookbacks label { flex: 1 1 8rem; }
   dd { font-weight: 650; }
-  .detail { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); gap: 12px; }
+  .detail { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 12px; }
   .body { padding: 12px 16px 16px; }
   h3 { margin: 0; font-size: 15px; }
   .text-action { display: inline-flex; align-items: center; min-height: 42px; font-weight: 650; }
