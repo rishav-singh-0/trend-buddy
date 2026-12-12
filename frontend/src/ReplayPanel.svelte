@@ -154,6 +154,7 @@
   let expectedCount = $derived(chosenSessions.reduce((total, session) => total + session.expectedCount, 0))
   let selectionIssue = $derived(
     !selectedSnapshot ? ''
+      : chosenSessions.length === 0 ? 'Choose the first and last sessions.'
       : chosenSessions.length === 1 ? replaySelectionIssue(chosenSessions[0])
       : observedCount === 0 ? 'This range has no candles. Choose another range or revision.' : ''
   )
@@ -490,15 +491,16 @@
       const sessions = await Promise.all(dates.map((date) => date === selected.sessionDate
         ? snapshot : loadSnapshot(signal, revision, date)))
       if (signal.aborted) return
-      sessionSnapshots = []
+      const available = []
       for (const session of sessions) {
         if (session.kind !== 'ready') {
           if (session.kind === 'signed-out') onSignedOut?.()
           coverage = session
           return
         }
-        sessionSnapshots = [...sessionSnapshots, session.snapshot]
+        available.push(session.snapshot)
       }
+      sessionSnapshots = available
       firstSession = selected.sessionDate
       lastSession = exactRun && !hasDraftSelection ? replay?.endSessionDate ?? firstSession : firstSession
       coverage = snapshot
@@ -744,7 +746,7 @@
           <label class="event-picker">Open event
             <select value={selected.key} onchange={(change) => selectedKey = change.currentTarget.value}>
               {#each records as record (record.key)}
-                <option value={record.key}>{marketTime(record.time)} IST · {eventLabel(record.event)}</option>
+                <option value={record.key}>{recordTime(eventTime(record.event, record.time))} · {eventLabel(record.event)}</option>
               {/each}
             </select>
           </label>
@@ -804,7 +806,7 @@
               <ul class="links" aria-label="Order trace">
                 {#if originatingSignal}
                   <li><button class="secondary" type="button" onclick={() => selectedKey = originatingSignal.key}>
-                    {marketTime(originatingSignal.time)} · Open {eventLabel(originatingSignal.event).toLowerCase()} signal
+                    {recordTime(originatingSignal.time)} · Open {eventLabel(originatingSignal.event).toLowerCase()} signal
                   </button></li>
                 {/if}
                 {#each orderTrace as related (related.key)}
