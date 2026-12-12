@@ -5,7 +5,10 @@
   import ReplayPresets from './ReplayPresets.svelte'
   import { loadSnapshot, replaySelectionIssue, marketDate, marketDateRange, marketDateTime, marketTime, SECONDS_PER_MINUTE, type Candle, type Snapshot, type SnapshotCatalogEntry, type SnapshotState } from './market-data'
 
-  import { costProfileLabel, summarizeReplay, type CostProfile, type ReplayResult, type TradeCounts } from './replay-comparison'
+  import {
+    costModelLabel, costProfileLabel, sideCharges, summarizeReplay, zerodhaModel, zerodhaProfileId,
+    type CostProfile, type ReplayResult, type TradeCounts,
+  } from './replay-comparison'
   import { compiledBuildLabel, fetchCompiledBuilds, validateLookbacks, type CompiledBuild } from './replay-settings'
 
   type Side = 'buy' | 'sell'
@@ -17,13 +20,24 @@
     canceledAtCutoff: 'Canceled at the end of replay',
     liquidatingAtCutoff: 'Submitted for end-of-replay square-off',
   }
+  const chargeComponents = [
+    ['brokeragePaise', 'Brokerage'],
+    ['sttPaise', 'Securities transaction tax'],
+    ['exchangePaise', 'Exchange fees and IPFT'],
+    ['sebiPaise', 'SEBI fees'],
+    ['gstPaise', 'GST on trading fees'],
+    ['stampDutyPaise', 'Stamp duty'],
+    ['dpPaise', 'Depository charge including GST'],
+  ] as const
+  type ChargeBreakdown = { [key in (typeof chargeComponents)[number][0]]: number }
+  const zerodhaAssumptions = 'Simulates standard resident individual NSE cash and carry using the published Zerodha tariff across the selected historical dates. Same-session sales adjust the delivery charges estimated on the buy. Delivery sales include the standard depository charge. Net sale proceeds are available immediately in replay.'
   type ReplayEvent =
     | { type: 'hold'; fastPaise: number; slowPaise: number; reason: string }
     | { type: 'skipped'; requiredCandles: number; consecutiveCandles: number; reason: string }
     | { type: 'signal'; side: Side; fastPaise: number; slowPaise: number }
     | { type: 'intent'; orderId: string; side: Side; status: keyof typeof intentLabels }
     | { type: 'openingMissed'; orderId: string; scheduledOpenTime: number }
-    | { type: 'fill'; orderId: string; side: Side; shares: number; pricePaise: number; chargesPaise: number; slippagePaise: number; executionCandleTime: number; cutoff: boolean }
+    | { type: 'fill'; orderId: string; side: Side; shares: number; pricePaise: number; chargesPaise: number; chargeBreakdown?: ChargeBreakdown; slippagePaise: number; executionCandleTime: number; cutoff: boolean }
   type ReplayCandle = { time: number; openPaise: number; highPaise: number; lowPaise: number; closePaise: number; volume: number }
   type StockSelection = { symbol: string; revision: string }
   type ReplayFrame = {
@@ -64,7 +78,7 @@
   const draftSymbol = params.get('symbol')
   const draftWorkerChecksum = params.get('workerChecksum')
   const parsedProfileId = Number(params.get('costProfileId'))
-  const draftProfileId = params.has('costProfileId') && Number.isSafeInteger(parsedProfileId) && parsedProfileId >= 0
+  const draftProfileId = params.has('costProfileId') && Number.isSafeInteger(parsedProfileId) && (parsedProfileId >= 0 || parsedProfileId === zerodhaProfileId)
     ? parsedProfileId : undefined
   const hasDraftSelection = draftRevision !== null || draftDate !== null || draftSymbol !== null
 
@@ -287,15 +301,15 @@
   let activeProfile = $derived(profiles.find(({ id }) => id === profileId)
     ?? (replay?.costProfile?.id === profileId ? replay.costProfile : undefined))
   let profileName = $state('')
-  let profileCharge = $state<number | undefined>(0)
+  let profileBuyCharge = $state<number | undefined>(0)
+  let profileSellCharge = $state<number | undefined>(0)
   let profileSlippage = $state<number | undefined>(0)
   let profileIssue = $state('')
   let savingProfile = $state(false)
   let profileRequest: AbortController | undefined
   let profileReady = $derived(profileId === 0 || Boolean(activeProfile))
   let setupCostLabel = $derived(profileReady ? costProfileLabel(activeProfile) : `Unavailable profile (#${profileId})`)
-  let setupCharge = $derived(inr(profileId === 0 ? 0 : activeProfile?.chargePaise))
-  let setupSlippage = $derived(inr(profileId === 0 ? 0 : activeProfile?.slippagePaise))
+  let setupSlippage = $derived(profileId === 0 ? 0 : activeProfile?.slippagePaise)
 
   function setupDraft() {
     const draft = new URLSearchParams({
@@ -555,7 +569,10 @@
       const response = await fetch(profilesEndpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: profileName, chargePaise: profileCharge, slippagePaise: profileSlippage }),
+        body: JSON.stringify({
+          name: profileName, buyChargePaise: profileBuyCharge, sellChargePaise: profileSellCharge,
+          slippagePaise: profileSlippage,
+        }),
         signal: controller.signal,
       })
       if (response.status === 401) onSignedOut?.()
@@ -568,7 +585,8 @@
       profiles = [...profiles, saved].sort((a, b) => a.name.localeCompare(b.name))
       profileId = saved.id
       profileName = ''
-      profileCharge = 0
+      profileBuyCharge = 0
+      profileSellCharge = 0
       profileSlippage = 0
     } catch (error) {
       if (!controller.signal.aborted) profileIssue = error instanceof Error ? error.message : 'Could not save the simulation cost profile.'
@@ -776,6 +794,17 @@
   </details>
 {/snippet}
 
+{#snippet costSettings(profile: CostProfile | undefined, fixedChargePaise: number | undefined, slippagePaise: number | undefined)}
+  {@const charges = sideCharges(profile, fixedChargePaise)}
+  {#if profile?.model === zerodhaModel}
+    <div><dt>Trading charges</dt><dd>Zerodha NSE cash tariff</dd></div>
+  {:else}
+    <div><dt>Charge per buy</dt><dd>{inr(charges.buyChargePaise)}</dd></div>
+    <div><dt>Charge per sell</dt><dd>{inr(charges.sellChargePaise)}</dd></div>
+  {/if}
+  <div><dt>Adverse slippage per share</dt><dd>{inr(slippagePaise)}</dd></div>
+{/snippet}
+
 {#snippet setupForm()}
   <div class="replay-setup">
     <label>Compiled build
@@ -912,21 +941,26 @@
                 {/each}
               </select>
             </label>
-            <p class="muted">Costed runs use a named simulation profile with a fixed charge per executed order and adverse slippage per share. These are hypothetical costs for dates without a verified tariff.</p>
+            {#if activeProfile?.model === zerodhaModel}
+              <p class="muted">{zerodhaAssumptions}</p>
+            {/if}
             <details>
-              <summary>Save a new simulation cost profile</summary>
+              <summary>Save a custom cost profile</summary>
               <form class="replay-setup" onsubmit={saveCostProfile}>
                 <label>Profile name
                   <input type="text" required maxlength="80" bind:value={profileName} />
                 </label>
                 <div class="field-pair">
-                  <label>Fixed charge per order (paise)
-                    <input type="number" min="0" max="1000000" step="1" required bind:value={profileCharge} />
+                  <label>Charge per buy (paise)
+                    <input type="number" min="0" max="1000000" step="1" required bind:value={profileBuyCharge} />
                   </label>
-                  <label>Adverse slippage per share (paise)
-                    <input type="number" min="0" max="1000000" step="1" required bind:value={profileSlippage} />
+                  <label>Charge per sell (paise)
+                    <input type="number" min="0" max="1000000" step="1" required bind:value={profileSellCharge} />
                   </label>
                 </div>
+                <label>Adverse slippage per share (paise)
+                  <input type="number" min="0" max="1000000" step="1" required bind:value={profileSlippage} />
+                </label>
                 <button type="submit" class="secondary" disabled={savingProfile || busy}>{savingProfile ? 'Saving…' : 'Save and select profile'}</button>
               </form>
             </details>
@@ -949,8 +983,7 @@
             <div><dt>{additional.length ? 'First stock revision' : 'Snapshot revision'}</dt><dd>{#if selectedSnapshot}<code title={selectedSnapshot.revision}>{selectedSnapshot.revision.slice(0, 12)}</code>{:else}Unavailable{/if}</dd></div>
             <div><dt>Starting cash</dt><dd>{setupCash}</dd></div>
             <div><dt>Simulation cost profile</dt><dd>{setupCostLabel}</dd></div>
-            <div><dt>Fixed charge per order</dt><dd>{setupCharge}</dd></div>
-            <div><dt>Adverse slippage per share</dt><dd>{setupSlippage}</dd></div>
+            {@render costSettings(activeProfile, profileId === 0 ? 0 : activeProfile?.chargePaise, setupSlippage)}
           </dl>
           {#if failure}
             <p class="warning" role="alert">{failure}</p>
@@ -1110,8 +1143,16 @@
               <p class="order-id muted">{event.orderId}</p>
               {#if event.type === 'fill'}
                 <dl class="evidence-metrics">
-                  <div><dt>Charges</dt><dd>{inr(event.chargesPaise)}</dd></div>
-                  <div><dt>Slippage</dt><dd>{inr(event.slippagePaise)}</dd></div>
+                  <div><dt>Net charges</dt><dd>{inr(event.chargesPaise)}</dd></div>
+                  <div><dt>{event.side === 'buy' ? 'Cash debited' : 'Net proceeds'}</dt><dd>{inr(
+                    event.pricePaise * event.shares + (event.side === 'buy' ? event.chargesPaise : -event.chargesPaise),
+                  )}</dd></div>
+                  <div><dt>Slippage per share</dt><dd>{inr(event.slippagePaise)}</dd></div>
+                  {#if event.chargeBreakdown}
+                    {#each chargeComponents as [key, label] (key)}
+                      <div><dt>{label}</dt><dd>{inr(event.chargeBreakdown[key])}</dd></div>
+                    {/each}
+                  {/if}
                   <div><dt>Execution candle</dt><dd>{recordTime(event.executionCandleTime)}</dd></div>
                   <div><dt>Price basis</dt><dd>{event.cutoff ? 'Last available close' : orderTrace.some(({ event }) => event.type === 'openingMissed') ? 'First observed open after the missing opening candle' : 'Scheduled open'}</dd></div>
                 </dl>
@@ -1158,12 +1199,10 @@
           <div><dt>Net return</dt><dd>{rate(savedPerformance.netReturn)}</dd></div>
           <div><dt>Fills</dt><dd>{quantity.format(savedPerformance.buyFills + savedPerformance.sellFills)}</dd></div>
           <div><dt>Simulation cost profile</dt><dd>{costProfileLabel(replay.costProfile)}</dd></div>
-          {#if replay.costProfile}
-            <div><dt>Fixed charge per executed order</dt><dd>{inr(replay.chargePaise)}</dd></div>
-            <div><dt>Adverse slippage per share</dt><dd>{inr(replay.slippagePaise)}</dd></div>
-          {/if}
-          <div><dt>Charges</dt><dd>{inr(savedPerformance.chargesPaise)}</dd></div>
-          <div><dt>Slippage</dt><dd>{inr(savedPerformance.slippagePaise)}</dd></div>
+          {@render costSettings(replay.costProfile, replay.chargePaise, replay.slippagePaise)}
+          <div><dt>P&amp;L before charges and slippage</dt><dd>{inr(savedPerformance.grossPnlPaise)}</dd></div>
+          <div><dt>Total simulated charges</dt><dd>{inr(savedPerformance.chargesPaise)}</dd></div>
+          <div><dt>Total simulated slippage</dt><dd>{inr(savedPerformance.slippagePaise)}</dd></div>
           <div><dt>Drawdown at candle closes</dt><dd>{rate(savedPerformance.drawdownRate)}</dd></div>
           <div><dt>Buy-and-hold net P&amp;L</dt><dd>{inr(savedPerformance.benchmark?.netPnlPaise)}</dd></div>
           <div><dt>Buy-and-hold net return</dt><dd>{rate(savedPerformance.benchmark?.netReturn)}</dd></div>
@@ -1216,11 +1255,14 @@
       {/if}
       <details class="panel">
         <summary>Execution assumptions</summary>
+        {#if replay.costProfile?.model === zerodhaModel}
+          <p class="muted">{zerodhaAssumptions}</p>
+        {/if}
         <p class="muted">Market orders fill at the next scheduled open. A missing open within a session expires the order. An overnight order waits for the first observed open. Open positions square off at the last available close at the selected cutoff.</p>
         <dl class="account-metrics">
           <div><dt>Simulation cost profile</dt><dd>{costProfileLabel(replay.costProfile)}</dd></div>
-          <div><dt>Fixed charge per executed order</dt><dd>{inr(replay.chargePaise)}</dd></div>
-          <div><dt>Adverse slippage per share</dt><dd>{inr(replay.slippagePaise)}</dd></div>
+          <div><dt>Simulation cost model</dt><dd>{costModelLabel(replay)}</dd></div>
+          {@render costSettings(replay.costProfile, replay.chargePaise, replay.slippagePaise)}
         </dl>
       </details>
       <details class="panel">

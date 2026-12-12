@@ -1,15 +1,27 @@
 import type { CompiledBuild } from './replay-settings'
 
+export const zerodhaProfileId = -1
+export const zerodhaModel = 'zerodha-nse-cash-v1'
+
 export type CostProfile = {
   id: number
   name: string
   model: string
   chargePaise: number
   slippagePaise: number
+  broker?: { type: 'zerodhaNseCashV1' }
+    | { type: 'custom'; buyChargePaise: number; sellChargePaise: number }
 }
 
 export function costProfileLabel(profile?: CostProfile) {
+  if (profile?.model === zerodhaModel) return 'Zerodha · NSE cash and carry'
   return profile ? `${profile.name} (#${profile.id})` : 'Zero simulated costs'
+}
+
+export function sideCharges(profile: CostProfile | undefined, fixedChargePaise: number | undefined) {
+  if (profile?.model === zerodhaModel) return {}
+  if (profile?.broker?.type === 'custom') return profile.broker
+  return { buyChargePaise: fixedChargePaise, sellChargePaise: fixedChargePaise }
 }
 
 export type ReplaySummary = {
@@ -92,21 +104,21 @@ function validPrice(paise: number) {
   return Number.isSafeInteger(paise) && paise > 0
 }
 
-type BenchmarkCosts = { charge: bigint; slippage: bigint }
+type BenchmarkCosts = { buyCharge: bigint; sellCharge: bigint; slippage: bigint }
 
-const zeroBenchmarkCosts: BenchmarkCosts = { charge: 0n, slippage: 0n }
+const zeroBenchmarkCosts: BenchmarkCosts = { buyCharge: 0n, sellCharge: 0n, slippage: 0n }
 
-function buyAtFirstOpen(budget: bigint, openPaise: number, { charge, slippage }: BenchmarkCosts) {
+function buyAtFirstOpen(budget: bigint, openPaise: number, { buyCharge, slippage }: BenchmarkCosts) {
   const price = BigInt(openPaise) + slippage
-  const shares = budget > charge ? (budget - charge) / price : 0n
-  return { shares, residual: shares ? budget - shares * price - charge : budget }
+  const shares = budget > buyCharge ? (budget - buyCharge) / price : 0n
+  return { shares, residual: shares ? budget - shares * price - buyCharge : budget }
 }
 
-function cutoffProceeds(shares: bigint, close: bigint, { charge, slippage }: BenchmarkCosts) {
+function cutoffProceeds(shares: bigint, close: bigint, { sellCharge, slippage }: BenchmarkCosts) {
   if (!shares) return 0n
   const price = close - slippage
-  if (price <= 0n || price < charge) return undefined
-  return shares * price - charge
+  if (price <= 0n || price < sellCharge) return undefined
+  return shares * price - sellCharge
 }
 
 function buyAndHold(startingCash: number, candles: ReplayCandle[], costs: BenchmarkCosts) {
@@ -247,6 +259,9 @@ export function replayInputDifferences(first: ReplayResult, second: ReplayResult
   const data = (run: ReplayResult, stocks: ReplaySummary['stockPool'], field: CandleDataField) =>
     JSON.stringify(stocks?.map((stock) => [stock.symbol, stock[field]]) ?? [run[field]])
 
+  const firstCharges = sideCharges(first.costProfile, first.chargePaise)
+  const secondCharges = sideCharges(second.costProfile, second.chargePaise)
+
   return [
     stockPoolLabel(first) !== stockPoolLabel(second)
       ? (samePoolMembers ? 'stock pool order' : 'stock pools')
@@ -265,7 +280,9 @@ export function replayInputDifferences(first: ReplayResult, second: ReplayResult
     first.currency !== second.currency ? 'currencies' : '',
     first.interval !== second.interval ? 'candle intervals' : '',
     first.initialCashPaise !== second.initialCashPaise ? 'starting cash' : '',
-    first.chargePaise !== second.chargePaise || first.slippagePaise !== second.slippagePaise
+    firstCharges.buyChargePaise !== secondCharges.buyChargePaise
+      || firstCharges.sellChargePaise !== secondCharges.sellChargePaise
+      || first.slippagePaise !== second.slippagePaise
       || first.costProfile?.model !== second.costProfile?.model ? 'simulation costs' : '',
   ].filter(Boolean)
 }
@@ -301,13 +318,23 @@ export function summarizeReplay(run: ReplayResult) {
   const buyFills = fills.filter((fill) => fill.side === 'buy').length
   const chargesPaise = fills.reduce((sum, fill) => sum + fill.chargesPaise, 0)
   const slippagePaise = fills.reduce((sum, fill) => sum + fill.slippagePaise * fill.shares, 0)
+  const zerodhaCosts = run.costProfile?.model === zerodhaModel
+    && fills.every((fill) => Number.isSafeInteger(fill.chargesPaise) && fill.slippagePaise === 0)
   const zeroCosts = run.chargePaise === 0 && run.slippagePaise === 0
     && fills.every((fill) => fill.chargesPaise === 0 && fill.slippagePaise === 0)
   const fixedCosts = run.costProfile?.model === 'fixed-charge-adverse-slippage-v1'
     && run.costProfile.chargePaise === run.chargePaise
     && run.costProfile.slippagePaise === run.slippagePaise
     && fills.every((fill) => fill.chargesPaise === run.chargePaise && fill.slippagePaise === run.slippagePaise)
-  const supported = (zeroCosts || fixedCosts) && run.strategy === 'infosys-sma-cross-v1'
+  const broker = run.costProfile?.broker
+  const customCosts = run.costProfile?.model === 'custom-side-charge-v1' && broker?.type === 'custom'
+    && run.costProfile.slippagePaise === run.slippagePaise
+    && [broker.buyChargePaise, broker.sellChargePaise, run.slippagePaise].every(
+      (cost) => Number.isSafeInteger(cost) && cost >= 0,
+    )
+    && fills.every((fill) => fill.slippagePaise === run.slippagePaise
+      && fill.chargesPaise === (fill.side === 'buy' ? broker.buyChargePaise : broker.sellChargePaise))
+  const supported = run.strategy === 'infosys-sma-cross-v1'
     && run.initialCashPaise === 1_000_000
   let benchmarkCosts: BenchmarkCosts | undefined
   if (zeroCosts && !run.costProfile) {
@@ -315,17 +342,24 @@ export function summarizeReplay(run: ReplayResult) {
   } else if (fixedCosts && !zeroCosts && [run.chargePaise, run.slippagePaise].every(
     (cost) => Number.isSafeInteger(cost) && cost >= 0 && cost <= run.initialCashPaise,
   )) {
-    benchmarkCosts = { charge: BigInt(run.chargePaise), slippage: BigInt(run.slippagePaise) }
+    benchmarkCosts = {
+      buyCharge: BigInt(run.chargePaise), sellCharge: BigInt(run.chargePaise), slippage: BigInt(run.slippagePaise),
+    }
+  } else if (customCosts) {
+    benchmarkCosts = {
+      buyCharge: BigInt(broker.buyChargePaise), sellCharge: BigInt(broker.sellChargePaise), slippage: BigInt(run.slippagePaise),
+    }
   }
   const closingEquityPaise = run.frames.at(-1)?.equityPaise ?? run.initialCashPaise
   const netPnlPaise = closingEquityPaise - run.initialCashPaise
+  const knownCosts = zeroCosts || fixedCosts || zerodhaCosts || customCosts
   return {
     buyFills,
     sellFills: fills.length - buyFills,
     chargesPaise,
     slippagePaise,
     closingEquityPaise,
-    grossPnlPaise: zeroCosts || fixedCosts ? netPnlPaise + chargesPaise + slippagePaise : undefined,
+    grossPnlPaise: knownCosts ? netPnlPaise + chargesPaise + slippagePaise : undefined,
     netPnlPaise,
     netReturn: run.initialCashPaise > 0 ? netPnlPaise / run.initialCashPaise : undefined,
     ...drawdownAtCloses(run.initialCashPaise, closingEquities),
@@ -334,6 +368,6 @@ export function summarizeReplay(run: ReplayResult) {
         ? buyAndHoldPool(run, run.stockPool, benchmarkCosts)
         : buyAndHold(run.initialCashPaise, candles, benchmarkCosts)
       : undefined,
-    trades: supported ? (run.stockPool ? closedPoolTrades(run.stockPool, stockFills) : closedTrades(fills)) : undefined,
+    trades: supported && knownCosts ? (run.stockPool ? closedPoolTrades(run.stockPool, stockFills) : closedTrades(fills)) : undefined,
   }
 }
