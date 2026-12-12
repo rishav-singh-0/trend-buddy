@@ -199,7 +199,7 @@
   </aside>
 
   <main class="workspace" id="workspace-main">
-    {#if !session || dashboardPage || marketDataPage || page === 'Page unavailable'}
+    {#if !session || dashboardPage || marketDataPage || replayPage || setupPage || page === 'Page unavailable'}
       <header class="page-heading">
         <h1>{page}</h1>
         {#if session && marketDataPage && setupReturn}

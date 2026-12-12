@@ -26,6 +26,7 @@
     exhausted: 'Recorded feed complete',
   }
   let completed = $derived(runs?.filter((run) => run.status === 'completed'))
+  let inProgress = $derived(runs?.find((run) => run.status !== 'completed'))
   let active = $derived(paper?.runs.filter((run) => run.strategyActive))
   let needsReview = $derived(active?.filter((run) => run.feedStatus === 'interrupted' || run.feedStatus === 'awaitingReview'))
 
@@ -131,7 +132,7 @@
       <h2 id="example-title">Infosys example</h2>
       <p class="muted">Follow a moving-average decision to its simulated fill using the archived Infosys session.</p>
       <a class="button" href="/backtests/setup">Run Infosys example</a>
-      {#if runs?.some((run) => run.status !== 'completed')}<a href="/replay">Open latest replay</a>{/if}
+      {#if inProgress}<a href={`/replay?run=${inProgress.id}`}>Continue replay #{inProgress.id}</a>{/if}
     </section>
   </aside>
 
