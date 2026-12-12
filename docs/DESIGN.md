@@ -2,7 +2,7 @@
 
 Open any of the 13 approved screens, or start with the Infosys example, backtest setup, or paper workflow. The previews simulate sign-in, imports, backtests, and paper actions. Presets last for the browser session. [Design board](../designs/index.html#approved)
 
-For trading rules, see the [product specification](SPEC.md). For what runs in the app today, see the [technical specification](TECHNICAL-SPEC.md).
+The approved screens cover the replay and paper workflows in the [product specification](SPEC.md#end-product-scope). The [technical specification](TECHNICAL-SPEC.md#implementation-layers) describes how those workflows are integrated and verified.
 
 ## Navigation and workflows
 

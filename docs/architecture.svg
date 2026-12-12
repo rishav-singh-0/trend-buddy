@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="836" viewBox="0 0 1200 836" role="img" aria-labelledby="title description">
+  <title id="title">Trend Buddy product architecture</title>
+  <desc id="description">The trader uploads historical candle snapshots through the Svelte dashboard. Axum handles GitHub sign-in and streams committed updates. The replay worker uses NautilusTrader BacktestEngine. A proposed NautilusTrader paper node routes one NSE feed to sandbox execution and live candle storage. The backend shares PostgreSQL with TimescaleDB.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
+      <path d="M0 0 9 4.5 0 9Z" fill="#49454f"/>
+    </marker>
+    <style>
+      text { font-family: Roboto, "Arial", sans-serif; }
+      .name { font-size: 17px; font-weight: 700; }
+      .detail { font-size: 14px; }
+      .label { font-size: 14px; fill: #37323d; }
+      .group { font-size: 15px; font-weight: 700; }
+      .edge { fill: none; stroke: #49454f; stroke-width: 2; stroke-linejoin: round; marker-end: url(#arrow); }
+      .both { marker-start: url(#arrow); }
+      .client { fill: #e0e0ff; stroke: #7775ad; }
+      .backend { fill: #b9f0df; stroke: #54877a; }
+      .external { fill: #ffdea9; stroke: #9b7644; }
+      .storage { fill: #efdbff; stroke: #8866a2; }
+      .card { stroke-width: 1.25; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="836" rx="24" fill="#fffbfe"/>
+  <rect x="32" y="277" width="875" height="356" rx="24" fill="#eef8f4" stroke="#a7cfc3"/>
+  <rect x="374" y="509" width="520" height="112" rx="18" fill="#dff4ec" stroke="#54877a" stroke-dasharray="5 4"/>
+  <rect x="928" y="277" width="240" height="261" rx="24" fill="#fff5e7" stroke="#dfc4a0"/>
+  <text class="group" x="56" y="308" fill="#164e42">Trend Buddy backend</text>
+  <text class="group" x="532" y="531" fill="#164e42">Proposed NautilusTrader paper node</text>
+  <text class="group" x="952" y="308" fill="#5e3d10">External dependencies</text>
+
+  <g aria-label="Connections">
+    <path class="edge" d="M505 79 V134"/>
+    <path class="edge" d="M281 168 H392"/>
+    <path class="edge both" d="M463 202 V328"/>
+    <path class="edge" d="M550 328 V202"/>
+    <path class="edge both" d="M618 361 H952"/>
+    <path class="edge both" d="M392 361 H178 V542"/>
+    <path class="edge" d="M505 394 V542"/>
+    <path class="edge" d="M952 496 H815 V542"/>
+    <path class="edge" d="M680 576 H618"/>
+    <path class="edge both" d="M417 394 V426 H327 V723 H380"/>
+    <path class="edge both" d="M178 610 V766 H380"/>
+    <path class="edge both" d="M505 610 V708"/>
+    <path class="edge" d="M782 610 V766 H630"/>
+  </g>
+
+  <g class="label" aria-label="Connection labels">
+    <text x="336" y="146" text-anchor="middle"><tspan x="336">Snapshot</tspan><tspan x="336" dy="16">JSON upload</tspan></text>
+    <text x="449" y="240" text-anchor="end"><tspan x="449">HTTP/JSON</tspan><tspan x="449" dy="18">Queries, commands and uploads</tspan></text>
+    <text x="564" y="240"><tspan x="564">Server-sent events (SSE)</tspan><tspan x="564" dy="18">Replay progress and live candle updates</tspan></text>
+    <text x="771" y="349" text-anchor="middle">OAuth sign-in</text>
+    <text x="190" y="387"><tspan x="190">Replay commands</tspan><tspan x="190" dy="17">and progress</tspan><tspan x="190" dy="17">via stdin/stdout</tspan></text>
+    <text x="490" y="478" text-anchor="end"><tspan x="490">Paper run</tspan><tspan x="490" dy="17">commands</tspan></text>
+    <text x="852" y="466" text-anchor="middle"><tspan x="852">Bids, offers</tspan><tspan x="852" dy="17">and trades</tspan></text>
+    <text x="344" y="654"><tspan x="344">Snapshot revisions,</tspan><tspan x="344" dy="17">saved results and</tspan><tspan x="344" dy="17">chart data</tspan></text>
+    <text x="191" y="738"><tspan x="191">Pinned snapshot revisions</tspan><tspan x="191" dy="17">and committed replay state</tspan></text>
+    <text x="521" y="651"><tspan x="521">Paper account</tspan><tspan x="521" dy="17">and paper run state</tspan></text>
+    <text x="796" y="734"><tspan x="796">Live candles</tspan><tspan x="796" dy="17">and corrections</tspan></text>
+  </g>
+
+  <g text-anchor="middle">
+    <g fill="#1d1d4e">
+      <rect class="card client" x="448" y="31" width="114" height="48" rx="24"/>
+      <text class="name" x="505" y="61">Trader</text>
+      <rect class="card client" x="56" y="134" width="225" height="68" rx="16"/>
+      <text class="name" x="168.5" y="162">Historical candle import</text>
+      <text class="detail" x="168.5" y="183">Python</text>
+      <rect class="card client" x="392" y="134" width="226" height="68" rx="16"/>
+      <text class="name" x="505" y="162">Web dashboard</text>
+      <text class="detail" x="505" y="183">Svelte</text>
+    </g>
+    <g fill="#10382f">
+      <rect class="card backend" x="392" y="328" width="226" height="66" rx="16"/>
+      <text class="name" x="505" y="355">Application API</text>
+      <text class="detail" x="505" y="376">Axum</text>
+      <rect class="card backend" x="68" y="542" width="220" height="68" rx="16"/>
+      <text class="name" x="178" y="570">Replay worker</text>
+      <text class="detail" x="178" y="591">NautilusTrader BacktestEngine</text>
+      <rect class="card backend" x="392" y="542" width="226" height="68" rx="16"/>
+      <text class="name" x="505" y="570">Paper strategies</text>
+      <text class="detail" x="505" y="591">Sandbox execution</text>
+      <rect class="card backend" x="680" y="542" width="204" height="68" rx="16"/>
+      <text class="name" x="782" y="570">Market data</text>
+      <text class="detail" x="782" y="591">NSE adapter and DataEngine</text>
+    </g>
+    <g fill="#432c09">
+      <rect class="card external" x="952" y="328" width="192" height="66" rx="16"/>
+      <text class="name" x="1048" y="367">GitHub</text>
+      <rect class="card external" x="952" y="437" width="192" height="76" rx="16"/>
+      <text class="name" x="1048" y="469">NSE market data feed</text>
+      <text class="detail" x="1048" y="490">Provider to be selected</text>
+    </g>
+    <g fill="#3f2154">
+      <rect class="card storage" x="380" y="708" width="250" height="84" rx="16"/>
+      <text class="name" x="505" y="745">PostgreSQL</text>
+      <text class="detail" x="505" y="768">TimescaleDB</text>
+    </g>
+  </g>
+</svg>

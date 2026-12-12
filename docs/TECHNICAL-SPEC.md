@@ -4,22 +4,25 @@ This spec describes how to build and host private historical replay and live pap
 
 ## Current implementation
 
-- The Svelte app shows a holding screen. The approved layouts are separate HTML prototypes. [Svelte entry point](../frontend/src/App.svelte) · [Design board](../designs/index.html#approved)
-- Axum exposes `GET /api/health` and `POST /api/backtests/amd`. The AMD research endpoint uses NautilusTrader with synthetic or supplied SPY data. It returns entry orders and closed trades in USD. It does not provide the Infosys candle and decision stream, saved run identity, or replay positions and balances. [Application routes](../backend/src/main.rs) · [AMD request and result](../backend/src/amd.rs)
-- Local Compose uses PostgreSQL 17 with TimescaleDB Community Edition. At startup, SQLx applies a migration for the candle-series catalog, historical snapshot tables and live candle hypertable. The import and capture writers still need to enforce immutable publication, including candle coverage and the series metadata used to interpret stored prices and quantities. [Candle migration](../backend/migrations/0001_candle_storage.sql)
-- GitHub sign-in, snapshot revisions, saved backtests, progress streams, and paper commands are still to be built.
+- The approved layouts are available as static HTML prototypes. The frontend and API are pending rebuild. [Design board](../designs/index.html#approved)
+- Local Compose runs PostgreSQL 17 with TimescaleDB Community Edition. The retained migration defines the candle-series catalog, snapshot revisions and historical candles, and the live candle hypertable. Starting the database service alone preserves and uses the existing schema. Fresh volumes require a separate migration step. [Candle migration](../backend/migrations/0001_candle_storage.sql)
+- The local NSE sample loader reads cached one-minute candles and instrument metadata. It writes snapshot revisions directly to PostgreSQL and reuses identical revisions on reruns. [Local NSE candle sample](../README.md#local-nse-candle-sample)
+- GitHub sign-in, dashboard import of historical candles, saved backtests, progress streams, and paper commands are still to be built.
 
-## Implementation order
+## Implementation layers
 
-Historical replay, live candlestick streaming, and paper operation are all required for launch. The steps below describe the order of integration.
+Historical replay, live candlestick streaming, and paper operation are required end-product capabilities. The sequence below describes the order of integration and the checks at each layer. See the [product scope](SPEC.md#end-product-scope) for the complete set of confirmed capabilities.
 
-1. Build Dashboard and the Compact record replay in Svelte using the approved design. Add or adapt a Rust endpoint for the Infosys replay contract. Verify cursor, event, and account behavior together, including independent chart timeframe changes.
-2. Add compiled strategy and preset selection, snapshot import and coverage, backtest setup, and saved results and comparison. Test access control, overlapping imports, and failed writes. Check that reconnect restores the last committed state and that the same inputs reproduce a saved result.
-3. Add paper workflows once the feed and recovery contracts are ready. Test run state and cash reservations through order rejections, partial fills, reconnects, and failed writes.
+1. Verify the [replay adoption fixtures](#nautilustrader-adoption-test) headlessly through the native strategy submission path. Use a labeled synthetic fixture with 362 of 375 candles and the specified gap while sourcing the historical Infosys session.
+2. Connect candle storage, the replay worker, and Axum commands, queries, and committed progress. Verify deterministic recovery from pinned inputs and preservation of existing candle revision IDs.
+3. Build Dashboard and the Compact record replay in Svelte using the approved design. Verify cursor, event, and account behavior together, including independent chart timeframe changes.
+4. Complete the private backtest workspace with compiled strategy and preset selection, snapshot import and coverage, backtest setup, saved results, comparison, and GitHub access. Test access control, overlapping imports, failed writes, and saved-run reproducibility.
+5. Select the live feed in parallel with replay development. Add live candle streaming and paper workflows once the feed and recovery contracts are ready. Test run state and cash reservations through order rejections, partial fills, reconnects, and failed writes.
+6. Verify the integrated product in the selected operating environment, including private access, replay, live charts, paper operation, and service and database recovery.
 
 ## Tools and ownership
 
-| Purpose | Proposed technology | Responsibility in the first release |
+| Purpose | Proposed technology | Product responsibility |
 |---|---|---|
 | Historical import | Python 3.12, uv, yfinance | Fetch completed historical candles locally and export the existing candle snapshot JSON format. Upload the snapshot to the dashboard for Rust validation, revision storage and gap reporting. Saved runs read their stored revisions. [yfinance download API](https://ranaroussi.github.io/yfinance/reference/api/yfinance.download.html) |
 | Storage | PostgreSQL with TimescaleDB via SQLx | One database stores strategies, run events and results. Store immutable replay candles and correctable live candles in separate tables with a shared candle-series catalog. Preserve existing candle revision IDs when bringing saved data forward. The storage module owns SQL, migrations and transactions. Store cash as integer paise and prices as scaled integers with explicit precision. [Database ADR](adr/0004-local-timescaledb.md) |
@@ -33,6 +36,19 @@ Historical replay, live candlestick streaming, and paper operation are all requi
 | Local deployment | Docker Compose with one app and one self-hosted PostgreSQL database with TimescaleDB Community Edition | Bind Axum to `0.0.0.0:$PORT`. Build the static UI and Rust executables into the image. Connect through `DATABASE_URL`. Production hosting is a separate decision. |
 | Development and verification | Python 3.12 with uv and pytest, Rust with Cargo and cargo test | Test calculations against hand-calculated fixtures. Exercise import, replay, close and reopen using a disposable PostgreSQL database. |
 
+## Module layout and adapter contracts
+
+Define small interfaces around what the workflows need. Construct the concrete adapters in the Axum and worker entry points and pass them to the modules that use them. Provider and engine settings belong at startup. A replacement adapter should need changes only to its own implementation and startup wiring when it satisfies the same contract. Use NautilusTrader's separate market data and execution clients and its node-level lifecycle where they fit. [NautilusTrader architecture](https://nautilustrader.io/docs/latest/concepts/architecture/) · [NautilusTrader adapters](https://nautilustrader.io/docs/latest/concepts/adapters/)
+
+| Seam | Interface and ownership |
+|---|---|
+| Market data | Historical readers supply ordered candles from pinned snapshot revisions. Live feed adapters supply normalized quotes, trades, candles, and feed status. Each feed adapter owns its credentials, subscriptions, provider IDs, and reconnect protocol. Describe which gaps and corrections it can detect and recover. A recorded feed can exercise the same live interface. |
+| Trading runtime | The worker uses an interface for advancing market time, submitting checked order intents, and receiving execution events. The Nautilus integration registers native strategies and translates at the worker interface. Trend Buddy retains allocation, cash reservation, and run attribution rules. Native strategies use the Nautilus strategy API, so replacing the engine can require adapting those strategy artifacts. |
+| Persistence | Expose operations such as reading a snapshot candle range, publishing a revision, and committing a replay step with its events and balances. The PostgreSQL adapter owns SQLx, migrations, transactions, and row mapping. Workflow modules use Trend Buddy records. |
+| HTTP and progress | Axum translates HTTP requests into workflow queries and commands. It reads committed progress and delivers it over SSE. Workers own run state transitions and recovery. Reports consume committed records through the same storage interfaces. |
+
+Specify ordering, errors, retry behavior, and recovery guarantees at each seam. Run the same workflow fixtures through interchangeable adapters and check that replay inputs, decisions, and results remain attributable to the provider and runtime used. Introduce a Rust trait when a second implementation or a test fixture needs the same interface. Within a process, use typed calls and the Nautilus node's existing routing where applicable.
+
 ## Replay worker
 
 A backtest can run multiple trader-written Rust strategies together in one replay account. Axum starts a dedicated child process for the active replay. One replay runs at a time, with one worker, one clock and one order of events. Axum sends commands on stdin and receives progress on stdout using newline-delimited JSON. The worker commits transitions before reporting progress. Stepping one candle and running to completion use the same loop. Each strategy keeps its own allocation, orders and positions.
@@ -40,6 +56,19 @@ A backtest can run multiple trader-written Rust strategies together in one repla
 Cargo builds the trader's Rust strategy into a worker artifact. The dashboard selects a compiled strategy version and edits its parameters. Strategy code changes require a build. [Running Rust components](https://nautilustrader.io/docs/latest/concepts/rust/#running-rust-components)
 
 Native strategies use NautilusTrader directly. Keep strategy loading and indicators, risk checks, execution, and reporting in separate modules. The risk module checks allocations and reserves cash. Execution records orders and fills. Reporting uses those events and candle closes to calculate equity and P&L. Pass records through calls within the worker so reporting can move to another process without changing strategy code.
+
+## NautilusTrader integration proposal
+
+Use NautilusTrader as the trading runtime for both historical replay and paper operation. Reuse native Rust strategies and indicators across both environments. The Nautilus kernel provides market data routing, order lifecycle, matching, runtime risk checks, and portfolio state. Trend Buddy owns the application API, saved runs, and the policies and records shown to the trader. [NautilusTrader architecture](https://nautilustrader.io/docs/latest/concepts/architecture/) · [Rust capabilities](https://nautilustrader.io/docs/latest/concepts/rust/)
+
+| Area | Proposed integration |
+|---|---|
+| Historical replay | Read pinned PostgreSQL snapshot revisions into `BacktestEngine`. For stepping, feed complete timestamp batches and compare the results with a continuous run. Consider `BacktestNode` and its Parquet catalog if measured workloads need a separate batch research path. [Rust backtesting](https://nautilustrader.io/docs/latest/how_to/run_rust_backtest/) |
+| Paper operation and live charts | Run one Rust `LiveNode` in a separate process for the shared paper account. Connect a data-only adapter for the selected NSE provider and use `SandboxExecutionClient` for simulated orders. Use a Nautilus data actor in the same node to publish completed candles and corrections to PostgreSQL. Axum streams committed chart updates. Adapter availability, correction handling, and recovery need validation. [Integration directory](https://nautilustrader.io/docs/latest/integrations/) · [Sandbox execution](https://nautilustrader.io/docs/rust-api-latest/nautilus_sandbox/execution/struct.SandboxExecutionClient.html) |
+| Risk and accounting | Use Nautilus for engine-level validation and order and fill events. Route strategy order submissions through Trend Buddy's allocation, blocked cash, and run position checks before matching. Verify that native strategies cannot bypass those checks on supported submission paths. Use Nautilus portfolio values to reconcile Trend Buddy's charge, settlement, and attribution calculations. [Execution and risk](https://nautilustrader.io/docs/latest/concepts/execution/) |
+| Persistence and recovery | Keep PostgreSQL authoritative for snapshot revisions, decisions, run history, and committed balances. Evaluate the Nautilus event store for engine diagnostics and restoration of engine-owned state. Its documented capture is asynchronous and streamed market data stays in the data catalog. Verify crash recovery with open orders, partial fills, and feed gaps before relying on it. [Event sourcing](https://nautilustrader.io/docs/latest/concepts/event_sourcing/) |
+
+The previous AMD experiment used Rust crates pinned to `0.69.0`. Run the [replay adoption fixtures](#nautilustrader-adoption-test) on the chosen version, especially next-open market fills, touch-only limit bars, and missing minutes. Nautilus can process commands after strategy callbacks at the same market-data timestamp, so verify the boundary using the application's public order submission path. Verify paper fills and recovery with a recorded feed before adopting the sandbox for paper operation. [Backtest execution flow](https://nautilustrader.io/docs/latest/concepts/backtesting/execution-flow/)
 
 ## Replay and persistence contract
 
@@ -71,15 +100,15 @@ Adopt NautilusTrader for replay if these fixtures pass with its public API and T
 
 ## Decisions before financial results can be accepted
 
-Specify the charge schedule and rounding by effective date, proceeds settlement timing and how the account estimates cash to reserve for an open market buy. Verify native market-order behavior when the next open exceeds the reservation. Choose how the importer handles corporate actions and exceptional sessions. Each policy needs a worked example and a version in the run record. Real-money broker execution, sector exposure and MCP belong to later releases.
+Specify the charge schedule and rounding by effective date, proceeds settlement timing and how the account estimates cash to reserve for an open market buy. Verify native market-order behavior when the next open exceeds the reservation. Choose how the importer handles corporate actions and exceptional sessions. Each policy needs a worked example and a version in the run record.
 
 ## Paper operation
 
 Select a feed that satisfies the [paper operation requirements](SPEC.md#paper-operation) and choose the first supported NSE instrument. The paper worker design and recovery contracts remain open, including order arrival time, outstanding orders after a restart, and recovered fills. Design for quote and quantity freshness. Database health and feed readiness are separate signals.
 
-## Shared contracts and future boundaries
+## Shared contracts
 
 - Key candles by instrument, interval, and timestamp within a snapshot revision. Store OHLCV, source, classification, and exact price and quantity precision. Instruments identify the symbol, venue, asset class, currencies, tick size, and lot size. Keep UTC conversion consistent and support range and latest-candle reads.
 - Keep strategy versions, order intents, broker statuses, fills, positions, and portfolio snapshots distinct. Retain account, instrument, run, and event timestamps for attribution and reconstruction.
 - Define versioned command, query, error, pagination, health, and event contracts. Define retry and deduplication behavior for messages crossing process or language boundaries. Keep local configuration overrides separate from defaults.
-- For a later broker integration, keep provider-specific orders, lookup, holdings, balances, and error translation behind an adapter. The runner owns the lifecycle and recovery. Portfolio analytics consumes account snapshots and executions for holdings, watchlists, and sector analysis. Earlier rebuild notes proposed Python modules for these later features.
+- If [broker integration is included in the product](SPEC.md#open-product-decisions), keep provider-specific orders, lookup, holdings, balances, and error translation behind an adapter. In that integration, the runner would own the lifecycle and recovery. Portfolio analytics could consume account snapshots and executions for holdings, watchlists, and sector analysis if those capabilities are included.

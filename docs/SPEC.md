@@ -6,15 +6,15 @@
 
 Trend Buddy is an open-source tool for traders who write their own strategies. It lets a trader test a strategy on historical data, run it on incoming data with simulated money, and trace each order and fill to the strategy version and inputs behind it.
 
-## First release
+## End-product scope
 
-Trend Buddy launches as a private, desktop-first browser app for one configured GitHub user who writes strategies in Rust. The trader can replay one or more strategies against historical NSE cash equities and operate strategies on paper with live candlestick charts. Paper operation requires a suitable market data feed at launch. Show the execution mode on every result.
+Trend Buddy is a private, desktop-first browser app for one configured GitHub user who writes strategies in Rust. The trader can replay one or more strategies against historical NSE cash equities and operate strategies on paper with live candlestick charts. Paper operation requires a suitable market data feed. Show the execution mode on every result.
 
-The first release includes one-minute Infosys candles and a saved moving-average backtest. The trader can explain a hold, a skipped evaluation, and a next-open fill, then change a lookback and run it again. The backtest evaluates the crossover at the candle close.
+Trend Buddy includes one-minute Infosys candles and a saved moving-average backtest. The trader can explain a hold, a skipped evaluation, and a next-open fill, then change a lookback and run it again. The backtest evaluates the crossover at the candle close.
 
 Simulated orders follow Zerodha cash-and-carry rules. The trader pays for purchases in full and can hold shares overnight. Zerodha applies intraday brokerage when the trader buys and sells the same shares on the same day. [Zerodha product definitions](https://support.zerodha.com/category/trading-and-markets/charts-and-orders/order/articles/what-does-cnc-mis-and-nrml-mean)
 
-Real-money orders, derivatives, sector exposure of existing investments, news and external-event strategies, browser-based or AI strategy authoring, and external alert channels are outside this release. The broader product may include live broker execution, holding-account and sector analysis, and watchlists.
+The [implementation layers](TECHNICAL-SPEC.md#implementation-layers) provide verification checkpoints for this product. Scope questions are recorded under [Open product decisions](#open-product-decisions).
 
 ### Strategy inputs and accounts
 
@@ -50,7 +50,7 @@ Zerodha is the reference for order behaviour and charges. Historical replay simu
 
 An open buy order blocks cash against the requesting strategy's allocation. For a limit order to buy 100 shares at ₹250, it blocks ₹25,000 plus estimated charges. If 20 shares fill at ₹250, the account pays ₹5,000 plus applicable charges. The unfilled 80 still block ₹20,000 plus estimated remaining charges. The dashboard excludes that blocked amount from cash available to trade.
 
-The trader sets the trading account's starting cash, called its trading quota. Strategies can use only that account's funds and their own positions. Recording existing investments and reviewing their sector exposure belong to a later release.
+The trader sets the trading account's starting cash, called its trading quota. Strategies can use only that account's funds and their own positions.
 
 Available cash is the trading account's settled cash less cash reserved for open buy orders. Settled gains increase what the account can spend and settled losses reduce it. If ₹50,000 grows to ₹55,000 in settled cash after charges and there are no reservations, the full ₹55,000 is available at the account level. Each strategy's orders must still fit its allocation.
 
@@ -132,12 +132,12 @@ When a trader expects a trade, they can open the strategy decision from the run'
 | Compare two runs | Show their settings, trades, charges, net P&L, and largest drawdown side by side. Highlight differences in date range and starting capital. |
 | Operate a paper run when the feed is available | Start a compiled strategy version in paper mode after reviewing its effective settings. While it runs, Trend Buddy places and amends orders without per-order approval. The trader can inspect status and logs, pause the run, or stop it with a square-off close or a soft close. Follow a signal through execution, including rejection, partial fill, or cancellation. After a feed interruption, the runner reconciles outstanding work and waits for the trader to resume. |
 | Run strategies together | The trader allocates ₹30,000 to A and ₹20,000 to B. With ₹50,000 available in the account and no prior commitments, the engine rejects B's ₹25,000 buy including charges. A can fund a ₹25,000 buy. Both can hold the same stock, and each can sell only its own shares. Stopping one run cancels only that run's outstanding orders. Break down each strategy's net P&L by stock after charges, including stocks it previously traded. The contributions sum to the strategy's net P&L. Show each strategy's allocation and net P&L alongside the combined account P&L. Calculate account return on all starting cash, including unallocated cash. |
-| Review an account | Inspect orders, fills, run positions, available and blocked cash, and realized and unrealized P&L for the selected replay or paper account. Identify the valuation time and attribute orders and positions to their runs. Broker account views and watchlists belong to the broader product. |
-| Check sector risk across existing investments (later release) | Show the amount and share of the selected account in each sector. Estimate the change in the selected account's value for a stated sector price move, with other holdings held flat. For example, ₹3 lakh in bank shares in a ₹10 lakh account gives banks a 30% weight. A 10% fall in those shares would reduce account value by ₹30,000, or 3%. |
+| Review an account | Inspect orders, fills, run positions, available and blocked cash, and realized and unrealized P&L for the selected replay or paper account. Identify the valuation time and attribute orders and positions to their runs. |
 
-## Later product decisions
+## Open product decisions
 
-- Specify the opening cost basis needed to report P&L on existing holdings and when the trader needs a separate broker portfolio.
-- Show sector weight and the effect of a stated sector price move while holding other prices flat. For a ₹10 lakh portfolio with ₹3 lakh in bank shares, banks have a 30% weight. A 10% drop in those shares reduces portfolio value by ₹30,000, or 3%.
-- For live execution, choose the broker and account model and define sizing, limits, and recovery from ambiguous submissions.
-- Decide which inspection or control capabilities to expose through MCP, who may invoke them, and which commands require confirmation.
+- Decide whether the product includes holdings and sector-risk analysis for existing investments. If included, define the opening cost basis for P&L, when the trader needs a separate broker portfolio, sector weights, and scenario loss. For a ₹10 lakh portfolio with ₹3 lakh in bank shares, banks have a 30% weight. A 10% drop in those shares reduces portfolio value by ₹30,000, or 3%.
+- Decide whether the product includes watchlists and broker account views.
+- Decide whether the product includes real-money broker execution. If included, choose the broker and account model and define sizing, limits, and recovery from ambiguous submissions.
+- Decide whether the product includes MCP access. If included, define the inspection and control capabilities, who can invoke them, and which commands require confirmation.
+- Confirm scope for derivatives, news and external-event strategies, browser-based or AI strategy authoring, and external alert channels.

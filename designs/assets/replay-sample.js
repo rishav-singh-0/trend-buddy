@@ -1,4 +1,4 @@
-// Illustrative replay fixture from frontend/src/sample.ts.
+// Illustrative replay fixture for the approved design preview.
 const candles = [
   {"open": 99,"high": 100,"low": 98,"close": 99,"volume": 120,"fast": 98.5,"slow": 99.5,"decision": "Hold","reason": "The fast average is below the slow average.","time": "09:15"},
   {"open": 99,"high": 101,"low": 98,"close": 100,"volume": 155,"fast": 99.5,"slow": 99.25,"decision": "Buy","reason": "The fast average crosses above the slow average.","time": "09:16"},
