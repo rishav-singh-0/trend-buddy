@@ -25,9 +25,9 @@ use crate::auth::SessionLease;
 use crate::compiled_replay::{self, ArtifactIssue, CompiledBuild, WORKER_CHECKSUM_ENV};
 use crate::market_data::{self, StoredCandle};
 use crate::replay_engine::{
-    INITIAL_CASH_PAISE, OpeningFramePlacement, ReplayCandle, ReplayConfig, ReplayCosts,
-    ReplayFrame, run_replay, run_scheduled_replay, run_scheduled_replay_with_costs, run_stock_pool,
-    run_stock_pool_with_costs, validate_schedule,
+    INITIAL_CASH_PAISE, OpeningFramePlacement, ReplayBroker, ReplayCandle, ReplayConfig,
+    ReplayCosts, ReplayFrame, run_replay, run_scheduled_replay, run_scheduled_replay_with_costs,
+    run_stock_pool, run_stock_pool_with_costs, validate_schedule,
 };
 
 use crate::snapshot_import::{self, ApiError, api_error};
@@ -39,7 +39,11 @@ const SCHEDULED_ENGINE_VERSION: i16 = 2;
 const LEGACY_STOCK_POOL_ENGINE_VERSION: i16 = 3;
 const STOCK_POOL_ENGINE_VERSION: i16 = 4;
 const COSTED_ENGINE_VERSION: i16 = 5;
+const BROKER_ENGINE_VERSION: i16 = 6;
 const COST_PROFILE_MODEL: &str = "fixed-charge-adverse-slippage-v1";
+const CUSTOM_COST_PROFILE_MODEL: &str = "custom-side-charge-v1";
+const ZERODHA_COST_PROFILE_MODEL: &str = "zerodha-nse-cash-v1";
+const ZERODHA_COST_PROFILE_ID: i64 = -1;
 const REGULAR_SESSION_ID: &str = "nse-declared-regular-session-v1";
 const WRITER_LOCK: i64 = 741692584;
 const INDIA_OFFSET: FixedOffset = FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap();
@@ -66,21 +70,74 @@ const SAVED_RUNS: &str = "
     LEFT JOIN venues venue ON venue.id = instrument.venue_id
     LEFT JOIN data_sources source ON source.id = series.data_source_id";
 
-#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CostProfileIdentity {
     id: i64,
     name: String,
     model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    broker: Option<ReplayBroker>,
 }
 
-#[derive(Deserialize, Serialize)]
+impl CostProfileIdentity {
+    fn model(broker: Option<ReplayBroker>) -> &'static str {
+        match broker {
+            None => COST_PROFILE_MODEL,
+            Some(ReplayBroker::Custom { .. }) => CUSTOM_COST_PROFILE_MODEL,
+            Some(ReplayBroker::ZerodhaNseCashV1) => ZERODHA_COST_PROFILE_MODEL,
+        }
+    }
+
+    fn engine_version(&self) -> i16 {
+        if self.broker.is_some() {
+            BROKER_ENGINE_VERSION
+        } else {
+            COSTED_ENGINE_VERSION
+        }
+    }
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CostProfile {
-    #[serde(flatten)]
-    identity: CostProfileIdentity,
+    id: i64,
+    name: String,
+    model: String,
     #[serde(flatten)]
     costs: ReplayCosts,
+}
+
+impl CostProfile {
+    fn new(identity: CostProfileIdentity, costs: ReplayCosts) -> Self {
+        Self {
+            id: identity.id,
+            name: identity.name,
+            model: identity.model,
+            costs,
+        }
+    }
+
+    fn identity(&self) -> CostProfileIdentity {
+        CostProfileIdentity {
+            id: self.id,
+            name: self.name.clone(),
+            model: self.model.clone(),
+            broker: self.costs.broker,
+        }
+    }
+
+    fn zerodha() -> Self {
+        Self {
+            id: ZERODHA_COST_PROFILE_ID,
+            name: "Zerodha NSE Cash & Carry".to_owned(),
+            model: ZERODHA_COST_PROFILE_MODEL.to_owned(),
+            costs: ReplayCosts {
+                broker: Some(ReplayBroker::ZerodhaNseCashV1),
+                ..ReplayCosts::default()
+            },
+        }
+    }
 }
 
 #[derive(FromRow)]
@@ -89,19 +146,27 @@ struct StoredCostProfile {
     name: String,
     charge_paise: i64,
     slippage_paise: i64,
+    buy_charge_paise: Option<i64>,
+    sell_charge_paise: Option<i64>,
 }
 
 impl From<StoredCostProfile> for CostProfile {
     fn from(stored: StoredCostProfile) -> Self {
+        let broker = stored
+            .buy_charge_paise
+            .zip(stored.sell_charge_paise)
+            .map(|(buy, sell)| ReplayBroker::Custom {
+                buy_charge_paise: buy as u64,
+                sell_charge_paise: sell as u64,
+            });
         Self {
-            identity: CostProfileIdentity {
-                id: stored.id,
-                name: stored.name,
-                model: COST_PROFILE_MODEL.to_owned(),
-            },
+            id: stored.id,
+            name: stored.name,
+            model: CostProfileIdentity::model(broker).to_owned(),
             costs: ReplayCosts {
                 charge_paise: stored.charge_paise as u64,
                 slippage_paise: stored.slippage_paise as u64,
+                broker,
             },
         }
     }
@@ -111,7 +176,9 @@ impl From<StoredCostProfile> for CostProfile {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct NewCostProfile {
     name: String,
-    charge_paise: u64,
+    charge_paise: Option<u64>,
+    buy_charge_paise: Option<u64>,
+    sell_charge_paise: Option<u64>,
     slippage_paise: u64,
 }
 
@@ -215,7 +282,17 @@ impl Run {
         ReplayCosts {
             charge_paise: self.charge_paise as u64,
             slippage_paise: self.slippage_paise as u64,
+            broker: self
+                .cost_profile
+                .as_ref()
+                .and_then(|profile| profile.broker),
         }
+    }
+
+    fn cost_profile(&self) -> Option<CostProfile> {
+        self.cost_profile
+            .as_ref()
+            .map(|profile| CostProfile::new(profile.0.clone(), self.costs()))
     }
 
     fn metadata_issue(&self) -> Option<ResumeIssue> {
@@ -223,8 +300,8 @@ impl Run {
             return None;
         }
         let engine_version = self.engine_version.unwrap_or(ENGINE_VERSION);
-        let compatible_engine = if self.cost_profile.is_some() {
-            engine_version == COSTED_ENGINE_VERSION
+        let compatible_engine = if let Some(profile) = &self.cost_profile {
+            engine_version == profile.engine_version()
         } else if self.stock_pool.is_some() {
             matches!(
                 engine_version,
@@ -237,7 +314,7 @@ impl Run {
         };
         let valid_costs = match &self.cost_profile {
             Some(profile) => {
-                profile.0.model == COST_PROFILE_MODEL
+                profile.model == CostProfileIdentity::model(profile.broker)
                     && self.costs() != ReplayCosts::default()
                     && self.costs().validate().is_ok()
             }
@@ -293,10 +370,7 @@ impl Run {
                 .stock_pool
                 .as_ref()
                 .map(|pool| pool.0.iter().map(|stock| stock.coverage.clone()).collect()),
-            cost_profile: self.cost_profile.as_ref().map(|profile| CostProfile {
-                identity: profile.0.clone(),
-                costs: self.costs(),
-            }),
+            cost_profile: self.cost_profile(),
             compiled_build: self.compiled_build.as_ref().map(|build| build.0.clone()),
             engine_version: self.engine_version,
             start_time: self.start_time,
@@ -675,12 +749,15 @@ async fn compiled_builds(
 
 async fn cost_profiles(State(pool): State<PgPool>) -> Result<Json<Vec<CostProfile>>, ApiError> {
     let profiles = sqlx::query_as::<_, StoredCostProfile>(
-        "SELECT id, name, charge_paise, slippage_paise FROM replay_cost_profiles ORDER BY name",
+        "SELECT id, name, charge_paise, slippage_paise, buy_charge_paise, sell_charge_paise
+         FROM replay_cost_profiles ORDER BY name",
     )
     .fetch_all(&pool)
     .await
     .map_err(database_error)?;
-    Ok(Json(profiles.into_iter().map(CostProfile::from).collect()))
+    let mut profiles: Vec<_> = profiles.into_iter().map(CostProfile::from).collect();
+    profiles.insert(0, CostProfile::zerodha());
+    Ok(Json(profiles))
 }
 
 async fn create_cost_profile(
@@ -695,27 +772,54 @@ async fn create_cost_profile(
             "Enter a profile name of 1 to 80 characters",
         ));
     }
+    let (charge_paise, broker) = match (
+        request.charge_paise,
+        request.buy_charge_paise,
+        request.sell_charge_paise,
+    ) {
+        (Some(charge), None, None) => (charge, None),
+        (None, Some(buy), Some(sell)) => (
+            0,
+            Some(ReplayBroker::Custom {
+                buy_charge_paise: buy,
+                sell_charge_paise: sell,
+            }),
+        ),
+        _ => {
+            return Err(api_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Enter either a flat charge or both a buy and a sell charge",
+            ));
+        }
+    };
     let costs = ReplayCosts {
-        charge_paise: request.charge_paise,
+        charge_paise,
         slippage_paise: request.slippage_paise,
+        broker,
     };
     costs
         .validate()
         .map_err(|error| api_error(StatusCode::UNPROCESSABLE_ENTITY, error.to_string()))?;
-    if costs == ReplayCosts::default() {
+    if costs.slippage_paise == 0
+        && costs.charge_paise == 0
+        && request.buy_charge_paise.unwrap_or(0) == 0
+        && request.sell_charge_paise.unwrap_or(0) == 0
+    {
         return Err(api_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Enter a positive charge or slippage for a cost profile",
         ));
     }
     let profile = sqlx::query_as::<_, StoredCostProfile>(
-        "INSERT INTO replay_cost_profiles (name, charge_paise, slippage_paise)
-         VALUES ($1, $2, $3) ON CONFLICT (name) DO NOTHING
-         RETURNING id, name, charge_paise, slippage_paise",
+        "INSERT INTO replay_cost_profiles (name, charge_paise, slippage_paise, buy_charge_paise, sell_charge_paise)
+         VALUES ($1, $2, $3, $4, $5) ON CONFLICT (name) DO NOTHING
+         RETURNING id, name, charge_paise, slippage_paise, buy_charge_paise, sell_charge_paise",
     )
     .bind(name)
     .bind(costs.charge_paise as i64)
     .bind(costs.slippage_paise as i64)
+    .bind(request.buy_charge_paise.map(|charge| charge as i64))
+    .bind(request.sell_charge_paise.map(|charge| charge as i64))
     .fetch_optional(&pool)
     .await
     .map_err(database_error)?
@@ -785,23 +889,33 @@ async fn create(
             "Choose either a single stock or a stock pool",
         ));
     }
-    let profile =
-        if let Some(id) = profile_id {
-            let stored = sqlx::query_as::<_, StoredCostProfile>(
-            "SELECT id, name, charge_paise, slippage_paise FROM replay_cost_profiles WHERE id = $1",
+    let profile = if let Some(run) = &existing {
+        let profile = run.cost_profile();
+        if profile_id != profile.as_ref().map(|profile| profile.id) {
+            return Err(active_mismatch());
+        }
+        profile
+    } else if profile_id == Some(ZERODHA_COST_PROFILE_ID) {
+        Some(CostProfile::zerodha())
+    } else if let Some(id) = profile_id {
+        let stored = sqlx::query_as::<_, StoredCostProfile>(
+            "SELECT id, name, charge_paise, slippage_paise, buy_charge_paise, sell_charge_paise
+             FROM replay_cost_profiles WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(&mut *transaction)
         .await
         .map_err(database_error)?
-        .ok_or_else(|| api_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "Choose a saved named simulation cost profile for a costed replay",
-        ))?;
-            Some(CostProfile::from(stored))
-        } else {
-            None
-        };
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Choose a saved named simulation cost profile for a costed replay",
+            )
+        })?;
+        Some(CostProfile::from(stored))
+    } else {
+        None
+    };
     let costs = profile
         .as_ref()
         .map_or_else(ReplayCosts::default, |profile| profile.costs);
@@ -857,9 +971,6 @@ async fn create(
     let id = if let Some(run) = existing {
         if run.strategy != STRATEGY
             || config != run.config()
-            || costs != run.costs()
-            || profile.as_ref().map(|profile| &profile.identity)
-                != run.cost_profile.as_ref().map(|profile| &profile.0)
             || input.revision_id != run.snapshot_revision_id
             || input.series_id != run.series_id
             || input.start != run.start_time
@@ -922,6 +1033,7 @@ async fn create(
                 },
             )
         };
+        let profile_identity = profile.as_ref().map(CostProfile::identity);
         sqlx::query_scalar::<_, i64>(
             "INSERT INTO replay_runs (
                 snapshot_revision_id, series_id, start_time, end_time, strategy,
@@ -941,13 +1053,13 @@ async fn create(
         .bind(costs.charge_paise as i64)
         .bind(costs.slippage_paise as i64)
         .bind(total_steps)
-        .bind(if profile.is_some() { COSTED_ENGINE_VERSION } else { engine_version })
+        .bind(profile_identity.as_ref().map_or(engine_version, CostProfileIdentity::engine_version))
         .bind(fingerprint.as_slice())
         .bind(calendar_id)
         .bind(calendar_id.map(|_| SqlJson(&input.windows)))
         .bind(calendar_id.map(|_| observed_count))
         .bind((!pins.is_empty()).then_some(SqlJson(&pins)))
-        .bind(profile.as_ref().map(|profile| SqlJson(&profile.identity)))
+        .bind(profile_identity.as_ref().map(SqlJson))
         .bind(build.map(SqlJson))
         .fetch_one(&mut *transaction)
         .await
@@ -1605,7 +1717,7 @@ fn compute_frames(run: &Run, data: ReplayData) -> anyhow::Result<Vec<ReplayFrame
                 .collect();
             let opening_frame = match run.engine_version {
                 Some(LEGACY_STOCK_POOL_ENGINE_VERSION) => OpeningFramePlacement::ByIntent,
-                Some(STOCK_POOL_ENGINE_VERSION | COSTED_ENGINE_VERSION) => {
+                Some(STOCK_POOL_ENGINE_VERSION | COSTED_ENGINE_VERSION | BROKER_ENGINE_VERSION) => {
                     OpeningFramePlacement::BySession
                 }
                 _ => anyhow::bail!("Unknown stock pool engine version"),
