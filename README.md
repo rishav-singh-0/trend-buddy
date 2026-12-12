@@ -56,7 +56,9 @@ An identical import opens the existing revision. A corrected upload is stored as
 
 In **Market Data**, open a regular session and choose **Use for backtest**. To use it from Dashboard in future, confirm **Save as workspace example**. The example preference survives a restart.
 
-Choose lookbacks or save a named preset, then step through committed candles or finish the replay. For one equity across several sessions, [import a single range revision](backend/README.md#import-multiple-sessions) with its calendar and choose the start and end sessions in setup. Open a saved run from **Backtests** or choose **Compare backtests** to select two completed runs. Each saved run keeps its original inputs. The compiled SMA example uses one share, ₹10,000 starting cash, and zero charges and slippage.
+Choose lookbacks or save a named preset, then step through committed candles or finish the replay. For several sessions, [import a single range revision per equity](backend/README.md#import-multiple-sessions) and choose the start and end sessions in setup. Additional stocks must cover the same selected sessions and share one replay account.
+
+Under **Simulation cost profile**, choose zero costs or save and select a named profile with a fixed simulated order charge and adverse slippage per share. Open a saved run from **Backtests** or choose **Compare backtests** to see its original inputs, cost profile, and results. The compiled SMA uses one share per order and ₹10,000 in starting cash.
 
 ### Recorded paper trading
 
