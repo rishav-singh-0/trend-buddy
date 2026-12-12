@@ -22,13 +22,15 @@
   let canCompare = $derived(firstId !== undefined && secondId !== undefined && firstId !== secondId)
   let scopeDifference = $derived(results.length === 2
     ? [
-        results[0].run.sessionDate !== results[1].run.sessionDate ? 'sample dates' : '',
+        results[0].run.symbol !== results[1].run.symbol ? 'stock pools' : '',
+        results[0].run.revision !== results[1].run.revision ? 'snapshot revisions' : '',
+        results[0].run.sessionDate !== results[1].run.sessionDate ? 'market sessions' : '',
         results[0].run.initialCashPaise !== results[1].run.initialCashPaise ? 'starting cash' : '',
-      ].filter(Boolean).join(' and ')
+      ].filter(Boolean).join(', ')
     : '')
   let settings = $derived([
     { label: 'Strategy version', values: results.map(({ run }) => run.strategy) },
-    { label: 'Stock pool', values: results.map(({ run }) => run.strategy === 'infosys-sma-cross-v1' ? 'INFY' : 'Unavailable') },
+    { label: 'Stock pool', values: results.map(({ run }) => run.symbol ?? 'Unavailable') },
     { label: 'Snapshot revision', values: results.map(({ run }) => run.revision) },
     { label: 'Market session', values: results.map(({ run }) => marketDate(run.sessionDate)) },
     { label: 'Fast average', values: results.map(({ run }) => `${run.config.fastPeriod} candles`) },
@@ -74,7 +76,7 @@
   }
 
   function optionLabel(run: ReplaySummary) {
-    return `Run #${run.id} · ${marketDate(run.sessionDate)} · ${run.config.fastPeriod}/${run.config.slowPeriod} candles`
+    return `Run #${run.id} · ${run.symbol ?? 'Unknown stock'} · ${marketDate(run.sessionDate)} · ${run.config.fastPeriod}/${run.config.slowPeriod} candles`
   }
 
   async function read<T>(path: string, signal: AbortSignal): Promise<T> {
@@ -197,7 +199,7 @@
       {#if scopeDifference}
         <p class="scope warning" role="status">The runs use different {scopeDifference}. Consider these differences when interpreting the results.</p>
       {:else}
-        <p class="scope muted" role="status">These runs use the same sample date and starting cash.</p>
+        <p class="scope muted" role="status">These runs use the same stock pool, snapshot revision, market session, and starting cash.</p>
       {/if}
       <table aria-label="Saved backtest settings and results">
         <thead>

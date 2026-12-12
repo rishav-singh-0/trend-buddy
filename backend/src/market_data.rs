@@ -10,6 +10,7 @@ const SESSION_END: &str = "2025-12-31T15:30:00+05:30";
 pub(crate) struct SnapshotSeries {
     pub revision_id: i64,
     pub series_id: i64,
+    pub price_scale: i16,
 }
 
 #[derive(Debug, FromRow, PartialEq, Eq)]
@@ -37,7 +38,7 @@ pub(crate) async fn infosys_series(
     let (start, end) = infosys_bounds();
     sqlx::query_as::<_, SnapshotSeries>(
         r#"
-        SELECT revision.id AS revision_id, series.id AS series_id
+        SELECT revision.id AS revision_id, series.id AS series_id, series.price_scale
         FROM snapshot_revisions revision
         JOIN snapshot_series coverage ON coverage.snapshot_revision_id = revision.id
         JOIN candle_series series ON series.id = coverage.series_id
@@ -46,6 +47,7 @@ pub(crate) async fn infosys_series(
         JOIN data_sources source ON source.id = series.data_source_id
         WHERE revision.content_hash = decode($1, 'hex')
           AND venue.code = 'NSE' AND instrument.symbol = 'INFY' AND instrument.asset_class = 'equity'
+          AND instrument.currency = 'INR' AND series.quantity_scale = 0
           AND series.interval_code = '1m' AND source.code = 'ganeshbiyer/Nse_Historical_Data'
           AND series.adjustment_policy = 'archive-adjustment-unknown'
           AND coverage.starts_at <= $2 AND coverage.ends_at >= $3

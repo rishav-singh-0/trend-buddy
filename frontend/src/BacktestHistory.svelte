@@ -134,6 +134,8 @@
               <td>
                 {#if run.revision}<code title={run.revision}>{run.revision.slice(0, 12)}</code>
                 {:else}Unavailable{/if}
+                {#if run.source}<br />{run.source}{/if}
+                {#if run.interval || run.adjustmentPolicy}<br />{[run.interval, run.adjustmentPolicy].filter(Boolean).join(' · ')}{/if}
               </td>
               <td>{run.resumeIssue ? 'Resume blocked' : statusLabels[run.status]}</td>
               <td class="value" class:gain={typeof pnl === 'number' && pnl > 0} class:loss={typeof pnl === 'number' && pnl < 0}>

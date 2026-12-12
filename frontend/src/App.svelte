@@ -9,7 +9,7 @@
   import ReplayComparison from './ReplayComparison.svelte'
   import ReplayPanel from './ReplayPanel.svelte'
   import SnapshotImport from './SnapshotImport.svelte'
-  import { loadSnapshot, marketDate, marketTime, type Snapshot, type SnapshotState } from './market-data'
+  import { loadSnapshot, replaySelectionIssue, marketDate, marketTime, type Snapshot, type SnapshotState } from './market-data'
 
   let state = $state<SnapshotState>({ kind: 'loading' })
   type Session = { mode: 'local' | 'github'; user: { login: string } | null }
@@ -58,8 +58,8 @@
   let sessionRequest: AbortController | undefined
   let request: AbortController | undefined
   const requestedRevision = query.get('revision')
-  let activeRevision = $state(requestedRevision && /^[0-9a-f]{64}$/i.test(requestedRevision) ? requestedRevision : undefined)
-  let activeSessionDate = $state(query.get('sessionDate') ?? undefined)
+  let activeRevision = $state(requestedRevision ?? undefined)
+  let activeSessionDate = $state(query.get('sessionDate') || undefined)
   const price = new Intl.NumberFormat('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
   const quantity = new Intl.NumberFormat('en-IN')
 
@@ -135,12 +135,21 @@
     }
   }
 
+  function useForBacktest(snapshot: Snapshot) {
+    const search = new URLSearchParams(setupDraft)
+    search.set('symbol', snapshot.symbol)
+    search.set('sessionDate', snapshot.sessionDate)
+    search.set('revision', snapshot.revision)
+    return `/backtests/setup?${search}`
+  }
+
   function openSnapshot(snapshot?: Snapshot) {
     request?.abort()
     activeRevision = snapshot?.revision
-    activeSessionDate = undefined
+    activeSessionDate = snapshot?.sessionDate
     const url = new URL(window.location.href)
-    url.searchParams.delete('sessionDate')
+    if (activeSessionDate) url.searchParams.set('sessionDate', activeSessionDate)
+    else url.searchParams.delete('sessionDate')
     if (activeRevision) url.searchParams.set('revision', activeRevision)
     else url.searchParams.delete('revision')
     window.history.replaceState(null, '', url)
@@ -255,15 +264,27 @@
       <p class="panel notice">Open an available page from the workspace navigation.</p>
     {:else}
       <SnapshotImport onImported={openSnapshot} onSessionExpired={expireSession} />
+      <section class="panel notice" aria-labelledby="saved-snapshot-title">
+        <h2 id="saved-snapshot-title">Open a saved snapshot</h2>
+        <form action="/market-data">
+          {#if setupReturn}<input type="hidden" name="return" value="backtest-setup" />{/if}
+          {#each Array.from(setupDraft) as [name, value] (name)}
+            <input type="hidden" {name} {value} />
+          {/each}
+          <label>Snapshot revision <input name="revision" required pattern="[0-9a-fA-F]{64}" value={activeRevision ?? ''} /></label>
+          <label>Market session <input name="sessionDate" type="date" value={activeSessionDate ?? ''} /></label>
+          <button type="submit" class="secondary">Open snapshot</button>
+        </form>
+      </section>
       {#if state.kind === 'loading' || state.kind === 'signed-out'}
-        <section class="panel notice" aria-label="Infosys snapshot">
-          <p role="status">Loading the Infosys snapshot…</p>
+        <section class="panel notice" aria-label="Market data snapshot">
+          <p role="status">Loading the snapshot…</p>
         </section>
       {:else if state.kind === 'unavailable' || state.kind === 'error'}
         <section class="panel notice" aria-labelledby="snapshot-status">
           <div role={state.kind === 'error' ? 'alert' : 'status'}>
             <h2 id="snapshot-status">{state.kind === 'error' ? 'Snapshot could not load' : 'Snapshot unavailable'}</h2>
-            <p>{state.kind === 'error' ? 'The Infosys snapshot could not be loaded. Try again.' : state.reason}</p>
+            <p>{state.kind === 'error' ? 'The snapshot could not be loaded. Check the revision and session date.' : state.reason}</p>
           </div>
           <button type="button" onclick={refresh}>Retry</button>
         </section>
@@ -279,6 +300,9 @@
           <header class="panel-heading">
             <h2 id="snapshot-title">{snapshot.symbol === 'INFY' ? 'Infosys' : snapshot.symbol} <span class="instrument-symbol">{snapshot.symbol === 'INFY' ? '· INFY' : ''}</span></h2>
             <span class="muted">{snapshot.venue} · {marketDate(snapshot.sessionDate)}</span>
+            {#if !replaySelectionIssue(snapshot)}
+              <a class="button secondary" href={useForBacktest(snapshot)}>Use for backtest</a>
+            {/if}
           </header>
           <dl class="snapshot-meta">
             <div><dt>Source</dt><dd>{snapshot.source}</dd></div>

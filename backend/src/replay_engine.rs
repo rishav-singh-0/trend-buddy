@@ -1,4 +1,4 @@
-//! One pinned-input Infosys cash replay. The caller owns revision selection and persistence.
+//! One pinned-input NSE equity cash replay. The caller owns revision selection and persistence.
 
 use std::{
     cell::RefCell,
@@ -165,17 +165,17 @@ impl From<ReplaySide> for OrderSide {
 /// Candles must be ordered and fall in the half-open interval [start_time, end_time).
 /// At a shared boundary the candle decision precedes the next open's execution. The next
 /// candle itself enters the trace at its close. The cutoff frame includes any liquidation.
-pub fn run_replay(
+pub fn validate_input(
     candles: &[ReplayCandle],
     start_time: i64,
     end_time: i64,
     config: ReplayConfig,
-) -> anyhow::Result<Vec<ReplayFrame>> {
+) -> anyhow::Result<()> {
     ensure!(
         start_time >= 0 && start_time % MINUTE == 0 && end_time % MINUTE == 0,
         "Replay bounds must be aligned to whole minutes"
     );
-    let end_ns = timestamp(end_time)?;
+    timestamp(end_time)?;
     ensure!(
         end_time > start_time,
         "Replay must include at least one minute"
@@ -191,14 +191,6 @@ pub fn run_replay(
         "Replay has more candles than scheduled minutes"
     );
 
-    let instrument_id = InstrumentId::from("INFY.NSE");
-    let bar_type = BarType::new(
-        instrument_id,
-        BarSpecification::new(1, BarAggregation::Minute, PriceType::Last),
-        AggregationSource::External,
-    );
-    let mut data = Vec::with_capacity(candles.len() * 2 + 1);
-    let mut opens = BTreeSet::new();
     let mut previous_time = None;
     for candle in candles {
         ensure!(
@@ -217,6 +209,28 @@ pub fn run_replay(
             "Candle prices or volume are outside the supported range"
         );
 
+        previous_time = Some(candle.time);
+    }
+    Ok(())
+}
+
+pub fn run_replay(
+    instrument_id: InstrumentId,
+    candles: &[ReplayCandle],
+    start_time: i64,
+    end_time: i64,
+    config: ReplayConfig,
+) -> anyhow::Result<Vec<ReplayFrame>> {
+    validate_input(candles, start_time, end_time, config)?;
+    let end_ns = timestamp(end_time)?;
+    let bar_type = BarType::new(
+        instrument_id,
+        BarSpecification::new(1, BarAggregation::Minute, PriceType::Last),
+        AggregationSource::External,
+    );
+    let mut data = Vec::with_capacity(candles.len() * 2 + 1);
+    let mut opens = BTreeSet::new();
+    for candle in candles {
         let close_ns = timestamp(candle.time + MINUTE)?.into();
         data.push(quote(
             instrument_id,
@@ -234,7 +248,6 @@ pub fn run_replay(
             close_ns,
         )?));
         opens.insert(candle.time);
-        previous_time = Some(candle.time);
     }
     let Some(last_candle) = candles.last() else {
         return frames(candles, start_time, end_time, config, BTreeMap::new());
@@ -782,7 +795,7 @@ mod tests {
         let mut candles = crossover();
         candles.push(candle(3, 150, 180));
         let end = START + 6 * MINUTE;
-        let frames = run_replay(&candles, START, end, CONFIG)?;
+        let frames = run_replay(InstrumentId::from("INFY.NSE"), &candles, START, end, CONFIG)?;
 
         assert!(matches!(
             &frames[2].events[..],
@@ -832,7 +845,7 @@ mod tests {
         candles[3] = candle(3, 150, 190);
         assert_eq!(
             &frames[..3],
-            &run_replay(&candles, START, end, CONFIG)?[..3]
+            &run_replay(InstrumentId::from("INFY.NSE"), &candles, START, end, CONFIG)?[..3]
         );
         Ok(())
     }
@@ -840,7 +853,13 @@ mod tests {
     #[test]
     fn open_reprice_and_missing_open_and_cutoff_stay_unfilled() -> anyhow::Result<()> {
         let mut candles = crossover();
-        let cutoff = run_replay(&candles, START, START + 3 * MINUTE, CONFIG)?;
+        let cutoff = run_replay(
+            InstrumentId::from("INFY.NSE"),
+            &candles,
+            START,
+            START + 3 * MINUTE,
+            CONFIG,
+        )?;
         assert!(matches!(
             cutoff[2].events.last(),
             Some(ReplayEvent::Intent {
@@ -851,7 +870,7 @@ mod tests {
 
         candles.push(candle(4, 100, 110));
         let end = START + 5 * MINUTE;
-        let gap = run_replay(&candles, START, end, CONFIG)?;
+        let gap = run_replay(InstrumentId::from("INFY.NSE"), &candles, START, end, CONFIG)?;
         assert!(matches!(
             gap[2].events.last(),
             Some(ReplayEvent::Intent {
@@ -868,7 +887,7 @@ mod tests {
         ));
 
         candles.insert(3, candle(3, INITIAL_CASH_PAISE + 1, 120));
-        let over_budget = run_replay(&candles, START, end, CONFIG)?;
+        let over_budget = run_replay(InstrumentId::from("INFY.NSE"), &candles, START, end, CONFIG)?;
         assert!(matches!(
             over_budget[2].events.last(),
             Some(ReplayEvent::Intent {

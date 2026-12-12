@@ -9,7 +9,7 @@ use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256, digest::Output};
-use sqlx::{FromRow, PgPool, Postgres, QueryBuilder, Transaction};
+use sqlx::{FromRow, PgConnection, PgPool, Postgres, QueryBuilder, Transaction};
 
 use crate::market_data::{self, StoredCandle};
 
@@ -44,14 +44,14 @@ struct UploadCandle {
     volume: i64,
 }
 
-struct Session {
-    date: NaiveDate,
-    starts_at: DateTime<Utc>,
-    ends_at: DateTime<Utc>,
+pub(crate) struct Session {
+    pub(crate) date: NaiveDate,
+    pub(crate) starts_at: DateTime<Utc>,
+    pub(crate) ends_at: DateTime<Utc>,
 }
 
 impl Session {
-    fn regular(date: NaiveDate) -> Self {
+    pub(crate) fn regular(date: NaiveDate) -> Self {
         let offset = FixedOffset::east_opt(5 * 3_600 + 30 * 60).expect("valid IST offset");
         let starts_at = date
             .and_hms_opt(9, 15, 0)
@@ -338,22 +338,22 @@ async fn publish_revision(
 }
 
 #[derive(FromRow)]
-struct StoredSnapshot {
+pub(crate) struct StoredSnapshot {
     #[sqlx(flatten)]
-    metadata: SnapshotMetadata,
-    revision_id: i64,
-    series_id: i64,
-    starts_at: DateTime<Utc>,
-    ends_at: DateTime<Utc>,
+    pub(crate) metadata: SnapshotMetadata,
+    pub(crate) revision_id: i64,
+    pub(crate) series_id: i64,
+    pub(crate) starts_at: DateTime<Utc>,
+    pub(crate) ends_at: DateTime<Utc>,
 }
 
 #[derive(FromRow)]
-struct SnapshotMetadata {
-    symbol: String,
-    currency: String,
-    source: String,
-    adjustment_policy: String,
-    price_scale: i16,
+pub(crate) struct SnapshotMetadata {
+    pub(crate) symbol: String,
+    pub(crate) currency: String,
+    pub(crate) source: String,
+    pub(crate) adjustment_policy: String,
+    pub(crate) price_scale: i16,
 }
 
 #[derive(Deserialize)]
@@ -367,24 +367,20 @@ pub async fn get(
     Path(revision): Path<String>,
     query: Result<Query<SnapshotQuery>, QueryRejection>,
 ) -> Result<Json<Snapshot>, ApiError> {
-    if revision.len() != 64 || !revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "Provide a 64-digit hexadecimal revision",
-        ));
-    }
-
     let Query(query) = query.map_err(|error| api_error(error.status(), error.body_text()))?;
     let date = query
         .session_date
-        .map(|value| {
-            NaiveDate::parse_from_str(&value, "%Y-%m-%d")
-                .ok()
-                .filter(|date| value.len() == 10 && date.to_string() == value && date.year() > 0)
-                .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Use YYYY-MM-DD for sessionDate"))
-        })
+        .as_deref()
+        .map(parse_session_date)
         .transpose()?;
     read(&pool, &revision, date).await
+}
+
+pub(crate) fn parse_session_date(value: &str) -> Result<NaiveDate, ApiError> {
+    NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .ok()
+        .filter(|date| value.len() == 10 && date.to_string() == value && date.year() > 0)
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Use YYYY-MM-DD for sessionDate"))
 }
 
 pub async fn infosys(State(pool): State<PgPool>) -> Result<Json<Snapshot>, ApiError> {
@@ -398,6 +394,36 @@ async fn read(
     date: Option<NaiveDate>,
 ) -> Result<Json<Snapshot>, ApiError> {
     let mut connection = pool.acquire().await.map_err(database_error)?;
+    let (stored, session) = resolve(&mut connection, revision, date).await?;
+    let candles = market_data::read_candles(
+        &mut connection,
+        stored.revision_id,
+        stored.series_id,
+        session.starts_at,
+        session.ends_at,
+    )
+    .await
+    .map_err(database_error)?;
+
+    Ok(Json(snapshot(
+        stored.metadata,
+        revision.to_ascii_lowercase(),
+        session,
+        candles,
+    )))
+}
+
+pub(crate) async fn resolve(
+    connection: &mut PgConnection,
+    revision: &str,
+    date: Option<NaiveDate>,
+) -> Result<(StoredSnapshot, Session), ApiError> {
+    if revision.len() != 64 || !revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Provide a 64-digit hexadecimal revision",
+        ));
+    }
     let stored: StoredSnapshot = sqlx::query_as(
         "SELECT revision.id AS revision_id, series.id AS series_id, coverage.starts_at,
                 coverage.ends_at, instrument.symbol, instrument.currency, source.code AS source,
@@ -417,7 +443,7 @@ async fn read(
            )",
     )
     .bind(revision)
-    .fetch_optional(&mut *connection)
+    .fetch_optional(connection)
     .await
     .map_err(database_error)?
     .ok_or_else(not_found)?;
@@ -445,22 +471,7 @@ async fn read(
         session
     };
 
-    let candles = market_data::read_candles(
-        &mut connection,
-        stored.revision_id,
-        stored.series_id,
-        session.starts_at,
-        session.ends_at,
-    )
-    .await
-    .map_err(database_error)?;
-
-    Ok(Json(snapshot(
-        stored.metadata,
-        revision.to_ascii_lowercase(),
-        session,
-        candles,
-    )))
+    Ok((stored, session))
 }
 
 fn validate_upload(upload: &Upload) -> Result<Session, ApiError> {

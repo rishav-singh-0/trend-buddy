@@ -240,7 +240,7 @@
           <tbody>
             {#each runs.slice(0, 4) as run (run.id)}
               <tr>
-                <th scope="row">INFY moving-average crossover #{run.id}</th>
+                <th scope="row">{run.symbol ?? 'Unknown stock'} moving-average crossover #{run.id}</th>
                 <td>1 min</td>
                 <td>{marketDate(run.sessionDate)}</td>
                 <td>{run.status === 'completed' ? 'Completed' : run.status === 'running' ? 'In progress' : 'Ready'}</td>
