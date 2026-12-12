@@ -7,6 +7,7 @@
 - [Design](docs/DESIGN.md) for approved screens and interface rules.
 - [Technical specification](docs/TECHNICAL-SPEC.md) for what runs today and what to build next.
 - [Architecture decisions](docs/adr/) and [research](docs/research/) for the reasoning behind the specs.
+- [Production runbook](docs/PRODUCTION.md) for the private host, health monitoring, and recovery.
 
 ## Product architecture
 

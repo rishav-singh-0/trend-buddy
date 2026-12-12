@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::Router;
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::middleware::from_fn_with_state;
 use axum::routing::get;
@@ -45,10 +45,12 @@ fn app(pool: PgPool, auth: auth::Auth) -> Router {
         .merge(replay_runs::routes(pool.clone()))
         .merge(replay_presets::routes(pool.clone()))
         .merge(paper_runs::routes(pool.clone()))
-        .merge(live_data::routes(pool))
+        .merge(live_data::routes(pool.clone()))
         .layer(from_fn_with_state(auth.clone(), auth::require_session));
 
     Router::new()
+        .route("/health/live", get(|| async { StatusCode::OK }))
+        .route("/health/ready", get(database_readiness).with_state(pool))
         .nest("/api", api)
         .merge(auth.routes())
         .route_service("/strategies", ServeFile::new("public/index.html"))
@@ -63,6 +65,14 @@ fn app(pool: PgPool, auth: auth::Auth) -> Router {
         .route_service("/paper/runs/{id}", ServeFile::new("public/index.html"))
         .route_service("/paper/runs/{id}/close", ServeFile::new("public/index.html"))
         .fallback_service(ServeDir::new("public"))
+}
+
+async fn database_readiness(State(pool): State<PgPool>) -> StatusCode {
+    let query = sqlx::query("SELECT 1");
+    match tokio::time::timeout(Duration::from_secs(2), query.execute(&pool)).await {
+        Ok(Ok(_)) => StatusCode::OK,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    }
 }
 
 #[tokio::main]

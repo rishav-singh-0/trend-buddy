@@ -7,6 +7,34 @@ use tower::ServiceExt;
 use super::{app, auth::Auth};
 
 #[tokio::test]
+async fn liveness_is_available_without_the_database_or_a_session() -> anyhow::Result<()> {
+    let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/trend_buddy")?;
+    pool.close().await;
+
+    let response = app(pool, Auth::Local)
+        .oneshot(Request::get("/health/live").body(Body::empty())?)
+        .await?;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(to_bytes(response.into_body(), 4096).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn readiness_returns_unavailable_when_the_database_cannot_be_queried() -> anyhow::Result<()> {
+    let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/trend_buddy")?;
+    pool.close().await;
+
+    let response = app(pool, Auth::Local)
+        .oneshot(Request::get("/health/ready").body(Body::empty())?)
+        .await?;
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(to_bytes(response.into_body(), 4096).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn infosys_reports_when_the_database_is_unavailable() -> anyhow::Result<()> {
     let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/trend_buddy")?;
     pool.close().await;
