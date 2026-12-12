@@ -176,6 +176,8 @@ struct RunSummary {
     cost_profile: Option<CostProfile>,
     #[serde(skip_serializing_if = "Option::is_none")]
     compiled_build: Option<CompiledBuild>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    engine_version: Option<i16>,
     start_time: DateTime<Utc>,
     end_time: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -296,6 +298,7 @@ impl Run {
                 costs: self.costs(),
             }),
             compiled_build: self.compiled_build.as_ref().map(|build| build.0.clone()),
+            engine_version: self.engine_version,
             start_time: self.start_time,
             end_time: self.end_time,
             resume_issue: issue.map(ResumeIssue::message),
