@@ -30,7 +30,15 @@ pub struct Upload {
     adjustment_policy: String,
     session_date: String,
     session_kind: String,
+    instrument: Option<InstrumentDeclaration>,
     candles: Vec<UploadCandle>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct InstrumentDeclaration {
+    tick_size: Box<RawValue>,
+    lot_size: i64,
 }
 
 #[derive(Deserialize)]
@@ -152,7 +160,39 @@ pub async fn publish(
 ) -> Result<(StatusCode, Json<PublishedSnapshot>), ApiError> {
     let Json(upload) = payload.map_err(|error| api_error(error.status(), error.body_text()))?;
     let session = validate_upload(&upload)?;
+    let registration = upload
+        .instrument
+        .as_ref()
+        .map(|instrument| {
+            let tick_size = parse_price(&instrument.tick_size, DEFAULT_PRICE_SCALE)
+                .ok_or_else(|| invalid(format!(
+                    "instrument.tickSize must be a positive decimal representable at {DEFAULT_PRICE_SCALE} decimal places",
+                )))?;
+            if instrument.lot_size <= 0 {
+                return Err(invalid("instrument.lotSize must be a positive integer"));
+            }
+            Ok((tick_size, instrument.lot_size))
+        })
+        .transpose()?;
     let mut transaction = pool.begin().await.map_err(database_error)?;
+
+    if let Some((tick_size, lot_size)) = registration {
+        sqlx::query("INSERT INTO venues (code) VALUES ('NSE') ON CONFLICT (code) DO NOTHING")
+            .execute(&mut *transaction)
+            .await
+            .map_err(database_error)?;
+        sqlx::query(
+            "INSERT INTO instruments (venue_id, symbol, asset_class, currency, tick_size, lot_size)
+             SELECT id, $1, 'equity', 'INR', $2::text::numeric, $3 FROM venues WHERE code = 'NSE'
+             ON CONFLICT (venue_id, symbol, asset_class) DO NOTHING",
+        )
+        .bind(&upload.symbol)
+        .bind(format!("{tick_size}e-{DEFAULT_PRICE_SCALE}"))
+        .bind(lot_size)
+        .execute(&mut *transaction)
+        .await
+        .map_err(database_error)?;
+    }
 
     let instrument: Instrument = sqlx::query_as(
         "SELECT instrument.id, instrument.currency FROM instruments instrument
@@ -163,7 +203,9 @@ pub async fn publish(
     .fetch_optional(&mut *transaction)
     .await
     .map_err(database_error)?
-    .ok_or_else(|| invalid("Choose an existing NSE equity symbol"))?;
+    .ok_or_else(|| {
+        invalid("Unknown NSE equity symbol. Check the symbol or supply instrument.tickSize and instrument.lotSize")
+    })?;
 
     sqlx::query("INSERT INTO data_sources (code) VALUES ($1) ON CONFLICT (code) DO NOTHING")
         .bind(&upload.source)
@@ -740,6 +782,113 @@ fn database_error(error: sqlx::Error) -> ApiError {
 mod tests {
     use super::*;
     use sqlx::postgres::PgPoolOptions;
+
+    #[sqlx::test]
+    #[ignore = "requires a TimescaleDB DATABASE_URL with permission to create test databases"]
+    async fn first_upload_opens_a_snapshot_and_registers_its_symbol(
+        pool: PgPool,
+    ) -> anyhow::Result<()> {
+        use axum::body::{Body, to_bytes};
+        use axum::http::Request;
+        use serde_json::{Value, json};
+        use tower::ServiceExt;
+
+        let router = crate::app(pool, crate::auth::Auth::Local);
+        let send = |method, path: String, body: Body| async {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header("Host", "127.0.0.1:8080")
+                        .header("Content-Type", "application/json")
+                        .body(body)?,
+                )
+                .await?;
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 64 * 1024).await?;
+            anyhow::Ok((status, serde_json::from_slice::<Value>(&body)?))
+        };
+        let upload = |body: &Value| {
+            send(
+                axum::http::Method::POST,
+                "/api/market-data/snapshots".into(),
+                Body::from(body.to_string()),
+            )
+        };
+        let mut file = json!({
+            "symbol": "INFY", "venue": "NSE", "interval": "1m",
+            "source": "Trader archive", "adjustmentPolicy": "raw",
+            "sessionDate": "2025-12-31", "sessionKind": "regular",
+            "candles": [{"time": 1767152700, "open": "100.05", "high": 101,
+                         "low": 99, "close": 100, "volume": 10}]
+        });
+        let legacy = file.clone();
+        file["instrument"] = json!({"tickSize": "0.05", "lotSize": 1});
+
+        for (field, value) in [
+            ("tickSize", json!("0.0000001")),
+            ("tickSize", json!("0")),
+            ("lotSize", json!(0)),
+        ] {
+            let mut bad_metadata = file.clone();
+            bad_metadata["instrument"][field] = value;
+            let (status, rejected) = upload(&bad_metadata).await?;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(rejected["error"].as_str().unwrap().contains(field));
+        }
+
+        let mut bad_candle = file.clone();
+        bad_candle["candles"][0]["volume"] = json!(-1);
+        let (status, rejected) = upload(&bad_candle).await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(rejected["error"].as_str().unwrap().contains("Candle 1"));
+        let (status, missing) = upload(&legacy).await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            missing["error"]
+                .as_str()
+                .unwrap()
+                .contains("instrument.tickSize")
+        );
+
+        let (first, retry) = tokio::join!(upload(&file), upload(&file));
+        let (status, published) = first?;
+        let (retry_status, reused) = retry?;
+        assert!(
+            (status == StatusCode::CREATED && retry_status == StatusCode::OK)
+                || (status == StatusCode::OK && retry_status == StatusCode::CREATED),
+            "Expected creation and reuse, got {status} {published} and {retry_status} {reused}"
+        );
+        assert_eq!(published["revision"], reused["revision"]);
+        let revision = published["revision"].as_str().unwrap();
+        let (status, opened) = send(
+            axum::http::Method::GET,
+            format!("/api/market-data/snapshots/{revision}"),
+            Body::empty(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(opened["symbol"], "INFY");
+        assert_eq!(opened["currency"], "INR");
+        assert_eq!(opened["source"], "Trader archive");
+        assert_eq!(opened["adjustmentPolicy"], "raw");
+        assert_eq!(opened["sessionDate"], "2025-12-31");
+        assert_eq!(opened["expectedCount"], 375);
+        assert_eq!(opened["observedCount"], 1);
+        assert_eq!(
+            opened["gaps"],
+            json!([
+                {"first": 1767152760, "last": 1767175140, "count": 374}
+            ])
+        );
+
+        let (status, reused) = upload(&legacy).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reused["revision"], revision);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn adjusted_upload_is_rejected_before_database_access() {

@@ -22,7 +22,7 @@ Start the app and PostgreSQL 17 with TimescaleDB Community Edition from the repo
 docker compose up -d --build
 ```
 
-Open [Dashboard](http://127.0.0.1:8080/) for workspace status and the stored one-minute Infosys candles for 31 December 2025. Open [Market Data](http://127.0.0.1:8080/market-data) to inspect or import a snapshot. The app listens on the local machine. A database with no imported sample shows the unavailable state. Use the sample loader below if you have the local download cache.
+Open [Dashboard](http://127.0.0.1:8080/) for workspace status and the stored one-minute Infosys candles for 31 December 2025. Open [Market Data](http://127.0.0.1:8080/market-data) to inspect or import a snapshot. The app listens on the local machine. In a fresh workspace, use [Import candles](#upload-a-candle-snapshot) to open your first snapshot.
 
 ### GitHub sign-in
 
@@ -45,7 +45,9 @@ After the recording finishes, save its closed candles as an immutable snapshot. 
 
 ### Upload a candle snapshot
 
-Use **Import snapshot** on Market Data for one declared regular NSE session of one-minute candles for an instrument already in the catalog. The form includes a JSON example. Declare the adjustment policy as `raw` or `unknown`. Price values can use decimal strings, and timestamps use UTC epoch seconds. The app checks weekday and market hours and reports missing candles across the full declared session. Regular-session status comes from the upload declaration.
+1. Prepare a JSON file with one-minute candles you are authorized to use from a completed regular NSE cash-equity session. Open **Market Data**, then expand **JSON format** under **Import candles** for the file structure.
+2. For a symbol absent from the catalog, include an `instrument` object with `tickSize` (a positive plain decimal price increment, with up to six decimal places) and `lotSize` (a positive integer share count). Use values from your instrument data. The import registers the symbol as an NSE equity denominated in INR. For an existing symbol, you can omit `instrument` and the app retains its catalog values.
+3. Set the adjustment policy to `raw` or `unknown`. Use UTC epoch seconds for minute starts and decimal numbers or strings for prices. Choose the file and select **Import and open**. The app checks weekday and market hours, then opens the snapshot with its provenance and missing candles across the declared session. Regular-session status comes from the upload declaration.
 
 An identical import opens the existing revision. A corrected upload is stored as a distinct revision. The page URL retains the selected hash so it can be reopened.
 

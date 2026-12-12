@@ -32,6 +32,7 @@
     adjustmentPolicy: 'unknown',
     sessionDate: '2025-12-31',
     sessionKind: 'regular',
+    instrument: { tickSize: '0.05', lotSize: 1 },
     candles: [
       { time: 1767152700, open: '1605.50', high: '1606.15', low: '1604.95', close: '1605.10', volume: 1250 },
     ],
@@ -103,7 +104,7 @@
     <span class="muted">NSE · 1 minute</span>
   </header>
   <div class="import-body">
-    <p class="muted" id="snapshot-import-help">Upload JSON for an existing NSE equity and one declared regular session, from 09:15 to 15:30 IST. Use raw or unknown adjustment policy.</p>
+    <p class="muted" id="snapshot-import-help">Upload a JSON file with one-minute candles you’re authorized to use from a completed NSE cash-equity session, from 09:15 to 15:30 IST. For a new symbol, include its tick size and lot size in the instrument field.</p>
     <form onsubmit={upload}>
       <label for="snapshot-file">Snapshot JSON</label>
       <div class="upload-controls">
@@ -119,7 +120,8 @@
     {#if result}<p role="status">{result}</p>{/if}
     <details>
       <summary>JSON format</summary>
-      <p>Use UTC epoch seconds at the start of each minute, positive decimal prices, and integer volume. Plain decimal numbers and quoted decimal prices are accepted.</p>
+      <p>For a new symbol, set <code>instrument.tickSize</code> to the minimum price increment, using a positive decimal with up to six places. Set <code>instrument.lotSize</code> to the number of shares per lot, using a positive integer. New instruments use INR. You can omit <code>instrument</code> for a symbol already in the catalog.</p>
+      <p>Use <code>raw</code> or <code>unknown</code> for the adjustment policy. Use UTC epoch seconds at the start of each minute, positive decimal prices, and integer volume. Plain decimal numbers and quoted decimal prices are accepted.</p>
       <pre><code>{example}</code></pre>
     </details>
   </div>
