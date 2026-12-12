@@ -201,3 +201,57 @@ test('comparison names intentional zero costs and preserves recorded cost models
   deepStrictEqual(costModelLabel(singleStock), 'fixed-charge-adverse-slippage-v1')
   deepStrictEqual(costModelLabel({ ...singleStock, costProfile: undefined }), 'Legacy settings')
 })
+
+test('Zerodha fill charges affect gross P&L and closed trade results without a buy-and-hold benchmark', () => {
+  const run: ReplayResult = {
+    ...singleStock,
+    chargePaise: 0,
+    slippagePaise: 0,
+    costProfile: {
+      id: -1, name: 'Zerodha', model: 'zerodha-nse-cash-v1', chargePaise: 0, slippagePaise: 0,
+      broker: { type: 'zerodhaNseCashV1' },
+    },
+    frames: [
+      {
+        ...singleStock.frames[0],
+        events: [{ type: 'fill', side: 'buy', shares: 1, pricePaise: 190_000, chargesPaise: 200, slippagePaise: 0, cutoff: false }],
+      },
+      {
+        ...singleStock.frames[1],
+        equityPaise: 999_950,
+        events: [{ type: 'fill', side: 'sell', shares: 1, pricePaise: 190_050, chargesPaise: -100, slippagePaise: 0, cutoff: true }],
+      },
+    ],
+  }
+  const { benchmark, chargesPaise, grossPnlPaise, netPnlPaise, trades } = summarizeReplay(run)
+  deepStrictEqual({ benchmark, chargesPaise, grossPnlPaise, netPnlPaise, trades }, {
+    benchmark: undefined,
+    chargesPaise: 100,
+    grossPnlPaise: 50,
+    netPnlPaise: -50,
+    trades: { strategy: { closed: 0, wins: 0 }, all: { closed: 1, wins: 0 } },
+  })
+})
+
+test('custom profiles use the saved buy and sell charges for buy-and-hold', () => {
+  const run: ReplayResult = {
+    ...singleStock,
+    chargePaise: 0,
+    costProfile: {
+      ...profile, model: 'custom-side-charge-v1', chargePaise: 0,
+      broker: { type: 'custom', buyChargePaise: 5_000, sellChargePaise: 10_000 },
+    },
+  }
+  // Four shares at 200,000 plus 5,000 leave 195,000 in cash.
+  // Four shares at the slipped cutoff price of 220,000 yield 870,000 after the sell charge.
+  deepStrictEqual(summarizeReplay(run).benchmark, {
+    netPnlPaise: 65_000,
+    netReturn: 0.065,
+    drawdownPaise: 85_000,
+    drawdownRate: 0.085,
+  })
+  deepStrictEqual(replayInputDifferences(run, {
+    ...run,
+    costProfile: { ...run.costProfile!, broker: { type: 'custom', buyChargePaise: 10_000, sellChargePaise: 5_000 } },
+  }), ['simulation costs'])
+})

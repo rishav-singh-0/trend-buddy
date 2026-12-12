@@ -7,8 +7,10 @@
     replayCandleCoverageLabel,
     replayCandleDataLabel,
     replayInputDifferences,
+    sideCharges,
     stockPoolLabel,
     summarizeReplay,
+    zerodhaModel,
     type ReplayResult,
     type ReplaySummary,
     type TradeCounts,
@@ -56,7 +58,8 @@
     { label: 'Starting cash', values: results.map(({ run }) => inr(run.initialCashPaise)) },
     { label: 'Simulation cost profile', values: results.map(({ run }) => costProfileLabel(run.costProfile)) },
     { label: 'Simulation cost model', values: results.map(({ run }) => costModelLabel(run)) },
-    { label: 'Fixed charge per executed order', values: results.map(({ run }) => inr(run.chargePaise)) },
+    { label: 'Charge per buy', values: results.map(({ run }) => chargeLabel(run, 'buyChargePaise')) },
+    { label: 'Charge per sell', values: results.map(({ run }) => chargeLabel(run, 'sellChargePaise')) },
     { label: 'Adverse slippage per share', values: results.map(({ run }) => inr(run.slippagePaise)) },
   ])
   let outcomes = $derived([
@@ -76,6 +79,11 @@
     { label: 'Wins, strategy exits', values: results.map(({ metrics }) => wins(metrics.trades?.strategy)) },
     { label: 'Wins, including forced exits', values: results.map(({ metrics }) => wins(metrics.trades?.all)) },
   ])
+
+  function chargeLabel(run: ReplayResult, side: 'buyChargePaise' | 'sellChargePaise') {
+    if (run.costProfile?.model === zerodhaModel) return 'Tariff-based'
+    return inr(sideCharges(run.costProfile, run.chargePaise)[side])
+  }
 
   function requestedId(key: string) {
     const id = Number(params.get(key))
@@ -253,6 +261,9 @@
         </tbody>
       </table>
       <p class="muted">Buy-and-hold uses the same starting cash. It buys whole shares at the first available open, keeps leftover cash and sells at the last available close. Drawdown uses starting equity and available candle closes.</p>
+      {#if results.some(({ run }) => run.costProfile?.model === zerodhaModel)}
+        <p class="muted">Buy-and-hold is unavailable for Zerodha runs.</p>
+      {/if}
     {/if}
   </div>
 </section>
