@@ -268,7 +268,19 @@ pub fn run_scheduled_replay(
     sessions: &[Range<i64>],
     config: ReplayConfig,
 ) -> anyhow::Result<Vec<ReplayFrame>> {
-    run_inputs(&[(instrument_id, candles)], sessions, config, false)
+    run_inputs(
+        &[(instrument_id, candles)],
+        sessions,
+        config,
+        false,
+        OpeningFramePlacement::ByIntent,
+    )
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum OpeningFramePlacement {
+    ByIntent,
+    BySession,
 }
 
 /// Evaluate stocks in the supplied order before processing each scheduled opening batch.
@@ -276,12 +288,13 @@ pub fn run_stock_pool(
     inputs: &[(InstrumentId, &[ReplayCandle])],
     sessions: &[Range<i64>],
     config: ReplayConfig,
+    opening_frame: OpeningFramePlacement,
 ) -> anyhow::Result<Vec<ReplayFrame>> {
     ensure!(
         inputs.len() >= 2,
         "The stock pool must have at least two inputs"
     );
-    run_inputs(inputs, sessions, config, true)
+    run_inputs(inputs, sessions, config, true, opening_frame)
 }
 
 fn run_inputs(
@@ -289,6 +302,7 @@ fn run_inputs(
     sessions: &[Range<i64>],
     config: ReplayConfig,
     stock_pool: bool,
+    opening_frame: OpeningFramePlacement,
 ) -> anyhow::Result<Vec<ReplayFrame>> {
     let venue = inputs[0].0.venue;
     let mut instruments = BTreeSet::new();
@@ -304,9 +318,9 @@ fn run_inputs(
         .windows(2)
         .map(|pair| (pair[0].end, pair[1].start))
         .collect();
-    let preceding_close = next_session
+    let previous_session_close = next_session
         .iter()
-        .map(|(&end, &start)| (start + MINUTE, end))
+        .map(|(&end, &start)| (start, end))
         .collect();
     let end_ns = timestamp(end_time)?;
     let mut engine = BacktestEngine::new(BacktestEngineConfig {
@@ -415,11 +429,12 @@ fn run_inputs(
         config,
         end_time,
         next_session,
-        preceding_close,
+        previous_session_close,
         stocks: states,
         close_batch_sizes,
         completed_bars: Vec::with_capacity(inputs.len()),
         stock_pool,
+        opening_frame,
         trace: Rc::clone(&trace),
     })?;
     engine.add_data(
@@ -573,11 +588,12 @@ struct ReplayStrategy {
     config: ReplayConfig,
     end_time: i64,
     next_session: BTreeMap<i64, i64>,
-    preceding_close: BTreeMap<i64, i64>,
+    previous_session_close: BTreeMap<i64, i64>,
     stocks: BTreeMap<InstrumentId, StockState>,
     close_batch_sizes: BTreeMap<u64, usize>,
     completed_bars: Vec<Bar>,
     stock_pool: bool,
+    opening_frame: OpeningFramePlacement,
     trace: Rc<RefCell<Trace>>,
 }
 
@@ -691,11 +707,15 @@ impl DataActor for ReplayStrategy {
                 intent.due_time == time || (intent.overnight && intent.due_time < time),
                 "Missed the intent's scheduled opening quote"
             );
+            // Session starts have no preceding frame at the quote time. A
+            // deferred pool order uses the same frame as other fills at its quote.
+            let first_candle_frame = match self.opening_frame {
+                OpeningFramePlacement::ByIntent => intent.overnight,
+                OpeningFramePlacement::BySession => self.previous_session_close.contains_key(&time),
+            };
             Execution {
                 instrument,
-                // A session's opening quote belongs to an observed trading frame.
-                // Its actual execution timestamp stays on the fill.
-                frame_time: if intent.overnight {
+                frame_time: if first_candle_frame {
                     time + MINUTE
                 } else {
                     time
@@ -720,8 +740,8 @@ impl ReplayStrategy {
             .context("Unknown replay stock")?;
         let time = epoch_seconds(bar.ts_event.as_u64());
         let preceding_close = self
-            .preceding_close
-            .get(&time)
+            .previous_session_close
+            .get(&(time - MINUTE))
             .copied()
             .unwrap_or(time - MINUTE);
         if stock.last_completed != Some(preceding_close) {
@@ -1103,6 +1123,7 @@ mod tests {
             &[(first, &tcs), (second, &infy)],
             &[START..START + 6 * MINUTE],
             CONFIG,
+            OpeningFramePlacement::BySession,
         )?;
         let competitive_open = frames[2]
             .stock_pool
@@ -1152,6 +1173,96 @@ mod tests {
     }
 
     #[test]
+    fn stock_pool_records_fills_and_cash_together_at_a_shared_open() -> anyhow::Result<()> {
+        let next_day = 24 * 60;
+        let next_open = START + next_day * MINUTE;
+        let mut tcs = crossover();
+        tcs.push(candle(next_day + 1, 150, 150));
+        let infy = [
+            candle(0, 100, 100),
+            candle(1, 100, 100),
+            candle(2, 100, 90),
+            candle(next_day, 90, 100),
+            candle(next_day + 1, 160, 160),
+        ];
+        let frames = run_stock_pool(
+            &[
+                (InstrumentId::from("TCS.NSE"), &tcs),
+                (InstrumentId::from("INFY.NSE"), &infy),
+            ],
+            &[START..START + 3 * MINUTE, next_open..next_open + 3 * MINUTE],
+            CONFIG,
+            OpeningFramePlacement::BySession,
+        )?;
+
+        let frame = &frames[3];
+        assert_eq!(frame.time, next_open + MINUTE);
+        assert_eq!(frame.cash_paise, 999_690);
+        assert_eq!(frame.spendable_cash_paise, 999_690);
+        assert_eq!(frame.shares, 2);
+        // At this boundary TCS is still marked at the previous close of 110
+        // and INFY at the first close of 100.
+        assert_eq!(frame.equity_paise, 999_900);
+        let pool = frame.stock_pool.as_ref().context("missing stock pool")?;
+        let fills: Vec<_> = pool
+            .events
+            .iter()
+            .filter_map(|entry| match entry.event {
+                ReplayEvent::Fill {
+                    execution_candle_time,
+                    price_paise,
+                    ..
+                } => Some((entry.symbol.as_str(), execution_candle_time, price_paise)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fills, [("TCS", frame.time, 150), ("INFY", frame.time, 160)]);
+        assert_eq!(frames[4].equity_paise, 1_000_000);
+        assert_eq!(frames[4].cash_paise, frame.cash_paise);
+        Ok(())
+    }
+
+    #[test]
+    fn stock_pool_uses_first_candle_frame_after_a_session_without_quotes() -> anyhow::Result<()> {
+        let next_day = 24 * 60;
+        let missed_open = START + next_day * MINUTE;
+        let fill_open = START + 2 * next_day * MINUTE;
+        let mut tcs = crossover();
+        tcs.push(candle(2 * next_day, 150, 160));
+        let infy = [candle(2 * next_day, 200, 200)];
+        let frames = run_stock_pool(
+            &[
+                (InstrumentId::from("TCS.NSE"), &tcs),
+                (InstrumentId::from("INFY.NSE"), &infy),
+            ],
+            &[
+                START..START + 3 * MINUTE,
+                missed_open..missed_open + 3 * MINUTE,
+                fill_open..fill_open + 3 * MINUTE,
+            ],
+            CONFIG,
+            OpeningFramePlacement::BySession,
+        )?;
+        assert_eq!(frames[5].cash_paise, INITIAL_CASH_PAISE);
+        assert_eq!(frames[5].shares, 0);
+
+        let frame = &frames[6];
+        assert_eq!(frame.time, fill_open + MINUTE);
+        assert_eq!(frame.cash_paise, 999_850);
+        assert_eq!(frame.shares, 1);
+        assert_eq!(frame.equity_paise, 1_000_010);
+        let pool = frame.stock_pool.as_ref().context("missing stock pool")?;
+        assert!(pool.events.iter().any(|entry| {
+            entry.symbol == "TCS"
+                && matches!(
+                    entry.event,
+                    ReplayEvent::Fill { execution_candle_time, .. } if execution_candle_time == fill_open
+                )
+        }));
+        Ok(())
+    }
+
+    #[test]
     fn stock_pool_keeps_each_position_over_a_closure_and_uses_its_own_cutoff_mark()
     -> anyhow::Result<()> {
         let next_day = 3 * 24 * 60;
@@ -1174,6 +1285,7 @@ mod tests {
                 second_start..second_start + 3 * MINUTE,
             ],
             CONFIG,
+            OpeningFramePlacement::BySession,
         )?;
         for frame in [&frames[4], &frames[5]] {
             let stocks = &frame

@@ -24,8 +24,9 @@ use tokio::process::Command;
 use crate::auth::SessionLease;
 use crate::market_data::{self, StoredCandle};
 use crate::replay_engine::{
-    CHARGES_PAISE, INITIAL_CASH_PAISE, ReplayCandle, ReplayConfig, ReplayFrame, SLIPPAGE_PAISE,
-    run_replay, run_scheduled_replay, run_stock_pool, validate_schedule,
+    CHARGES_PAISE, INITIAL_CASH_PAISE, OpeningFramePlacement, ReplayCandle, ReplayConfig,
+    ReplayFrame, SLIPPAGE_PAISE, run_replay, run_scheduled_replay, run_stock_pool,
+    validate_schedule,
 };
 
 use crate::snapshot_import::{self, ApiError, api_error};
@@ -34,7 +35,8 @@ pub(crate) const STRATEGY: &str = "infosys-sma-cross-v1";
 // Bump when the runner, execution dependencies, or input decoding change replay behavior.
 const ENGINE_VERSION: i16 = 1;
 const SCHEDULED_ENGINE_VERSION: i16 = 2;
-const STOCK_POOL_ENGINE_VERSION: i16 = 3;
+const LEGACY_STOCK_POOL_ENGINE_VERSION: i16 = 3;
+const STOCK_POOL_ENGINE_VERSION: i16 = 4;
 const REGULAR_SESSION_ID: &str = "nse-declared-regular-session-v1";
 const WRITER_LOCK: i64 = 741692584;
 const INDIA_OFFSET: FixedOffset = FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap();
@@ -153,14 +155,18 @@ impl Run {
         if self.cursor == self.total_steps {
             return None;
         }
-        let expected_engine = if self.stock_pool.is_some() {
-            STOCK_POOL_ENGINE_VERSION
+        let engine_version = self.engine_version.unwrap_or(ENGINE_VERSION);
+        let compatible_engine = if self.stock_pool.is_some() {
+            matches!(
+                engine_version,
+                LEGACY_STOCK_POOL_ENGINE_VERSION | STOCK_POOL_ENGINE_VERSION
+            )
         } else if self.session_windows.is_some() {
-            SCHEDULED_ENGINE_VERSION
+            engine_version == SCHEDULED_ENGINE_VERSION
         } else {
-            ENGINE_VERSION
+            engine_version == ENGINE_VERSION
         };
-        if self.engine_version.unwrap_or(ENGINE_VERSION) != expected_engine
+        if !compatible_engine
             || self.strategy != STRATEGY
             || u64::try_from(self.initial_cash_paise) != Ok(INITIAL_CASH_PAISE)
             || u64::try_from(self.charge_paise) != Ok(CHARGES_PAISE)
@@ -1350,7 +1356,12 @@ fn compute_frames(run: &Run, data: ReplayData) -> anyhow::Result<Vec<ReplayFrame
                 .iter()
                 .map(|(instrument, candles)| (*instrument, candles.as_slice()))
                 .collect();
-            run_stock_pool(&stocks, windows, run.config())?
+            let opening_frame = match run.engine_version {
+                Some(LEGACY_STOCK_POOL_ENGINE_VERSION) => OpeningFramePlacement::ByIntent,
+                Some(STOCK_POOL_ENGINE_VERSION) => OpeningFramePlacement::BySession,
+                _ => anyhow::bail!("Unknown stock pool engine version"),
+            };
+            run_stock_pool(&stocks, windows, run.config(), opening_frame)?
         }
         ReplayData::Single(rows) => compute_single_frames(run, rows)?,
     };
