@@ -202,7 +202,7 @@ test('comparison names intentional zero costs and preserves recorded cost models
   deepStrictEqual(costModelLabel({ ...singleStock, costProfile: undefined }), 'Legacy settings')
 })
 
-test('Zerodha fill charges affect gross P&L and closed trade results without a buy-and-hold benchmark', () => {
+test('Zerodha keeps run P&L and fill counts while omitting trade wins and buy-and-hold', () => {
   const run: ReplayResult = {
     ...singleStock,
     chargePaise: 0,
@@ -214,23 +214,80 @@ test('Zerodha fill charges affect gross P&L and closed trade results without a b
     frames: [
       {
         ...singleStock.frames[0],
-        events: [{ type: 'fill', side: 'buy', shares: 1, pricePaise: 190_000, chargesPaise: 200, slippagePaise: 0, cutoff: false }],
+        events: [
+          { type: 'fill', side: 'buy', shares: 1, pricePaise: 200_000, chargesPaise: 400, slippagePaise: 0, cutoff: false },
+          { type: 'fill', side: 'sell', shares: 1, pricePaise: 200_000, chargesPaise: 200, slippagePaise: 0, cutoff: false },
+          { type: 'fill', side: 'buy', shares: 1, pricePaise: 190_000, chargesPaise: 200, slippagePaise: 0, cutoff: false },
+        ],
       },
       {
         ...singleStock.frames[1],
-        equityPaise: 999_950,
-        events: [{ type: 'fill', side: 'sell', shares: 1, pricePaise: 190_050, chargesPaise: -100, slippagePaise: 0, cutoff: true }],
+        equityPaise: 999_450,
+        // A refund posted on this sale can belong to an earlier trade.
+        events: [{ type: 'fill', side: 'sell', shares: 1, pricePaise: 189_950, chargesPaise: -300, slippagePaise: 0, cutoff: true }],
       },
     ],
   }
-  const { benchmark, chargesPaise, grossPnlPaise, netPnlPaise, trades } = summarizeReplay(run)
-  deepStrictEqual({ benchmark, chargesPaise, grossPnlPaise, netPnlPaise, trades }, {
+  const { benchmark, buyFills, sellFills, chargesPaise, grossPnlPaise, netPnlPaise, trades } = summarizeReplay(run)
+  deepStrictEqual({ benchmark, buyFills, sellFills, chargesPaise, grossPnlPaise, netPnlPaise, trades }, {
     benchmark: undefined,
-    chargesPaise: 100,
-    grossPnlPaise: 50,
-    netPnlPaise: -50,
-    trades: { strategy: { closed: 0, wins: 0 }, all: { closed: 1, wins: 0 } },
+    buyFills: 2,
+    sellFills: 2,
+    chargesPaise: 500,
+    grossPnlPaise: -50,
+    netPnlPaise: -550,
+    trades: undefined,
   })
+})
+
+test('the custom pool benchmark can fund cutoff charges from shared cash', () => {
+  const run: ReplayResult = {
+    ...singleStock,
+    stockPool,
+    chargePaise: 0,
+    slippagePaise: 0,
+    costProfile: {
+      ...profile, model: 'custom-side-charge-v1', chargePaise: 0, slippagePaise: 0,
+      broker: { type: 'custom', buyChargePaise: 0, sellChargePaise: 200_000 },
+    },
+    cursor: 1,
+    totalSteps: 1,
+    frames: [{
+      candle: null,
+      equityPaise: 1_000_000,
+      events: [],
+      stockPool: {
+        stocks: [
+          { symbol: 'TCS', candle: { openPaise: 190_000, closePaise: 20_000 }, shares: 0 },
+          { symbol: 'INFY', candle: { openPaise: 600_000, closePaise: 600_000 }, shares: 0 },
+        ],
+        events: [],
+      },
+    }],
+  }
+  // The two TCS shares leave 120,000 in cash. The untouched INFY budget
+  // covers the rest of the 160,000 cutoff debit.
+  deepStrictEqual(summarizeReplay(run).benchmark?.netPnlPaise, -540_000)
+})
+
+test('custom buy-and-hold cutoff can use order proceeds and residual cash', () => {
+  const run: ReplayResult = {
+    ...singleStock,
+    chargePaise: 0,
+    slippagePaise: 0,
+    costProfile: {
+      ...profile, model: 'custom-side-charge-v1', chargePaise: 0, slippagePaise: 0,
+      broker: { type: 'custom', buyChargePaise: 0, sellChargePaise: 130_000 },
+    },
+    frames: [
+      { candle: { openPaise: 190_000, closePaise: 190_000 }, equityPaise: 1_000_000, events: [] },
+      { candle: { openPaise: 190_000, closePaise: 20_000 }, equityPaise: 1_000_000, events: [] },
+    ],
+  }
+  // Five shares leave 50,000 in cash. Cutoff proceeds are 100,000 before the charge.
+  deepStrictEqual(summarizeReplay(run).benchmark?.netPnlPaise, -980_000)
+  run.frames[1].candle!.closePaise = 10_000
+  deepStrictEqual(summarizeReplay(run).benchmark, undefined)
 })
 
 test('custom profiles use the saved buy and sell charges for buy-and-hold', () => {

@@ -6,7 +6,7 @@
   import { loadSnapshot, replaySelectionIssue, marketDate, marketDateRange, marketDateTime, marketTime, SECONDS_PER_MINUTE, type Candle, type Snapshot, type SnapshotCatalogEntry, type SnapshotState } from './market-data'
 
   import {
-    costModelLabel, costProfileLabel, sideCharges, summarizeReplay, zerodhaModel, zerodhaProfileId,
+    costModelLabel, costProfileLabel, sideCharges, summarizeReplay, zerodhaMetricsLimitation, zerodhaModel, zerodhaProfileId,
     type CostProfile, type ReplayResult, type TradeCounts,
   } from './replay-comparison'
   import { compiledBuildLabel, fetchCompiledBuilds, validateLookbacks, type CompiledBuild } from './replay-settings'
@@ -1210,6 +1210,9 @@
           <div><dt>Wins, strategy exits</dt><dd>{wins(savedPerformance.trades?.strategy)}</dd></div>
           <div><dt>Wins, including forced exits</dt><dd>{wins(savedPerformance.trades?.all)}</dd></div>
         </dl>
+        {#if replay.costProfile?.model === zerodhaModel}
+          <p class="muted">{zerodhaMetricsLimitation}</p>
+        {/if}
       </section>
     {/if}
 

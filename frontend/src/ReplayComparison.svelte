@@ -10,6 +10,7 @@
     sideCharges,
     stockPoolLabel,
     summarizeReplay,
+    zerodhaMetricsLimitation,
     zerodhaModel,
     type ReplayResult,
     type ReplaySummary,
@@ -262,7 +263,7 @@
       </table>
       <p class="muted">Buy-and-hold uses the same starting cash. It buys whole shares at the first available open, keeps leftover cash and sells at the last available close. Drawdown uses starting equity and available candle closes.</p>
       {#if results.some(({ run }) => run.costProfile?.model === zerodhaModel)}
-        <p class="muted">Buy-and-hold is unavailable for Zerodha runs.</p>
+        <p class="muted">{zerodhaMetricsLimitation}</p>
       {/if}
     {/if}
   </div>
