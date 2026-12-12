@@ -85,7 +85,7 @@
 
       const snapshot: ImportedSnapshot = await response.json()
       if (signal.aborted) return
-      result = snapshot.created ? 'Snapshot imported and opened.' : 'Existing snapshot opened.'
+      result = snapshot.created ? 'Snapshot saved. Review its coverage below.' : 'This file matches an existing revision. Review its coverage below.'
       onImported(snapshot)
     } catch {
       if (!signal.aborted) error = 'The snapshot could not be imported. Try again.'
@@ -99,7 +99,7 @@
 
 <section class="panel" aria-labelledby="snapshot-import-title">
   <header class="panel-heading">
-    <h2 id="snapshot-import-title">Import a candle snapshot</h2>
+    <h2 id="snapshot-import-title">Import candles</h2>
     <span class="muted">NSE · 1 minute</span>
   </header>
   <div class="import-body">
@@ -111,7 +111,7 @@
           bind:files onchange={clearFeedback} disabled={submitting}
           aria-describedby="snapshot-import-help" required />
         <button type="submit" disabled={submitting}>
-          {submitting ? 'Importing…' : 'Import and open'}
+          {submitting ? 'Validating…' : 'Import and open'}
         </button>
       </div>
     </form>

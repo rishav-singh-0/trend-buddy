@@ -61,7 +61,7 @@ An identical import opens the existing revision. A corrected upload is stored as
 
 ### Replay Infosys
 
-Open **Replay** to run the compiled Infosys SMA crossover against the pinned 31 December 2025 archive session. Choose lookbacks or save a named preset, then step through committed candles or finish the replay. Open a saved run from history or select two completed runs in **Compare**. Replay uses one share, ₹10,000 starting cash, and zero charges and slippage for this workflow.
+From **Dashboard**, choose **Run Infosys example** to run the compiled Infosys SMA crossover against the pinned 31 December 2025 archive session. Choose lookbacks or save a named preset, then step through committed candles or finish the replay. Open a saved run from **Backtests** or choose **Compare backtests** to select two completed runs. Replay uses one share, ₹10,000 starting cash, and zero charges and slippage for this workflow.
 
 ### Recorded paper trading
 

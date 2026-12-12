@@ -44,10 +44,17 @@ fn app(pool: PgPool, auth: auth::Auth) -> Router {
     Router::new()
         .nest("/api", api)
         .merge(auth.routes())
+        .route_service("/strategies", ServeFile::new("public/index.html"))
+        .route_service("/strategies/{slug}", ServeFile::new("public/index.html"))
+        .route_service("/backtests", ServeFile::new("public/index.html"))
+        .route_service("/backtests/setup", ServeFile::new("public/index.html"))
         .route_service("/market-data", ServeFile::new("public/index.html"))
         .route_service("/replay", ServeFile::new("public/index.html"))
         .route_service("/compare", ServeFile::new("public/index.html"))
         .route_service("/paper", ServeFile::new("public/index.html"))
+        .route_service("/paper/start", ServeFile::new("public/index.html"))
+        .route_service("/paper/runs/{id}", ServeFile::new("public/index.html"))
+        .route_service("/paper/runs/{id}/close", ServeFile::new("public/index.html"))
         .fallback_service(ServeDir::new("public"))
 }
 

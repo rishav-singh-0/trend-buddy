@@ -1,5 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte'
+  import BacktestHistory from './BacktestHistory.svelte'
+  import Dashboard from './Dashboard.svelte'
+  import Strategies from './Strategies.svelte'
   import CandleChart from './CandleChart.svelte'
   import LiveRecorded from './LiveRecorded.svelte'
   import PaperPanel from './PaperPanel.svelte'
@@ -12,19 +15,44 @@
   type Session = { mode: 'local' | 'github'; user: { login: string } | null }
   let session = $state<Session>()
   let sessionError = $state(false)
+  let signingIn = $state(false)
   let signingOut = $state(false)
   let signOutError = $state(false)
-  const replayPage = window.location.pathname === '/replay'
-  const comparisonPage = window.location.pathname === '/compare'
-  const paperPage = window.location.pathname === '/paper'
-  const marketDataPage = !replayPage && !comparisonPage && !paperPage
-  const authError = new URLSearchParams(window.location.search).get('auth_error')
+  const path = window.location.pathname.replace(/\/$/, '') || '/'
+  const query = new URLSearchParams(window.location.search)
+  const dashboardPage = path === '/'
+  const strategiesPage = path === '/strategies' || path.startsWith('/strategies/')
+  const historyPage = path === '/backtests'
+  const setupPage = path === '/backtests/setup'
+  const replayPage = path === '/replay'
+  const comparisonPage = path === '/compare'
+  const paperPage = path === '/paper' || path.startsWith('/paper/')
+  const marketDataPage = path === '/market-data'
+  const page = dashboardPage ? 'Dashboard' : strategiesPage ? 'Strategies' : historyPage ? 'Backtests'
+    : setupPage ? 'Configure backtest' : replayPage ? 'Replay' : comparisonPage ? 'Compare backtests'
+    : paperPage ? 'Paper' : marketDataPage ? 'Market Data' : 'Page unavailable'
+  const navigation = [
+    { href: '/', label: 'Dashboard', active: dashboardPage },
+    { href: '/strategies', label: 'Strategies', active: strategiesPage },
+    { href: '/backtests', label: 'Backtests', active: historyPage || setupPage || replayPage || comparisonPage },
+    { href: '/market-data', label: 'Market Data', active: marketDataPage },
+    { href: '/paper', label: 'Paper', active: paperPage },
+  ]
+  const setupDraft = new URLSearchParams()
+  for (const key of ['fast', 'slow', 'run']) {
+    const value = query.get(key)
+    if (value !== null) setupDraft.set(key, value)
+  }
+  const setupReturn = query.get('return') === 'backtest-setup'
+    ? `/backtests/setup${setupDraft.size ? `?${setupDraft}` : ''}`
+    : undefined
+  const authError = query.get('auth_error')
   const callbackMessage = authError === 'denied'
     ? 'This GitHub account does not have access. Try again with your approved account.'
     : authError === 'github' ? 'GitHub sign-in could not finish. Try again.' : ''
   let sessionRequest: AbortController | undefined
   let request: AbortController | undefined
-  const requestedRevision = new URLSearchParams(window.location.search).get('revision')
+  const requestedRevision = query.get('revision')
   let activeRevision = $state(requestedRevision && /^[0-9a-f]{64}$/i.test(requestedRevision) ? requestedRevision : undefined)
   const price = new Intl.NumberFormat('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
   const quantity = new Intl.NumberFormat('en-IN')
@@ -114,38 +142,50 @@
 
   onMount(() => {
     void initialize()
+    const restoreSignIn = () => { signingIn = false }
+    window.addEventListener('pageshow', restoreSignIn)
     return () => {
+      window.removeEventListener('pageshow', restoreSignIn)
       sessionRequest?.abort()
       request?.abort()
     }
   })
 </script>
 
+<svelte:head>
+  <title>{session?.mode === 'github' && !session.user ? 'Sign in' : page} | Trend Buddy</title>
+</svelte:head>
+
+{#snippet brand()}
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="1" y="1" width="22" height="22" rx="5"/><path d="m5 15 5-5 3 3 6-6"/></svg>
+  Trend Buddy
+{/snippet}
+
 {#if session?.mode === 'github' && !session.user}
   <main class="signin">
     <section class="panel signin-card" aria-labelledby="signin-title">
       <div class="signin-brand">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="1" y="1" width="22" height="22" rx="5"/><path d="m5 15 5-5 3 3 6-6"/></svg>
-        Trend Buddy
+        {@render brand()}
       </div>
       <h1 id="signin-title">Sign in</h1>
       <p class="muted">Use your approved GitHub account to open this private workspace.</p>
-      <a class="button" href="/auth/github">Sign in with GitHub</a>
+      <form action="/auth/github" method="get" onsubmit={() => { signingIn = true }}>
+        <button class="button" type="submit" disabled={signingIn}>{signingIn ? 'Signing in…' : 'Sign in with GitHub'}</button>
+      </form>
       {#if callbackMessage}
         <p class="warning" role="status">{callbackMessage}</p>
       {/if}
     </section>
   </main>
 {:else}
-<header class="workspace-bar">
-  <div class="shell brand">
-    <span>Trend Buddy</span>
+<div class="workspace-layout">
+  <aside class="workspace-sidebar">
+    <a class="workspace-brand" href="/">{@render brand()}</a>
     {#if session}
       <nav class="workspace-nav" aria-label="Workspace">
-        <a href="/market-data" aria-current={marketDataPage ? 'page' : undefined}>Market Data</a>
-        <a href="/replay" aria-current={replayPage ? 'page' : undefined}>Replay</a>
-        <a href="/compare" aria-current={comparisonPage ? 'page' : undefined}>Compare</a>
-        <a href="/paper" aria-current={paperPage ? 'page' : undefined}>Paper</a>
+        {#each navigation as entry (entry.href)}
+          <a href={entry.href} aria-current={entry.active ? 'page' : undefined}>{entry.label}</a>
+        {/each}
       </nav>
     {/if}
     {#if session?.mode === 'github' && session.user}
@@ -156,130 +196,145 @@
         </button>
       </div>
     {/if}
-  </div>
-</header>
+  </aside>
 
-<main class="shell workspace">
-  <h1>{replayPage ? 'Replay' : comparisonPage ? 'Compare backtests' : paperPage ? 'Paper' : 'Market Data'}</h1>
-
-  {#if signOutError}
-    <p class="panel notice warning" role="alert">Could not sign out. Try again.</p>
-  {/if}
-
-  {#if !session}
-    <section class="panel notice" aria-label="Workspace access">
-      {#if sessionError}
-        <p role="alert">Could not check workspace access. Try again.</p>
-        <button type="button" onclick={initialize}>Retry</button>
-      {:else}
-        <p role="status">Checking workspace access…</p>
-      {/if}
-    </section>
-  {:else if replayPage}
-    <ReplayPanel onSignedOut={expireSession} onCheckSession={checkSession} />
-  {:else if comparisonPage}
-    <ReplayComparison onSignedOut={expireSession} />
-  {:else if paperPage}
-    <PaperPanel onSignedOut={expireSession} />
-  {:else if state.kind === 'loading' || state.kind === 'signed-out'}
-    <section class="panel notice" aria-label="Infosys snapshot">
-      <p role="status">Loading the Infosys snapshot…</p>
-    </section>
-  {:else if state.kind === 'unavailable' || state.kind === 'error'}
-    <section class="panel notice" aria-labelledby="snapshot-status">
-      <div role={state.kind === 'error' ? 'alert' : 'status'}>
-        <h2 id="snapshot-status">{state.kind === 'error' ? 'Snapshot could not load' : 'Snapshot unavailable'}</h2>
-        <p>{state.kind === 'error' ? 'The Infosys snapshot could not be loaded. Try again.' : state.reason}</p>
-      </div>
-      <button type="button" onclick={refresh}>Retry</button>
-    </section>
-  {:else}
-    {@const snapshot = state.snapshot}
-    {@const candles = snapshot.candles}
-    {@const first = candles[0]}
-    {@const last = candles[candles.length - 1]}
-    {@const missing = snapshot.expectedCount - snapshot.observedCount}
-    {@const gaps = snapshot.gaps ?? candleGaps(candles)}
-
-    <section class="panel" aria-labelledby="snapshot-title">
-      <header class="panel-heading">
-        <h2 id="snapshot-title">{snapshot.symbol === 'INFY' ? 'Infosys' : snapshot.symbol} <span class="instrument-symbol">{snapshot.symbol === 'INFY' ? '· INFY' : ''}</span></h2>
-        <span class="muted">{snapshot.venue} · {marketDate(snapshot.sessionDate)}</span>
-      </header>
-      <dl class="snapshot-meta">
-        <div><dt>Source</dt><dd>{snapshot.source}</dd></div>
-        <div><dt>Interval</dt><dd>1 minute</dd></div>
-        <div>
-          <dt>Observed range in IST</dt>
-          <dd>{first && last ? `${marketTime(first.time)} to ${marketTime(last.time)}` : 'No candles'}</dd>
-        </div>
-        <div><dt>Candles present</dt><dd>{quantity.format(snapshot.observedCount)} of {quantity.format(snapshot.expectedCount)}</dd></div>
-        <div class="adjustment">
-          <dt>Adjustment policy</dt>
-          <dd>{snapshot.adjustmentPolicy === 'archive-adjustment-unknown' ? 'Archive adjustment unknown' : snapshot.adjustmentPolicy}</dd>
-        </div>
-        <div class="revision"><dt>Snapshot revision</dt><dd><code>{snapshot.revision}</code></dd></div>
-      </dl>
-
-      <div class="coverage">
-        {#if gaps.length > 0}
-          <details>
-            <summary class="warning">{quantity.format(missing)} missing candles · {gaps.length} {gaps.length === 1 ? 'gap' : 'gaps'}{snapshot.gaps ? '' : ' within the observed range'}</summary>
-            <ul>
-              {#each gaps as gap (gap.first)}
-                <li>{marketTime(gap.first)}{gap.last !== gap.first ? ` to ${marketTime(gap.last)}` : ''} IST · {gap.count} {gap.count === 1 ? 'candle' : 'candles'}</li>
-              {/each}
-            </ul>
-          </details>
-        {:else}
-          <p class:warning={missing > 0}>{quantity.format(missing)} missing candles</p>
+  <main class="workspace" id="workspace-main">
+    {#if !session || dashboardPage || marketDataPage || page === 'Page unavailable'}
+      <header class="page-heading">
+        <h1>{page}</h1>
+        {#if session && marketDataPage && setupReturn}
+          <a class="button secondary" href={setupReturn}>Return to backtest setup</a>
         {/if}
-      </div>
-    </section>
-
-    <section class="panel" aria-labelledby="price-title">
-      <header class="panel-heading">
-        <h2 id="price-title">Price chart</h2>
-        <span class="muted">{snapshot.currency} · IST</span>
       </header>
-      {#if candles.length}
-        <CandleChart {candles} />
-        <footer class="chart-credits">Charts by <a href="https://www.tradingview.com/">TradingView</a></footer>
-        <details class="candle-data">
-          <summary>View candle prices</summary>
-          <!-- svelte-ignore a11y_no_noninteractive_tabindex (Allow keyboard scrolling in every browser.) -->
-          <div class="candle-scroll" role="region" aria-label="Candle prices" tabindex="0">
-            <table aria-label={`Candle prices in ${snapshot.currency}`}>
-              <thead>
-                <tr>
-                  <th scope="col">Time (IST)</th><th scope="col">Open</th><th scope="col">High</th>
-                  <th scope="col">Low</th><th scope="col">Close</th><th scope="col">Volume</th>
-                </tr>
-              </thead>
-              <tbody>
-                {#each candles as candle (candle.time)}
-                  <tr>
-                    <th scope="row">{marketTime(candle.time)}</th>
-                    <td>{price.format(candle.open)}</td><td>{price.format(candle.high)}</td>
-                    <td>{price.format(candle.low)}</td><td>{price.format(candle.close)}</td>
-                    <td>{quantity.format(candle.volume)}</td>
-                  </tr>
-                {/each}
-              </tbody>
-            </table>
-          </div>
-        </details>
-      {:else}
-        <p class="plot-message" role="status">This snapshot contains no candles to chart.</p>
-      {/if}
-    </section>
-  {/if}
-  {#if session && marketDataPage}
-    {#if activeRevision}
-      <button class="secondary" type="button" onclick={() => openSnapshot()}>Open the archived Infosys session</button>
     {/if}
-    <SnapshotImport onImported={openSnapshot} onSessionExpired={expireSession} />
-    <LiveRecorded onSessionExpired={expireSession} onStreamError={checkSession} />
-  {/if}
-</main>
+
+    {#if signOutError}
+      <p class="panel notice warning" role="alert">Could not sign out. Try again.</p>
+    {/if}
+
+    {#if !session}
+      <section class="panel notice" aria-label="Workspace access">
+        {#if sessionError}
+          <p role="alert">Could not check workspace access. Try again.</p>
+          <button type="button" onclick={initialize}>Retry</button>
+        {:else}
+          <p role="status">Checking workspace access…</p>
+        {/if}
+      </section>
+    {:else if dashboardPage}
+      <Dashboard onSignedOut={expireSession} />
+    {:else if strategiesPage}
+      <Strategies onSignedOut={expireSession} />
+    {:else if historyPage}
+      <BacktestHistory onSignedOut={expireSession} />
+    {:else if replayPage || setupPage}
+      <ReplayPanel mode={setupPage ? 'setup' : 'inspector'} onSignedOut={expireSession} onCheckSession={checkSession} />
+    {:else if comparisonPage}
+      <ReplayComparison onSignedOut={expireSession} />
+    {:else if paperPage}
+      <PaperPanel onSignedOut={expireSession} />
+    {:else if !marketDataPage}
+      <p class="panel notice">Open an available page from the workspace navigation.</p>
+    {:else}
+      <SnapshotImport onImported={openSnapshot} onSessionExpired={expireSession} />
+      {#if state.kind === 'loading' || state.kind === 'signed-out'}
+        <section class="panel notice" aria-label="Infosys snapshot">
+          <p role="status">Loading the Infosys snapshot…</p>
+        </section>
+      {:else if state.kind === 'unavailable' || state.kind === 'error'}
+        <section class="panel notice" aria-labelledby="snapshot-status">
+          <div role={state.kind === 'error' ? 'alert' : 'status'}>
+            <h2 id="snapshot-status">{state.kind === 'error' ? 'Snapshot could not load' : 'Snapshot unavailable'}</h2>
+            <p>{state.kind === 'error' ? 'The Infosys snapshot could not be loaded. Try again.' : state.reason}</p>
+          </div>
+          <button type="button" onclick={refresh}>Retry</button>
+        </section>
+      {:else}
+        {@const snapshot = state.snapshot}
+        {@const candles = snapshot.candles}
+        {@const first = candles[0]}
+        {@const last = candles[candles.length - 1]}
+        {@const missing = snapshot.expectedCount - snapshot.observedCount}
+        {@const gaps = snapshot.gaps ?? candleGaps(candles)}
+
+        <section class="panel" aria-labelledby="snapshot-title">
+          <header class="panel-heading">
+            <h2 id="snapshot-title">{snapshot.symbol === 'INFY' ? 'Infosys' : snapshot.symbol} <span class="instrument-symbol">{snapshot.symbol === 'INFY' ? '· INFY' : ''}</span></h2>
+            <span class="muted">{snapshot.venue} · {marketDate(snapshot.sessionDate)}</span>
+          </header>
+          <dl class="snapshot-meta">
+            <div><dt>Source</dt><dd>{snapshot.source}</dd></div>
+            <div><dt>Interval</dt><dd>1 minute</dd></div>
+            <div>
+              <dt>Observed range in IST</dt>
+              <dd>{first && last ? `${marketTime(first.time)} to ${marketTime(last.time)}` : 'No candles'}</dd>
+            </div>
+            <div><dt>Candles present</dt><dd>{quantity.format(snapshot.observedCount)} of {quantity.format(snapshot.expectedCount)}</dd></div>
+            <div class="adjustment">
+              <dt>Adjustment policy</dt>
+              <dd>{snapshot.adjustmentPolicy === 'archive-adjustment-unknown' ? 'Archive adjustment unknown' : snapshot.adjustmentPolicy}</dd>
+            </div>
+            <div class="revision"><dt>Snapshot revision</dt><dd><code>{snapshot.revision}</code></dd></div>
+          </dl>
+
+          <div class="coverage">
+            {#if gaps.length > 0}
+              <details>
+                <summary class="warning">{quantity.format(missing)} missing candles · {gaps.length} {gaps.length === 1 ? 'gap' : 'gaps'}{snapshot.gaps ? '' : ' within the observed range'}</summary>
+                <ul>
+                  {#each gaps as gap (gap.first)}
+                    <li>{marketTime(gap.first)}{gap.last !== gap.first ? ` to ${marketTime(gap.last)}` : ''} IST · {gap.count} {gap.count === 1 ? 'candle' : 'candles'}</li>
+                  {/each}
+                </ul>
+              </details>
+            {:else}
+              <p class:warning={missing > 0}>{quantity.format(missing)} missing candles</p>
+            {/if}
+          </div>
+        </section>
+
+        <section class="panel" aria-labelledby="price-title">
+          <header class="panel-heading">
+            <h2 id="price-title">Price chart</h2>
+            <span class="muted">{snapshot.currency} · IST</span>
+          </header>
+          {#if candles.length}
+            <CandleChart {candles} />
+            <footer class="chart-credits">Charts by <a href="https://www.tradingview.com/">TradingView</a></footer>
+            <details class="candle-data">
+              <summary>View candle prices</summary>
+              <!-- svelte-ignore a11y_no_noninteractive_tabindex (Allow keyboard scrolling in every browser.) -->
+              <div class="candle-scroll" role="region" aria-label="Candle prices" tabindex="0">
+                <table aria-label={`Candle prices in ${snapshot.currency}`}>
+                  <thead>
+                    <tr>
+                      <th scope="col">Time (IST)</th><th scope="col">Open</th><th scope="col">High</th>
+                      <th scope="col">Low</th><th scope="col">Close</th><th scope="col">Volume</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {#each candles as candle (candle.time)}
+                      <tr>
+                        <th scope="row">{marketTime(candle.time)}</th>
+                        <td>{price.format(candle.open)}</td><td>{price.format(candle.high)}</td>
+                        <td>{price.format(candle.low)}</td><td>{price.format(candle.close)}</td>
+                        <td>{quantity.format(candle.volume)}</td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          {:else}
+            <p class="plot-message" role="status">This snapshot contains no candles to chart.</p>
+          {/if}
+        </section>
+      {/if}
+      {#if activeRevision}
+        <button class="secondary" type="button" onclick={() => openSnapshot()}>Open the archived Infosys session</button>
+      {/if}
+      <LiveRecorded onSessionExpired={expireSession} onStreamError={checkSession} />
+    {/if}
+  </main>
+</div>
 {/if}
