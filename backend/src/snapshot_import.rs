@@ -14,7 +14,7 @@ use sqlx::{FromRow, PgConnection, PgPool, Postgres, QueryBuilder, Transaction};
 use crate::market_data::{self, StoredCandle};
 
 const MINUTE: i64 = 60;
-const REGULAR_MINUTES: usize = 375;
+pub(crate) const REGULAR_MINUTES: usize = 375;
 const MAX_UPLOAD_ROWS: usize = REGULAR_MINUTES * 2;
 // See the exchange source links in backend/README.md.
 const RANGE_CALENDAR_ID: &str = "nse-cm-2026-11-23-to-30-v1";
@@ -22,8 +22,8 @@ const RANGE_CALENDAR_MONTH: &str = "2026-11";
 const FIRST_VERIFIED_DAY: u32 = 23;
 const LAST_VERIFIED_DAY: u32 = 30;
 const DEFAULT_PRICE_SCALE: i16 = 6;
-pub(crate) const RECORDED_SOURCE: &str = "recorded-demo";
-pub(crate) const RECORDED_POLICY: &str = "synthetic";
+const RECORDED_SOURCE: &str = "recorded-demo";
+const RECORDED_POLICY: &str = "synthetic";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -339,71 +339,6 @@ pub async fn publish(
     publish_revision(transaction, series.id, metadata, session_candles, range).await
 }
 
-pub(crate) async fn publish_recorded_capture(
-    pool: &PgPool,
-    series_id: i64,
-    starts_at: DateTime<Utc>,
-    ends_at: DateTime<Utc>,
-) -> Result<(StatusCode, Json<PublishedSnapshot>), ApiError> {
-    let session = Session::recorded_window(starts_at, ends_at).ok_or_else(|| {
-        invalid("The recording must cover minutes within one regular NSE session")
-    })?;
-    let mut transaction = pool.begin().await.map_err(database_error)?;
-    let metadata = sqlx::query_as(
-        "SELECT instrument.symbol, instrument.currency, source.code AS source,
-                series.adjustment_policy, series.price_scale
-         FROM candle_series series
-         JOIN data_sources source ON source.id = series.data_source_id
-         JOIN instruments instrument ON instrument.id = series.instrument_id
-         JOIN venues venue ON venue.id = instrument.venue_id
-         WHERE series.id = $1 AND source.code = $2 AND series.adjustment_policy = $3
-           AND venue.code = 'NSE' AND instrument.asset_class = 'equity'
-           AND series.interval_code = '1m' AND series.quantity_scale = 0",
-    )
-    .bind(series_id)
-    .bind(RECORDED_SOURCE)
-    .bind(RECORDED_POLICY)
-    .fetch_one(&mut *transaction)
-    .await
-    .map_err(database_error)?;
-    let candles: Vec<StoredCandle> = sqlx::query_as(
-        "SELECT starts_at, open_price, high_price, low_price, close_price, volume
-         FROM live_candles
-         WHERE series_id = $1 AND starts_at >= $2 AND starts_at < $3 AND is_closed
-           AND received_at >= starts_at + interval '1 minute'
-         ORDER BY starts_at
-         LIMIT $4",
-    )
-    .bind(series_id)
-    .bind(starts_at)
-    .bind(ends_at)
-    .bind((ends_at - starts_at).num_minutes() + 1)
-    .fetch_all(&mut *transaction)
-    .await
-    .map_err(database_error)?;
-    if candles.is_empty() {
-        return Err(api_error(
-            StatusCode::CONFLICT,
-            "The recording has no closed candles to capture",
-        ));
-    }
-    if candles.iter().any(|row| {
-        row.starts_at.timestamp_subsec_nanos() != 0 || row.starts_at.timestamp() % MINUTE != 0
-    }) {
-        return Err(invalid(
-            "Recorded candle timestamps must align to whole minutes",
-        ));
-    }
-    publish_revision(
-        transaction,
-        series_id,
-        metadata,
-        vec![(session, candles)],
-        None,
-    )
-    .await
-}
-
 async fn publish_revision(
     mut transaction: Transaction<'_, Postgres>,
     series_id: i64,
@@ -658,11 +593,6 @@ pub(crate) fn parse_session_date(value: &str) -> Result<NaiveDate, ApiError> {
         .ok()
         .filter(|date| value.len() == 10 && date.to_string() == value && date.year() > 0)
         .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Use YYYY-MM-DD for sessionDate"))
-}
-
-pub async fn infosys(State(pool): State<PgPool>) -> Result<Json<Snapshot>, ApiError> {
-    let date = market_data::infosys_bounds().0.date_naive();
-    read(&pool, market_data::REVISION, Some(date)).await
 }
 
 async fn read(

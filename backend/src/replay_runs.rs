@@ -455,29 +455,8 @@ struct ReplayInput {
 
 async fn resolve_input(
     connection: &mut PgConnection,
-    selection: Option<Selection>,
+    selection: Selection,
 ) -> Result<ReplayInput, ApiError> {
-    let Some(selection) = selection else {
-        let (start, end) = market_data::infosys_bounds();
-        let series = market_data::infosys_series(connection)
-            .await
-            .map_err(database_error)?
-            .ok_or_else(snapshot_missing)?;
-        return Ok(ReplayInput {
-            revision_id: series.revision_id,
-            series_id: series.series_id,
-            price_scale: series.price_scale,
-            symbol: "INFY".into(),
-            start,
-            end,
-            calendar_id: None,
-            declared_calendar: None,
-            source: String::new(),
-            adjustment_policy: String::new(),
-            windows: vec![start.timestamp()..end.timestamp()],
-        });
-    };
-
     let date = snapshot_import::parse_session_date(&selection.session_date)?;
     let end_date = selection
         .end_session_date
@@ -575,12 +554,12 @@ async fn resolve_pool_inputs(
         let revision = stock.revision.to_ascii_lowercase();
         let input = resolve_input(
             connection,
-            Some(Selection {
+            Selection {
                 symbol: stock.symbol,
                 session_date: pool.session_date.clone(),
                 end_session_date: pool.end_session_date.clone(),
                 revision: revision.clone(),
-            }),
+            },
         )
         .await?;
         inputs.push((input, revision));
@@ -772,12 +751,9 @@ async fn create(
         return view(&pool, run).await;
     }
 
-    let selected = request
-        .as_ref()
-        .and_then(|Json(request)| request.worker_checksum.as_deref());
-    let requested_version = request
-        .as_ref()
-        .and_then(|Json(request)| request.strategy_version.as_deref());
+    let Json(request) = request.ok_or_else(selection_required)?;
+    let selected = request.worker_checksum.as_deref();
+    let requested_version = request.strategy_version.as_deref();
     let build = current.as_ref().map(|Extension(build)| build);
     let selected_build = existing
         .as_ref()
@@ -793,20 +769,13 @@ async fn create(
         ));
     }
 
-    let (config, selection, pool_selection, profile_id) = request.map_or_else(
-        || (ReplayConfig::default(), None, None, None),
-        |Json(request)| {
-            (
-                ReplayConfig {
-                    fast_period: request.fast_period,
-                    slow_period: request.slow_period,
-                },
-                request.selection,
-                request.pool,
-                request.cost_profile_id,
-            )
-        },
-    );
+    let config = ReplayConfig {
+        fast_period: request.fast_period,
+        slow_period: request.slow_period,
+    };
+    let selection = request.selection;
+    let pool_selection = request.pool;
+    let profile_id = request.cost_profile_id;
     if selection.is_some() && pool_selection.is_some() {
         return Err(api_error(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -833,18 +802,6 @@ async fn create(
     let costs = profile
         .as_ref()
         .map_or_else(ReplayCosts::default, |profile| profile.costs);
-    let is_example = selection.is_none() && pool_selection.is_none();
-    if is_example && let Some(run) = &existing {
-        let (start, end) = market_data::infosys_bounds();
-        if run.stock_pool.is_some()
-            || run.symbol.as_deref() != Some("INFY")
-            || run.revision.as_deref() != Some(market_data::REVISION)
-            || run.start_time != start
-            || run.end_time != end
-        {
-            return Err(active_mismatch());
-        }
-    }
     let pool_inputs = if let Some(selection) = pool_selection {
         resolve_pool_inputs(&mut transaction, selection).await?
     } else {
@@ -854,6 +811,7 @@ async fn create(
     let input = if let Some((first, _)) = pool_inputs.first() {
         first
     } else {
+        let selection = selection.ok_or_else(selection_required)?;
         single_input = resolve_input(&mut transaction, selection).await?;
         &single_input
     };
@@ -941,9 +899,6 @@ async fn create(
             )
             .await
             .map_err(database_error)?;
-            if rows.is_empty() && is_example {
-                return Err(snapshot_missing());
-            }
             let fingerprint = candle_fingerprint(
                 &rows,
                 &input.symbol,
@@ -1534,12 +1489,12 @@ async fn verify_stock_pool(
     for (index, stock) in stocks.iter().enumerate() {
         let input = match resolve_input(
             connection,
-            Some(Selection {
+            Selection {
                 symbol: stock.coverage.symbol.clone(),
                 revision: stock.coverage.revision.clone(),
                 session_date: session_date.clone(),
                 end_session_date: Some(end_session_date.clone()),
-            }),
+            },
         )
         .await
         {
@@ -1744,10 +1699,10 @@ fn run_missing() -> ApiError {
     api_error(StatusCode::NOT_FOUND, "Replay run was not found")
 }
 
-fn snapshot_missing() -> ApiError {
+fn selection_required() -> ApiError {
     api_error(
-        StatusCode::NOT_FOUND,
-        "The pinned Infosys snapshot is unavailable for replay",
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "Choose a market data snapshot or a stock pool before starting a backtest",
     )
 }
 

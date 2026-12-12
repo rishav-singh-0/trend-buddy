@@ -46,33 +46,6 @@ export type SnapshotState =
 
 export const SECONDS_PER_MINUTE = 60
 
-export interface WorkspaceExample {
-  strategy: string
-  symbol: string
-  revision: string
-  sessionDate: string
-  endSessionDate?: string
-}
-
-export const workspaceExamplePath = '/api/workspace/example'
-
-export async function loadWorkspaceExample(signal: AbortSignal, onSignedOut?: () => void): Promise<WorkspaceExample> {
-  const response = await fetch(workspaceExamplePath, { signal, cache: 'no-store' })
-  if (response.status === 401) onSignedOut?.()
-  if (!response.ok) throw new Error('The workspace example is unavailable.')
-  return response.json()
-}
-
-export function exampleQuery(example: WorkspaceExample, query = new URLSearchParams()) {
-  const { symbol, revision, sessionDate, endSessionDate } = example
-  for (const [key, value] of Object.entries({ symbol, revision, sessionDate })) {
-    query.set(key, value)
-  }
-  if (endSessionDate) query.set('endSessionDate', endSessionDate)
-  else query.delete('endSessionDate')
-  return query
-}
-
 const marketClock = new Intl.DateTimeFormat('en-IN', {
   timeZone: 'Asia/Kolkata',
   hour: '2-digit',

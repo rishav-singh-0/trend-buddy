@@ -17,7 +17,7 @@ prod config --quiet
 prod up -d --build
 ```
 
-Check `prod ps` and `prod logs --tail=100 app db` from an operator session. Keep Docker access restricted because container environments hold credentials. From an external client, verify the certificate and HTTP redirect, sign in as the allowlisted account, and confirm a signed-out request to `/api/workspace/example` returns 401. A restart requires a fresh sign-in.
+Check `prod ps` and `prod logs --tail=100 app db` from an operator session. Keep Docker access restricted because container environments hold credentials. From an external client, verify the certificate and HTTP redirect, sign in as the allowlisted account, and confirm a signed-out request to `/api/market-data/snapshots` returns 401. A restart requires a fresh sign-in.
 
 ## Health monitoring
 
@@ -59,4 +59,4 @@ prod exec -T db psql -X -v ON_ERROR_STOP=1 -U trend_buddy -d trend_buddy \
   -c 'SELECT timescaledb_post_restore();'
 ```
 
-Use a serial restore. If it fails, investigate and retry into a fresh replacement database. Start the app only after the restore succeeds. Verify both health checks and sign in over TLS. Compare the preferred example, saved backtest inputs and frames, and paper cash, orders, and retained shares with the recorded source state. In the recovery drill, advance an unfinished backtest and check that the earlier frames are preserved. Record the result and recovery time before switching traffic. [TimescaleDB logical backup and restore](https://www.tigerdata.com/docs/deploy/self-hosted/backup-and-restore/logical-backup)
+Use a serial restore. If it fails, investigate and retry into a fresh replacement database. Start the app only after the restore succeeds. Verify both health checks and sign in over TLS. Compare saved backtest inputs and frames, and paper cash, orders, and retained shares with the recorded source state. In the recovery drill, advance an unfinished backtest and check that the earlier frames are preserved. Record the result and recovery time before switching traffic. [TimescaleDB logical backup and restore](https://www.tigerdata.com/docs/deploy/self-hosted/backup-and-restore/logical-backup)

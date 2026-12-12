@@ -2,6 +2,7 @@
   import { onMount } from 'svelte'
   import BacktestHistory from './BacktestHistory.svelte'
   import ReplayPresets from './ReplayPresets.svelte'
+  import { marketDateRange, type SnapshotCatalogEntry } from './market-data'
   import { compiledBuildLabel, fetchCompiledBuilds, validateLookbacks, type CompiledBuild } from './replay-settings'
 
   type Preset = { name: string; fastPeriod: number; slowPeriod: number }
@@ -29,6 +30,27 @@
   let defaults = $derived(catalog?.presets.find(({ name }) => name === 'Defaults'))
   let customPresets = $derived(catalog?.presets.filter(({ name }) => name !== 'Defaults') ?? [])
   let validLookbacks = $derived(validateLookbacks(fastPeriod, slowPeriod))
+  let snapshots = $state.raw<SnapshotCatalogEntry[]>()
+  let snapshotError = $state('')
+  let symbol = $state('')
+  let revision = $state('')
+  let symbols = $derived([...new Set(snapshots?.map(({ symbol }) => symbol))])
+  let symbolSnapshots = $derived(snapshots?.filter((snapshot) => snapshot.symbol === symbol) ?? [])
+  let selectedSnapshot = $derived(symbolSnapshots.find((snapshot) => snapshot.revision === revision) ?? symbolSnapshots[0])
+
+  async function loadSnapshots() {
+    snapshotError = ''
+    try {
+      const response = await fetch('/api/market-data/snapshots', { cache: 'no-store', signal: lifecycle.signal })
+      if (lifecycle.signal.aborted) return
+      if (response.status === 401) onSignedOut?.()
+      if (!response.ok) throw new Error()
+      const available: SnapshotCatalogEntry[] = await response.json()
+      if (!lifecycle.signal.aborted) snapshots = available
+    } catch {
+      if (!lifecycle.signal.aborted) snapshotError = 'Could not load symbols from Market Data.'
+    }
+  }
 
   async function load() {
     loading = true
@@ -63,14 +85,20 @@
     return `/strategies/${encodeURIComponent(strategy)}${query.size ? '?' + query : ''}`
   }
 
-  function setupLink(fast: number, slow: number) {
+  function setupLink(fast: number, slow: number, snapshot?: SnapshotCatalogEntry) {
     const query = new URLSearchParams({ fast: String(fast), slow: String(slow) })
     if (selectedBuild) query.set('workerChecksum', selectedBuild.workerChecksum)
+    if (snapshot) {
+      query.set('symbol', snapshot.symbol)
+      query.set('revision', snapshot.revision)
+      query.set('sessionDate', snapshot.sessionDates?.at(-1) ?? snapshot.lastDate)
+    }
     return '/backtests/setup?' + query
   }
 
   onMount(() => {
     void load()
+    if (slug === knownStrategy) void loadSnapshots()
     return () => lifecycle.abort()
   })
 </script>
@@ -98,7 +126,6 @@
         <div><dt>Slow average</dt><dd>{preset.slowPeriod} candles</dd></div>
       </dl>
     {/if}
-    <p class="muted">Backtest strategy · INFY</p>
     <div class="actions">
       <a class="button secondary-link" href={detailLink(strategy, preset?.name)}>Open strategy</a>
       {#if preset && selectedBuild}
@@ -139,8 +166,8 @@
       <p class="panel body muted">No saved presets. Open a built-in strategy to save your settings.</p>
     {/if}
   </section>
-  <section class="group" aria-labelledby="examples">
-    <h2 id="examples">Built-in examples</h2>
+  <section class="group" aria-labelledby="built-in-strategies">
+    <h2 id="built-in-strategies">Built-in strategies</h2>
     <div class="cards">{@render strategyCard(catalog.strategy, defaults)}</div>
   </section>
 {:else if catalog && slug === catalog.strategy}
@@ -178,7 +205,7 @@
             onSelect={(preset) => { fastPeriod = preset.fastPeriod; slowPeriod = preset.slowPeriod }} />
           <form onsubmit={(event) => {
             event.preventDefault()
-            if (validLookbacks && selectedBuild) location.assign(setupLink(validLookbacks.fastPeriod, validLookbacks.slowPeriod))
+            if (validLookbacks && selectedBuild) location.assign(setupLink(validLookbacks.fastPeriod, validLookbacks.slowPeriod, selectedSnapshot))
           }}>
             <div class="lookbacks">
               <label>Fast average
@@ -190,6 +217,31 @@
                 <input type="number" min="2" max="375" step="1" required bind:value={slowPeriod} />
               </label>
             </div>
+            <label>Backtest symbol
+              <select value={symbol} onchange={(event) => { symbol = event.currentTarget.value; revision = '' }}>
+                <option value="">Choose in backtest setup</option>
+                {#each symbols as availableSymbol (availableSymbol)}
+                  <option value={availableSymbol}>{availableSymbol}</option>
+                {/each}
+              </select>
+            </label>
+            {#if symbolSnapshots.length > 1}
+              <label>Market data snapshot
+                <select value={selectedSnapshot?.revision} onchange={(event) => revision = event.currentTarget.value}>
+                  {#each symbolSnapshots as snapshot (snapshot.revision)}
+                    <option value={snapshot.revision}>{marketDateRange(snapshot.firstDate, snapshot.lastDate)} · {snapshot.source} · {snapshot.adjustmentPolicy} · {snapshot.revision.slice(0, 12)}</option>
+                  {/each}
+                </select>
+              </label>
+            {/if}
+            {#if snapshotError}
+              <p class="warning" role="status">{snapshotError}</p>
+              <button type="button" class="secondary" onclick={loadSnapshots}>Reload symbols</button>
+            {:else if !snapshots}
+              <p class="muted" role="status">Loading symbols…</p>
+            {:else if !symbols.length}
+              <a href="/market-data">Import candles to select a symbol</a>
+            {/if}
             {#if !validLookbacks}
               <p class="warning" role="status">Enter two whole numbers with a fast lookback below the slow lookback and a slow lookback of at most 375.</p>
             {/if}
@@ -204,7 +256,7 @@
         <div class="body rules">
           <div><h3>Entry and exit</h3><p>The strategy buys on an upward crossover, sells on a downward crossover, and closes any remaining position at the session cutoff.</p></div>
           <div><h3>Hold or skip</h3><p>The strategy holds when there is no crossover that changes its position and skips evaluation when a required candle is missing.</p></div>
-          <div><h3>Required data</h3><p>Consecutive one-minute closes from the INFY snapshot for both lookbacks.</p></div>
+          <div><h3>Required data</h3><p>Consecutive one-minute closes for the selected symbol for both lookbacks.</p></div>
         </div>
       </section>
       <section class="panel" aria-labelledby="strategy-paper">
@@ -241,6 +293,8 @@
   input { width: 100%; min-height: 42px; padding: 6px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: inherit; font: inherit; }
   form { justify-items: start; }
   .lookbacks { width: 100%; }
+  form > label { max-width: 100%; min-width: 0; }
+  form select { max-width: 100%; }
   @media (max-width: 720px) {
     .detail { grid-template-columns: 1fr; }
   }

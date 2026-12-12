@@ -3,7 +3,7 @@
   import CandleChart, { type CandleMarker } from './CandleChart.svelte'
   import EquityChart from './EquityChart.svelte'
   import ReplayPresets from './ReplayPresets.svelte'
-  import { exampleQuery, loadSnapshot, loadWorkspaceExample, replaySelectionIssue, marketDate, marketDateRange, marketDateTime, marketTime, SECONDS_PER_MINUTE, type Candle, type Snapshot, type SnapshotCatalogEntry, type SnapshotState, type WorkspaceExample } from './market-data'
+  import { loadSnapshot, replaySelectionIssue, marketDate, marketDateRange, marketDateTime, marketTime, SECONDS_PER_MINUTE, type Candle, type Snapshot, type SnapshotCatalogEntry, type SnapshotState } from './market-data'
 
   import { costProfileLabel, summarizeReplay, type CostProfile, type ReplayResult, type TradeCounts } from './replay-comparison'
   import { compiledBuildLabel, fetchCompiledBuilds, validateLookbacks, type CompiledBuild } from './replay-settings'
@@ -167,7 +167,6 @@
   let validPeriods = $derived(validateLookbacks(fastPeriod, slowPeriod))
 
   let coverage = $state<SnapshotState>({ kind: 'loading' })
-  let example = $state<WorkspaceExample>()
   let selectedSnapshot = $derived(coverage.kind === 'ready' ? coverage.snapshot : undefined)
   let sessionSnapshots = $state.raw<Snapshot[]>([])
   let firstSession = $state('')
@@ -273,7 +272,6 @@
   let setupSelection = $derived.by(() => {
     if (hasDraftSelection) return { revision: draftRevision, sessionDate: draftDate, endSessionDate: draftEndDate, symbol: draftSymbol }
     if (exactRun) return replay && { revision: replay.revision, sessionDate: replay.sessionDate, endSessionDate: replay.endSessionDate, symbol: replay.symbol }
-    return example
   })
   let compiledBuilds = $state.raw<CompiledBuild[]>()
   let buildIssue = $state('')
@@ -326,8 +324,6 @@
     if (start) search.set('sessionDate', start)
     return `/market-data?${search}`
   })
-
-  let examplePath = $derived(example && `${setupPath}?${exampleQuery(example, setupDraft())}`)
 
   function useDraftPeriods() {
     for (const name of ['fast', 'slow'] as const) {
@@ -735,8 +731,8 @@
   }
 
   $effect(() => {
-    if (mode !== 'setup' || !setupSelection) return
-    const { revision, sessionDate, endSessionDate, symbol } = setupSelection
+    if (mode !== 'setup' || (exactRun && !hasDraftSelection && !replay)) return
+    const { revision, sessionDate, endSessionDate, symbol } = setupSelection ?? {}
     if (!revision || !sessionDate) {
       coverage = { kind: 'unavailable', reason: 'Choose a snapshot revision and session in Market Data.' }
       return
@@ -747,19 +743,9 @@
     return () => controller.abort()
   })
 
-  async function readExample(signal: AbortSignal) {
-    try {
-      const preferred = await loadWorkspaceExample(signal, onSignedOut)
-      if (!signal.aborted) example = preferred
-    } catch {
-      if (!signal.aborted && !hasDraftSelection && !exactRun) coverage = { kind: 'error' }
-    }
-  }
-
   onMount(() => {
     const controller = new AbortController()
     if (mode === 'setup') {
-      void readExample(controller.signal)
       void loadCatalog(controller.signal)
       loadCostProfiles()
       void readCompiledBuilds(controller.signal)
@@ -836,7 +822,7 @@
         <section class="panel" aria-labelledby="replay-settings-title">
           <header class="panel-heading"><h2 id="replay-settings-title">Strategy and parameters</h2></header>
           <div class="setup-content">
-            <p class="muted">Moving-average crossover · {replay?.strategy ?? example?.strategy ?? 'infosys-sma-cross-v1'}</p>
+            <p class="muted">Moving-average crossover · {replay?.strategy ?? 'infosys-sma-cross-v1'}</p>
             {#if !exactRun || replay}{@render setupForm()}{/if}
           </div>
         </section>
@@ -902,9 +888,6 @@
               <p class="muted" role="status">{coverage.kind === 'unavailable' ? coverage.reason : coverage.kind === 'loading' ? 'Checking candle coverage…' : 'Candle coverage is unavailable. Open Market Data to choose a snapshot.'}</p>
             {/if}
             <a class="button secondary" href={coveragePath}>Choose market data</a>
-            {#if examplePath && (setupSelection?.revision !== example?.revision || firstSession !== example?.sessionDate || (lastSession || firstSession) !== (example?.endSessionDate ?? example?.sessionDate))}
-              <a href={examplePath}>Use workspace example</a>
-            {/if}
           </div>
         </section>
         <section class="panel" aria-labelledby="replay-assumptions-title">
@@ -993,8 +976,8 @@
         {:else if busy}
           <p role="status">Loading replay…</p>
         {:else}
-          <p>Configure the workspace example to open its price chart and strategy decisions.</p>
-          <a class="button" href={setupPath}>Configure the workspace example</a>
+          <p>Start a backtest to open its price chart and strategy decisions.</p>
+          <a class="button" href={setupPath}>Set up a backtest</a>
         {/if}
       </div>
     </section>
@@ -1309,7 +1292,11 @@
   }
   .clock strong { color: var(--ink); }
   .stage { position: relative; --plot-height: clamp(320px, 55vh, 620px); }
-  .stage :global(.chart) { height: var(--plot-height); }
+  .stage :global(.chart) {
+    height: var(--plot-height);
+    /* Keep the chart's canvas layers below the replay controls. */
+    isolation: isolate;
+  }
   .stage :global(.plot-message), .stage .empty-plot { min-height: calc(var(--plot-height) + 44px); }
   .empty-plot {
     min-height: 260px;

@@ -1,8 +1,7 @@
 <script lang="ts">
-  import { marketDate, marketDateRange, type SnapshotCatalogEntry, type WorkspaceExample } from './market-data'
+  import { marketDate, type SnapshotCatalogEntry } from './market-data'
 
-  let { example, importedRevision, onOpen, onSignedOut }: {
-    example?: WorkspaceExample
+  let { importedRevision, onOpen, onSignedOut }: {
     importedRevision?: string
     onOpen: (revision: string, sessionDate: string) => void
     onSignedOut: () => void
@@ -62,11 +61,8 @@
   })
 </script>
 
-<section class="panel notice" id="workspace-example" aria-labelledby="snapshot-catalog-title">
-  <h2 id="snapshot-catalog-title">Workspace example</h2>
-  {#if example}
-    <p>Preferred selection · {example.symbol} · {marketDateRange(example.sessionDate, example.endSessionDate)} · {example.strategy}</p>
-  {/if}
+<section class="panel notice" aria-labelledby="snapshot-catalog-title">
+  <h2 id="snapshot-catalog-title">Snapshot catalog</h2>
   {#if failed}
     <p role="alert">The snapshot catalog could not load.</p>
     <button type="button" class="secondary" onclick={() => retry += 1}>Retry catalog</button>

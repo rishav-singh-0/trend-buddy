@@ -23,7 +23,7 @@ Start the app and PostgreSQL 17 with TimescaleDB Community Edition from the repo
 docker compose up -d --build
 ```
 
-The local app opens on [Dashboard](http://127.0.0.1:8080/) with workspace status and the preferred example. The initial example is the one-minute Infosys session from 31 December 2025 when its archive is available. Open [Market Data](http://127.0.0.1:8080/market-data) to inspect or import a snapshot. In a fresh workspace, use [Import candles](#upload-a-candle-snapshot) to open your first snapshot.
+The local app opens on [Dashboard](http://127.0.0.1:8080/) with workspace status and recent backtests. Open [Market Data](http://127.0.0.1:8080/market-data) to inspect a snapshot or [import candles](#upload-a-candle-snapshot).
 
 ### GitHub sign-in
 
@@ -38,12 +38,6 @@ GITHUB_ALLOWED_USER_ID=
 
 With all four settings absent, local Compose opens the workspace directly on the loopback address. A partial configuration prevents startup. In GitHub mode, data requests and commands require a session. App restarts clear sessions.
 
-### Recorded live candles
-
-Open Market Data and select **Play recorded feed** to see a simulated stream with a candle correction, stale state, and a gap. The recording uses a separate candle series in TimescaleDB. Historical snapshot revisions retain their original candles.
-
-After the recording finishes, save its closed candles as an immutable snapshot. The capture is labeled synthetic and opens in Market Data with its own revision and coverage.
-
 ### Upload a candle snapshot
 
 1. Prepare a JSON file with one-minute candles you are authorized to use from a completed regular NSE cash-equity session. Open **Market Data**, then expand **JSON format** under **Import candles** for the file structure.
@@ -54,7 +48,7 @@ An identical import opens the existing revision. A corrected upload is stored as
 
 ### Run a historical backtest
 
-In **Market Data**, open a regular session and choose **Use for backtest**. To use it from Dashboard in future, confirm **Save as workspace example**. The example preference survives a restart.
+In **Market Data**, open a regular session and choose **Use for backtest**.
 
 Choose lookbacks or save a named preset, then step through committed candles or finish the replay. For several sessions, [import a single range revision per equity](backend/README.md#import-multiple-sessions) and choose the start and end sessions in setup. Additional stocks must cover the same selected sessions and share one replay account.
 
@@ -62,7 +56,7 @@ Under **Simulation cost profile**, choose zero costs or save and select a named 
 
 ### Recorded paper trading
 
-Open **Paper** to start the shared synthetic quote recording and add a strategy run. A run joins at the current playback position. The two compiled example strategies share the same cash account and displayed quote liquidity. A market order fills against the available bid or offer and cancels any unmatched shares.
+Open **Paper** to start the shared synthetic quote recording and add a strategy run. A run joins at the current playback position. The two paper strategies share the same cash account and displayed quote liquidity. A market order fills against the available bid or offer and cancels any unmatched shares.
 
 After a gap or restart, reconcile the run and explicitly resume. Use the close review to retain the run's shares with a soft close or sell them through square-off. The recorded workspace uses gross P&L and immediate simulated proceeds. Broker charges, settlement credit and a permitted live NSE provider are pending.
 

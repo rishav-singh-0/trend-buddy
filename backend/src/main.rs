@@ -14,7 +14,6 @@ use tower_http::services::{ServeDir, ServeFile};
 
 mod auth;
 mod compiled_replay;
-mod live_data;
 mod market_data;
 mod paper_matcher;
 mod paper_runs;
@@ -22,11 +21,9 @@ mod replay_engine;
 mod replay_presets;
 mod replay_runs;
 mod snapshot_import;
-mod workspace_example;
 
 fn app(pool: PgPool, auth: auth::Auth) -> Router {
     let api = Router::new()
-        .route("/market-data/infosys", get(snapshot_import::infosys))
         .route(
             "/market-data/snapshots",
             get(snapshot_import::catalog)
@@ -37,16 +34,11 @@ fn app(pool: PgPool, auth: auth::Auth) -> Router {
             "/market-data/snapshots/{revision}",
             get(snapshot_import::get),
         )
-        .route(
-            "/workspace/example",
-            get(workspace_example::get).put(workspace_example::save),
-        )
         .fallback(|| async { StatusCode::NOT_FOUND })
         .with_state(pool.clone())
         .merge(replay_runs::routes(pool.clone()))
         .merge(replay_presets::routes(pool.clone()))
         .merge(paper_runs::routes(pool.clone()))
-        .merge(live_data::routes(pool.clone()))
         .layer(from_fn_with_state(auth.clone(), auth::require_session));
 
     Router::new()
@@ -107,7 +99,6 @@ async fn main() -> Result<()> {
     let listener = TcpListener::bind((bind_host.as_str(), port))
         .await
         .context("Could not bind the HTTP listener")?;
-    eprintln!("Listening on {}", listener.local_addr()?);
     axum::serve(listener, app(pool, auth).layer(Extension(compiled_build))).await?;
     Ok(())
 }

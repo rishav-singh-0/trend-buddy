@@ -10,7 +10,7 @@ Trend Buddy is an open-source tool for traders who write their own strategies. I
 
 Trend Buddy is a private, desktop-first browser app for one configured GitHub user who writes strategies in Rust. The trader can replay one or more strategies against historical NSE cash equities and operate strategies on paper with live candlestick charts. Paper operation requires a suitable market data feed. Show the execution mode on every result.
 
-Trend Buddy defaults to the archived one-minute Infosys session from 31 December 2025 and a saved moving-average backtest. The trader can change the preferred example or its symbol. The example uses the same historical data selection and backtest workflow as any other run. The trader can explain a hold, a skipped evaluation, and a next-open fill, then change a lookback and run it again. The backtest evaluates the crossover at the candle close.
+The trader chooses an NSE candle snapshot and one or more sessions for a backtest. The moving-average strategy evaluates the crossover at each candle close. The trader can inspect holds, skipped evaluations, and next-open fills, then change a lookback and run it again.
 
 Simulated orders follow Zerodha cash-and-carry rules. The trader pays for purchases in full and can hold shares overnight. Zerodha applies intraday brokerage when the trader buys and sells the same shares on the same day. [Zerodha product definitions](https://support.zerodha.com/category/trading-and-markets/charts-and-orders/order/articles/what-does-cnc-mis-and-nrml-mean)
 

@@ -4,13 +4,12 @@
   import Dashboard from './Dashboard.svelte'
   import Strategies from './Strategies.svelte'
   import CandleChart from './CandleChart.svelte'
-  import LiveRecorded from './LiveRecorded.svelte'
   import PaperPanel from './PaperPanel.svelte'
   import ReplayComparison from './ReplayComparison.svelte'
   import ReplayPanel from './ReplayPanel.svelte'
   import SnapshotImport from './SnapshotImport.svelte'
   import SnapshotCatalog from './SnapshotCatalog.svelte'
-  import { loadSnapshot, loadWorkspaceExample, workspaceExamplePath, replaySelectionIssue, marketDate, marketDateRange, marketTime, type Snapshot, type SnapshotState, type WorkspaceExample } from './market-data'
+  import { loadSnapshot, replaySelectionIssue, marketDate, marketTime, type Snapshot, type SnapshotState } from './market-data'
 
   let state = $state<SnapshotState>({ kind: 'loading' })
   type Session = { mode: 'local' | 'github'; user: { login: string } | null }
@@ -58,14 +57,8 @@
     : authError === 'github' ? 'GitHub sign-in could not finish. Try again.' : ''
   let sessionRequest: AbortController | undefined
   let request: AbortController | undefined
-  const requestedRevision = query.get('revision')
-  let example = $state<WorkspaceExample>()
   let importedRevision = $state<string>()
-  let savingExample = $state(false)
-  let exampleError = $state('')
-  let exampleSaved = $state('')
-  let exampleRequest: AbortController | undefined
-  let activeRevision = $state(requestedRevision ?? undefined)
+  let activeRevision = $state(query.get('revision') || undefined)
   let activeSessionDate = $state(query.get('sessionDate') || undefined)
   const price = new Intl.NumberFormat('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
   const quantity = new Intl.NumberFormat('en-IN')
@@ -85,7 +78,7 @@
       const current = await readSession(signal)
       if (signal.aborted) return
       session = current
-      if (marketDataPage && (current.mode === 'local' || current.user)) void refresh()
+      if (marketDataPage && activeRevision && (current.mode === 'local' || current.user)) void refresh()
     } catch {
       if (!signal.aborted) sessionError = true
     }
@@ -94,7 +87,6 @@
   function expireSession() {
     if (session?.mode !== 'github') return
     request?.abort()
-    exampleRequest?.abort()
     session = { mode: 'github', user: null }
     state = { kind: 'loading' }
   }
@@ -124,18 +116,15 @@
   }
 
   async function refresh() {
+    const revision = activeRevision
+    if (!revision) return
     request?.abort()
     request = new AbortController()
     const { signal } = request
     state = { kind: 'loading' }
 
     try {
-      const preferred = await loadWorkspaceExample(signal, expireSession)
-      if (signal.aborted) return
-      example = preferred
-      const revision = activeRevision ?? preferred.revision
-      const date = activeSessionDate ?? (revision === preferred.revision ? preferred.sessionDate : undefined)
-      const result = await loadSnapshot(signal, revision, date)
+      const result = await loadSnapshot(signal, revision, activeSessionDate)
       if (signal.aborted) return
       if (result.kind === 'signed-out') {
         expireSession()
@@ -158,20 +147,16 @@
     return `/backtests/setup?${search}`
   }
 
-  function openSelection(revision?: string, sessionDate?: string) {
-    exampleError = ''
-    exampleSaved = ''
+  function openSelection(revision: string, sessionDate: string) {
     activeRevision = revision
     activeSessionDate = sessionDate
     const url = new URL(window.location.href)
-    if (activeSessionDate) url.searchParams.set('sessionDate', activeSessionDate)
-    else url.searchParams.delete('sessionDate')
-    if (activeRevision) url.searchParams.set('revision', activeRevision)
-    else url.searchParams.delete('revision')
+    url.searchParams.set('sessionDate', sessionDate)
+    url.searchParams.set('revision', revision)
     window.history.replaceState(null, '', url)
   }
 
-  async function reviewSnapshot(revision?: string, sessionDate?: string) {
+  async function reviewSnapshot(revision: string, sessionDate: string) {
     openSelection(revision, sessionDate)
     await refresh()
     if (activeRevision !== revision || activeSessionDate !== sessionDate) return
@@ -186,41 +171,6 @@
     state = { kind: 'ready', snapshot }
   }
 
-  async function saveExample(event: SubmitEvent, snapshot: Snapshot) {
-    event.preventDefault()
-    if (savingExample || (!snapshot.range && replaySelectionIssue(snapshot))) return
-    const form = new FormData(event.currentTarget as HTMLFormElement)
-    const strategy = form.get('strategy')
-    const { symbol, revision, sessionDate } = snapshot
-    const endSessionDate = form.get('endSessionDate') || undefined
-    exampleError = ''
-    exampleSaved = ''
-    savingExample = true
-    exampleRequest = new AbortController()
-    const { signal } = exampleRequest
-    try {
-      const response = await fetch(workspaceExamplePath, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ strategy, symbol, revision, sessionDate, endSessionDate }),
-        signal,
-      })
-      if (response.status === 401) {
-        expireSession()
-        return
-      }
-      const result = await response.json()
-      if (signal.aborted) return
-      if (!response.ok) throw new Error(result.error)
-      example = result
-      exampleSaved = `${symbol} · ${marketDateRange(result.sessionDate, result.endSessionDate)} is now the workspace example.`
-    } catch (error) {
-      if (!signal.aborted) exampleError = error instanceof Error ? error.message : 'The example could not be saved.'
-    } finally {
-      if (!signal.aborted) savingExample = false
-    }
-  }
-
   onMount(() => {
     void initialize()
     const restoreSignIn = () => { signingIn = false }
@@ -229,7 +179,6 @@
       window.removeEventListener('pageshow', restoreSignIn)
       sessionRequest?.abort()
       request?.abort()
-      exampleRequest?.abort()
     }
   })
 </script>
@@ -328,7 +277,7 @@
     {:else if !marketDataPage}
       <p class="panel notice">Open an available page from the workspace navigation.</p>
     {:else}
-      <SnapshotCatalog {example} {importedRevision} onOpen={reviewSnapshot} onSignedOut={expireSession} />
+      <SnapshotCatalog {importedRevision} onOpen={reviewSnapshot} onSignedOut={expireSession} />
       <SnapshotImport onImported={openImported} onSessionExpired={expireSession} />
       <details class="panel notice">
         <summary>Open a snapshot by revision</summary>
@@ -340,11 +289,11 @@
           <button type="submit" class="secondary">Open snapshot</button>
         </form>
       </details>
-      {#if state.kind === 'loading' || state.kind === 'signed-out'}
+      {#if activeRevision && (state.kind === 'loading' || state.kind === 'signed-out')}
         <section class="panel notice" aria-label="Market data snapshot">
           <p role="status">Loading the snapshot…</p>
         </section>
-      {:else if state.kind === 'unavailable' || state.kind === 'error'}
+      {:else if activeRevision && (state.kind === 'unavailable' || state.kind === 'error')}
         <section class="panel notice" aria-labelledby="snapshot-status">
           <div role={state.kind === 'error' ? 'alert' : 'status'}>
             <h2 id="snapshot-status" tabindex="-1">{state.kind === 'error' ? 'Snapshot could not load' : 'Snapshot unavailable'}</h2>
@@ -352,7 +301,7 @@
           </div>
           <button type="button" onclick={refresh}>Retry</button>
         </section>
-      {:else}
+      {:else if state.kind === 'ready'}
         {@const snapshot = state.snapshot}
         {@const candles = snapshot.candles}
         {@const first = candles[0]}
@@ -413,38 +362,6 @@
               <p class:warning={missing > 0}>{quantity.format(missing)} missing candles</p>
             {/if}
           </div>
-          {#if snapshot.range || !replaySelectionIssue(snapshot)}
-            {@const matchingStart = example?.symbol === snapshot.symbol && example.revision === snapshot.revision && example.sessionDate === snapshot.sessionDate}
-            {#if snapshot.range || !matchingStart}
-              <form class="coverage example-confirmation" onsubmit={(event) => saveExample(event, snapshot)}>
-                <label>Strategy version
-                  <select name="strategy">
-                    <option value="infosys-sma-cross-v1">Moving-average crossover · infosys-sma-cross-v1</option>
-                  </select>
-                </label>
-                {#if snapshot.range}
-                  <p>First session · {marketDate(snapshot.sessionDate)}</p>
-                  {#key `${snapshot.revision}:${snapshot.sessionDate}`}
-                    <label>Last session
-                      <select name="endSessionDate" value={matchingStart ? example?.endSessionDate ?? '' : ''}>
-                        <option value="">{marketDate(snapshot.sessionDate)}</option>
-                        {#each snapshot.range.days.filter((day) => day.startsAt && day.sessionDate > snapshot.sessionDate) as day (day.sessionDate)}
-                          <option value={day.sessionDate}>{marketDate(day.sessionDate)}</option>
-                        {/each}
-                      </select>
-                    </label>
-                  {/key}
-                {/if}
-                <button type="submit" disabled={savingExample}>
-                  {savingExample ? 'Saving example…' : 'Save as workspace example'}
-                </button>
-              </form>
-            {/if}
-            {#if exampleSaved || (matchingStart && !snapshot.range)}
-              <p class="coverage" role="status">{exampleSaved || 'This session is the workspace example.'}</p>
-            {/if}
-            {#if exampleError}<p class="coverage warning" role="alert">{exampleError}</p>{/if}
-          {/if}
         </section>
 
         <section class="panel" aria-labelledby="price-title">
@@ -484,10 +401,6 @@
           {/if}
         </section>
       {/if}
-      {#if activeRevision}
-        <button class="secondary" type="button" onclick={() => reviewSnapshot()}>Open the workspace example</button>
-      {/if}
-      <LiveRecorded onSessionExpired={expireSession} onStreamError={checkSession} />
     {/if}
     {#if replayPage && session}
       <footer class="replay-footer">
@@ -501,9 +414,3 @@
   </main>
 </div>
 {/if}
-
-<style>
-  .example-confirmation { display: flex; align-items: end; flex-wrap: wrap; gap: 12px; padding-block: 12px; }
-  .example-confirmation label { display: grid; gap: 4px; max-width: 100%; }
-  .example-confirmation select { font: inherit; min-height: 42px; max-width: 100%; }
-</style>

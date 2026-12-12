@@ -20,7 +20,13 @@ A named, reusable set of parameter values for one **strategy version**.
 One execution of a **strategy version**, with its own history and performance record.
 
 **Backtest**:
-A replay of historical market data that simulates execution for one or more **strategy runs** under recorded fill assumptions.
+A simulation of one or more **strategy runs** over historical market data under recorded fill assumptions. A trader can inspect it through **interactive replay** or launch a **strategy backtest**.
+
+**Interactive replay**:
+A **backtest** the trader can advance through historical market time and inspect at the **replay cursor**.
+
+**Strategy backtest**:
+A **backtest** that runs a selected **strategy version** across a **stock pool** for a chosen historical period and presents the completed result. Orders across the pool draw on one starting cash balance.
 
 **Candle series**:
 The candles for one instrument from a given data source at a given interval and adjustment policy.

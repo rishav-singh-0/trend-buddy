@@ -5,9 +5,9 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
 
-use crate::market_data::infosys_bounds;
 use crate::replay_engine::ReplayConfig;
 use crate::replay_runs::STRATEGY;
+use crate::snapshot_import::REGULAR_MINUTES;
 
 const DEFAULT_NAME: &str = "Defaults";
 
@@ -76,13 +76,12 @@ async fn create(
         return Err(duplicate());
     }
 
-    let (start, end) = infosys_bounds();
     let config = ReplayConfig {
         fast_period: usize::try_from(preset.fast_period).unwrap_or_default(),
         slow_period: usize::try_from(preset.slow_period).unwrap_or_default(),
     };
     config
-        .validate((end - start).num_minutes() as usize)
+        .validate(REGULAR_MINUTES)
         .map_err(|_| {
             error(
                 StatusCode::BAD_REQUEST,
