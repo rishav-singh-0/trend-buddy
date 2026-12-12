@@ -1,12 +1,17 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { marketDate, marketTime } from './market-data'
+  import { marketDate } from './market-data'
   import { summarizeReplay, type ReplayResult, type ReplaySummary } from './replay-comparison'
 
   let { onSignedOut, strategy }: { onSignedOut?: () => void; strategy?: string } = $props()
 
   const lifecycle = new AbortController()
   const money = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', signDisplay: 'exceptZero' })
+  const sessionBounds = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    day: 'numeric', month: 'short', year: 'numeric',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  })
   const statusLabels = { ready: 'Ready', running: 'In progress', completed: 'Completed' }
 
   let runs = $state.raw<ReplaySummary[]>([])
@@ -57,6 +62,33 @@
   })
 </script>
 
+{#snippet candleSeries(run: ReplaySummary)}
+  {@const instrument = [run.symbol, run.venue].filter(Boolean).join(' · ')}
+  {@const adjustment = run.adjustmentPolicy === 'archive-adjustment-unknown' ? 'Archive adjustment unknown' : run.adjustmentPolicy}
+  {@const series = [run.source, run.interval, adjustment].filter(Boolean).join(' · ')}
+  <div>{instrument || 'Unknown stock'}</div>
+  <div class="muted">{series || 'Series details unavailable'}</div>
+{/snippet}
+
+{#snippet bounds(run: ReplaySummary)}
+  {#if run.startTime && run.endTime}
+    {sessionBounds.formatRange(Date.parse(run.startTime), Date.parse(run.endTime))} IST
+  {:else}
+    {marketDate(run.sessionDate)}
+  {/if}
+{/snippet}
+
+{#snippet revision(run: ReplaySummary, label = '')}
+  {#if run.revision}
+    <details class="revision">
+      <summary>{label}<code>{run.revision.slice(0, 12)}</code></summary>
+      <code>{run.revision}</code>
+    </details>
+  {:else}
+    {label}Unavailable
+  {/if}
+{/snippet}
+
 {#if !strategy}
   <header class="page-header">
     <h1>Backtests</h1>
@@ -92,11 +124,13 @@
         <li>
           <div>
             <h3>Backtest #{run.id}</h3>
-            <p class="muted">{run.symbol ?? 'Unknown stock'} · {marketDate(run.sessionDate)} · {run.resumeIssue ? 'Resume blocked' : statusLabels[run.status]}
+            {@render candleSeries(run)}
+            <p class="muted">{@render bounds(run)} · {run.resumeIssue ? 'Resume blocked' : statusLabels[run.status]}
               {#if typeof netResults[run.id] === 'number'}
                 · <span class:gain={netResults[run.id]! > 0} class:loss={netResults[run.id]! < 0}>{money.format(netResults[run.id]! / 100)} net</span>
               {/if}
             </p>
+            {@render revision(run, 'Snapshot revision ')}
           </div>
           <a class="text-action" href={`/replay?run=${run.id}`}>{run.status === 'completed' ? 'Open result' : 'Open replay'}</a>
         </li>
@@ -110,7 +144,7 @@
           <tr>
             <th scope="col">Backtest</th>
             <th scope="col">Version</th>
-            <th scope="col">Stock pool</th>
+            <th scope="col">Candle series</th>
             <th scope="col">Session</th>
             <th scope="col">Snapshot revision</th>
             <th scope="col">Status</th>
@@ -124,19 +158,9 @@
             <tr>
               <th scope="row">Backtest #{run.id}</th>
               <td>{run.strategy}</td>
-              <td>{run.symbol ?? 'Unavailable'}</td>
-              <td>
-                {marketDate(run.sessionDate)}
-                {#if run.startTime && run.endTime}
-                  <br />{marketTime(Date.parse(run.startTime) / 1000)}–{marketTime(Date.parse(run.endTime) / 1000)} IST
-                {/if}
-              </td>
-              <td>
-                {#if run.revision}<code title={run.revision}>{run.revision.slice(0, 12)}</code>
-                {:else}Unavailable{/if}
-                {#if run.source}<br />{run.source}{/if}
-                {#if run.interval || run.adjustmentPolicy}<br />{[run.interval, run.adjustmentPolicy].filter(Boolean).join(' · ')}{/if}
-              </td>
+              <td>{@render candleSeries(run)}</td>
+              <td>{@render bounds(run)}</td>
+              <td>{@render revision(run)}</td>
               <td>{run.resumeIssue ? 'Resume blocked' : statusLabels[run.status]}</td>
               <td class="value" class:gain={typeof pnl === 'number' && pnl > 0} class:loss={typeof pnl === 'number' && pnl < 0}>
                 {#if typeof pnl === 'number'}{money.format(pnl / 100)}
@@ -173,6 +197,7 @@
   .loss { color: var(--down, #c83b4b); }
   .text-action { display: inline-flex; align-items: center; min-height: 42px; font-weight: 650; white-space: nowrap; }
   .run-list { list-style: none; padding: 0; margin: 0; }
+  .revision > code { display: block; overflow-wrap: anywhere; }
   li { padding: 7px 16px; border-bottom: 1px solid var(--grid); }
   li:last-child { border-bottom: 0; }
 </style>
