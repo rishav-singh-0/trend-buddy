@@ -10,11 +10,17 @@
     slowPeriod,
     onSelect,
     onSignedOut,
+    initialPresets,
+    initialPreset,
+    showVersion = true,
   }: {
     fastPeriod?: number
     slowPeriod?: number
     onSelect: (preset: Lookbacks) => void
     onSignedOut?: () => void
+    initialPresets?: Presets
+    initialPreset?: string
+    showVersion?: boolean
   } = $props()
 
   const endpoint = '/api/strategies/sma/presets'
@@ -45,8 +51,7 @@
       const response = await fetch(endpoint, { signal })
       if (!response.ok) throw new Error(await handleError(response, 'Could not load presets'))
       const result: Presets = await response.json()
-      strategy = result.strategy
-      presets = result.presets
+      if (!signal.aborted) setPresets(result)
     } catch (failure) {
       if (!signal.aborted) error = failure instanceof Error ? failure.message : 'Could not load presets'
     } finally {
@@ -54,7 +59,18 @@
     }
   }
 
+  function setPresets(result: Presets) {
+    strategy = result.strategy
+    presets = result.presets
+    if (initialPreset) usePreset(initialPreset)
+  }
+
   onMount(() => {
+    if (initialPresets) {
+      setPresets(initialPresets)
+      loading = false
+      return
+    }
     const request = new AbortController()
     void load(request.signal)
     return () => request.abort()
@@ -112,12 +128,14 @@
     <p role="status">Loading strategy presets…</p>
   {:else if strategy}
     <div class="fields">
-      <label>
-        Compiled strategy version
-        <select value={strategy}>
-          <option value={strategy}>SMA crossover · {strategy}</option>
-        </select>
-      </label>
+      {#if showVersion}
+        <label>
+          Compiled strategy version
+          <select value={strategy}>
+            <option value={strategy}>SMA crossover · {strategy}</option>
+          </select>
+        </label>
+      {/if}
       <label>
         Preset
         <select value={active?.name ?? ''} onchange={(event) => usePreset(event.currentTarget.value)}>
@@ -151,7 +169,7 @@
   .fields, .actions { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; }
   select, input {
     width: 100%;
-    min-height: 38px;
+    min-height: 42px;
     padding: 6px 9px;
     border: 1px solid var(--line);
     border-radius: 6px;

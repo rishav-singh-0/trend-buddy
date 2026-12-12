@@ -8,10 +8,11 @@
   const money = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' })
   const percent = new Intl.NumberFormat('en-IN', { style: 'percent', maximumFractionDigits: 2 })
   const expiredSession = new Error('Your sign-in expired.')
+  const params = new URLSearchParams(location.search)
 
   let runs = $state.raw<ReplaySummary[]>([])
-  let firstId = $state<number>()
-  let secondId = $state<number>()
+  let firstId = $state<number | undefined>(requestedId('first'))
+  let secondId = $state<number | undefined>(requestedId('second'))
   let results = $state.raw<{ run: ReplayResult; metrics: ReturnType<typeof summarizeReplay> }[]>([])
   let pending = $state<'history' | 'results'>('history')
   let busy = $state(true)
@@ -19,8 +20,15 @@
   let request: AbortController | undefined
 
   let canCompare = $derived(firstId !== undefined && secondId !== undefined && firstId !== secondId)
-  let rows = $derived([
-    { label: 'Strategy', values: results.map(({ run }) => run.strategy) },
+  let scopeDifference = $derived(results.length === 2
+    ? [
+        results[0].run.sessionDate !== results[1].run.sessionDate ? 'sample dates' : '',
+        results[0].run.initialCashPaise !== results[1].run.initialCashPaise ? 'starting cash' : '',
+      ].filter(Boolean).join(' and ')
+    : '')
+  let settings = $derived([
+    { label: 'Strategy version', values: results.map(({ run }) => run.strategy) },
+    { label: 'Stock pool', values: results.map(({ run }) => run.strategy === 'infosys-sma-cross-v1' ? 'INFY' : 'Unavailable') },
     { label: 'Snapshot revision', values: results.map(({ run }) => run.revision) },
     { label: 'Market session', values: results.map(({ run }) => marketDate(run.sessionDate)) },
     { label: 'Fast average', values: results.map(({ run }) => `${run.config.fastPeriod} candles`) },
@@ -28,6 +36,8 @@
     { label: 'Starting cash', values: results.map(({ run }) => inr(run.initialCashPaise)) },
     { label: 'Charge per fill', values: results.map(({ run }) => inr(run.chargePaise)) },
     { label: 'Slippage per fill', values: results.map(({ run }) => inr(run.slippagePaise)) },
+  ])
+  let outcomes = $derived([
     { label: 'Buy fills', values: results.map(({ metrics }) => metrics.buyFills) },
     { label: 'Sell fills', values: results.map(({ metrics }) => metrics.sellFills) },
     { label: 'Total simulated charges', values: results.map(({ metrics }) => inr(metrics.chargesPaise)) },
@@ -43,6 +53,11 @@
     { label: 'Wins, strategy exits', values: results.map(({ metrics }) => wins(metrics.trades?.strategy)) },
     { label: 'Wins, including forced exits', values: results.map(({ metrics }) => wins(metrics.trades?.all)) },
   ])
+
+  function requestedId(key: string) {
+    const id = Number(params.get(key))
+    return Number.isSafeInteger(id) && id > 0 ? id : undefined
+  }
 
   function inr(paise: number | undefined) {
     return paise === undefined ? 'Unavailable' : money.format(paise / 100)
@@ -104,9 +119,10 @@
   }
 
   function compare() {
-    if (!canCompare) return
+    if (firstId === undefined || secondId === undefined || firstId === secondId) return
+    const ids = [firstId, secondId]
     return load('results', async (signal) => {
-      const pair = await Promise.all([firstId, secondId].map((id) =>
+      const pair = await Promise.all(ids.map((id) =>
         read<ReplayResult>(`/api/replays/${id}`, signal)))
       if (signal.aborted) return
       results = pair.map((run) => ({ run, metrics: summarizeReplay(run) }))
@@ -119,21 +135,32 @@
   }
 
   onMount(() => {
-    void loadHistory()
-    return () => request?.abort()
+    let mounted = true
+    void loadHistory().then(() => {
+      if (mounted && !failure && canCompare) void compare()
+    })
+    return () => {
+      mounted = false
+      request?.abort()
+    }
   })
 </script>
 
+<header class="page-header">
+  <a class="text-action" href="/backtests">Backtests</a>
+  <h1>Compare backtests</h1>
+</header>
+
 <section class="panel" aria-labelledby="compare-title">
   <header class="panel-heading">
-    <h1 id="compare-title">Compare saved replays</h1>
+    <h2 id="compare-title">Saved runs</h2>
     <button type="button" class="secondary" disabled={busy} onclick={loadHistory}>Refresh saved runs</button>
   </header>
 
   <div class="comparison">
     {#if runs.length >= 2}
       <form onsubmit={(event) => { event.preventDefault(); void compare() }}>
-        <label>First replay
+        <label>First backtest
           <select bind:value={firstId} disabled={busy} onchange={clearResults}>
             <option value={undefined}>Choose a replay</option>
             {#each runs as run (run.id)}
@@ -141,7 +168,7 @@
             {/each}
           </select>
         </label>
-        <label>Second replay
+        <label>Second backtest
           <select bind:value={secondId} disabled={busy} onchange={clearResults}>
             <option value={undefined}>Choose a replay</option>
             {#each runs as run (run.id)}
@@ -152,11 +179,11 @@
         <button type="submit" disabled={!canCompare || busy}>Compare runs</button>
       </form>
     {:else if !busy && !failure}
-      <p>Complete at least two replays to compare their results.</p>
+      <p>Complete at least two backtests to compare their results.</p>
     {/if}
 
     {#if busy}
-      <p class="muted" role="status">{pending === 'history' ? 'Loading saved replays…' : 'Loading comparison…'}</p>
+      <p class="muted" role="status">{pending === 'history' ? 'Loading saved backtests…' : 'Loading comparison…'}</p>
     {:else if failure}
       <div class="failure">
         <p class="warning" role="alert">{failure}</p>
@@ -165,18 +192,33 @@
     {/if}
 
     {#if results.length}
-      <p class="muted" role="status">Comparison loaded for runs #{results[0].run.id} and #{results[1].run.id}.</p>
-      <table aria-label="Saved replay settings and results">
+      {#if scopeDifference}
+        <p class="scope warning" role="status">The runs use different {scopeDifference}. Consider these differences when interpreting the results.</p>
+      {:else}
+        <p class="scope muted" role="status">These runs use the same sample date and starting cash.</p>
+      {/if}
+      <table aria-label="Saved backtest settings and results">
         <thead>
           <tr>
             <th scope="col">Metric</th>
             {#each results as { run } (run.id)}
-              <th scope="col"><a href={`/replay?run=${run.id}`}>Run #{run.id}</a></th>
+              <th scope="col"><a class="text-action" href={`/replay?run=${run.id}`}>Run #{run.id}</a></th>
             {/each}
           </tr>
         </thead>
-        <tbody>
-          {#each rows as row (row.label)}
+        <tbody aria-label="Settings">
+          <tr class="section-label"><th scope="rowgroup" colspan="3">Settings</th></tr>
+          {#each settings as row (row.label)}
+            <tr class:changed={row.values[0] !== row.values[1]}>
+              <th scope="row">{row.label}{#if row.values[0] !== row.values[1]}<small>Changed</small>{/if}</th>
+              <td>{row.values[0]}</td>
+              <td>{row.values[1]}</td>
+            </tr>
+          {/each}
+        </tbody>
+        <tbody aria-label="Results">
+          <tr class="section-label"><th scope="rowgroup" colspan="3">Results</th></tr>
+          {#each outcomes as row (row.label)}
             <tr>
               <th scope="row">{row.label}</th>
               <td>{row.values[0]}</td>
@@ -186,12 +228,13 @@
         </tbody>
       </table>
       <p class="muted">Buy-and-hold uses the same starting cash. It buys whole shares at the first available open, keeps leftover cash and sells at the last available close. Drawdown uses starting equity and available candle closes.</p>
-      <p class="muted">The Infosys replay uses zero charges and zero slippage, so gross and net P&amp;L are equal. Benchmark and win counts use this replay model.</p>
     {/if}
   </div>
 </section>
 
 <style>
+  .page-header { display: grid; justify-items: start; }
+  .text-action { display: inline-flex; align-items: center; min-height: 42px; font-weight: 650; }
   .comparison { display: grid; gap: 12px; padding: 12px 16px 16px; }
   form, .failure { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; }
   label { display: grid; flex: 1 1 13rem; min-width: 0; gap: 4px; color: var(--quiet); font-size: 13px; }
@@ -207,6 +250,10 @@
   }
   table { width: 100%; border-collapse: collapse; table-layout: fixed; }
   th, td { padding: 7px 8px; text-align: start; border-bottom: 1px solid var(--grid); overflow-wrap: anywhere; }
-  thead th { background: var(--shelf); }
+  thead th, .section-label > th { background: var(--shelf); }
   tbody th { font-weight: 550; }
+  .section-label > th { font-weight: 650; }
+  .changed > * { background: var(--active); }
+  .changed small { display: block; color: var(--quiet); font-weight: 500; }
+  .scope { padding: 8px 12px; background: var(--shelf); border: 1px solid var(--grid); border-radius: 8px; }
 </style>
