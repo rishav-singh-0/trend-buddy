@@ -36,6 +36,11 @@ use nautilus_trading::{
 };
 use serde::{Deserialize, Serialize};
 
+#[path = "replay_zerodha.rs"]
+mod replay_zerodha;
+pub use replay_zerodha::ReplayChargeBreakdown;
+use replay_zerodha::{ZerodhaLedger, ZerodhaQuote};
+
 pub const INITIAL_CASH_PAISE: u64 = 1_000_000;
 const MINUTE: i64 = 60;
 const MAX_SESSION_MINUTES: usize = 375;
@@ -45,6 +50,22 @@ const MAX_SESSION_MINUTES: usize = 375;
 pub struct ReplayCosts {
     pub charge_paise: u64,
     pub slippage_paise: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker: Option<ReplayBroker>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ReplayBroker {
+    Custom {
+        buy_charge_paise: u64,
+        sell_charge_paise: u64,
+    },
+    ZerodhaNseCashV1,
 }
 
 impl ReplayCosts {
@@ -53,7 +74,39 @@ impl ReplayCosts {
             self.charge_paise <= INITIAL_CASH_PAISE && self.slippage_paise <= INITIAL_CASH_PAISE,
             "Each cost must be between 0 and {INITIAL_CASH_PAISE} paise"
         );
+        ensure!(
+            self.broker.is_none() || self.charge_paise == 0,
+            "A broker tariff cannot be combined with the legacy fixed charge"
+        );
+        if let Some(ReplayBroker::Custom {
+            buy_charge_paise,
+            sell_charge_paise,
+        }) = self.broker
+        {
+            ensure!(
+                buy_charge_paise <= INITIAL_CASH_PAISE && sell_charge_paise <= INITIAL_CASH_PAISE,
+                "Each cost must be between 0 and {INITIAL_CASH_PAISE} paise"
+            );
+        }
         Ok(())
+    }
+
+    fn fixed_charge(self, side: ReplaySide) -> u64 {
+        match (self.broker, side) {
+            (
+                Some(ReplayBroker::Custom {
+                    buy_charge_paise, ..
+                }),
+                ReplaySide::Buy,
+            ) => buy_charge_paise,
+            (
+                Some(ReplayBroker::Custom {
+                    sell_charge_paise, ..
+                }),
+                ReplaySide::Sell,
+            ) => sell_charge_paise,
+            _ => self.charge_paise,
+        }
     }
 
     fn bid_ask(self, reference: u64) -> anyhow::Result<(u64, u64)> {
@@ -65,7 +118,7 @@ impl ReplayCosts {
             "Slippage leaves a nonpositive simulated sell price"
         );
         ensure!(
-            bid >= self.charge_paise,
+            bid >= self.fixed_charge(ReplaySide::Sell),
             "The fixed charge exceeds simulated sale proceeds"
         );
         let ask = reference
@@ -203,7 +256,9 @@ pub enum ReplayEvent {
         side: ReplaySide,
         shares: u64,
         price_paise: u64,
-        charges_paise: u64,
+        charges_paise: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        charge_breakdown: Option<ReplayChargeBreakdown>,
         slippage_paise: u64,
         /// Candle start. A cutoff fill can refer to an earlier candle across a missing interval.
         execution_candle_time: i64,
@@ -515,6 +570,7 @@ fn run_inputs(
             ..Default::default()
         }),
         config,
+        session_starts: sessions.iter().map(|session| session.start).collect(),
         end_time,
         next_session,
         previous_session_close,
@@ -552,6 +608,14 @@ fn run_inputs(
         "Replay ended with unsettled shares"
     );
     if costs != ReplayCosts::default() {
+        let native_cash_paise = if costs.broker.is_some() {
+            trace
+                .cash_paise
+                .checked_add_signed(trace.charges_paise)
+                .context("Native cash reconciliation overflowed")?
+        } else {
+            trace.cash_paise
+        };
         let balance = engine
             .kernel()
             .cache
@@ -559,7 +623,7 @@ fn run_inputs(
             .account_for_venue(&venue)
             .and_then(|account| account.balance_total(Some(Currency::INR())));
         ensure!(
-            balance == Some(inr(trace.cash_paise)),
+            balance == Some(inr(native_cash_paise)),
             "Native cash balance differs from recorded replay cash"
         );
     }
@@ -625,7 +689,9 @@ struct Trace {
     cash_paise: u64,
     reserved_paise: u64,
     shares: BTreeMap<InstrumentId, u64>,
-    in_flight: Option<Execution>,
+    in_flight: Option<(Execution, QuotedCharges)>,
+    zerodha: ZerodhaLedger,
+    charges_paise: i64,
     events: BTreeMap<i64, FrameTrace>,
     error: Option<String>,
     cutoff_seen: BTreeSet<InstrumentId>,
@@ -638,6 +704,8 @@ impl Default for Trace {
             reserved_paise: 0,
             shares: BTreeMap::new(),
             in_flight: None,
+            zerodha: ZerodhaLedger::default(),
+            charges_paise: 0,
             events: BTreeMap::new(),
             error: None,
             cutoff_seen: BTreeSet::new(),
@@ -694,9 +762,16 @@ struct Execution {
 }
 
 #[derive(Debug)]
+struct QuotedCharges {
+    total_paise: i64,
+    zerodha: Option<ZerodhaQuote>,
+}
+
+#[derive(Debug)]
 struct ReplayStrategy {
     core: StrategyCore,
     config: ReplayConfig,
+    session_starts: Vec<i64>,
     end_time: i64,
     next_session: BTreeMap<i64, i64>,
     previous_session_close: BTreeMap<i64, i64>,
@@ -842,7 +917,14 @@ impl DataActor for ReplayStrategy {
                 cutoff: false,
             }
         };
-        self.submit_checked(execution)
+        let result = self.submit_checked(execution);
+        if let Err(error) = &result {
+            self.trace
+                .borrow_mut()
+                .error
+                .get_or_insert_with(|| error.to_string());
+        }
+        result
     }
 }
 
@@ -933,22 +1015,35 @@ impl ReplayStrategy {
             },
         );
         let overnight_open = self.next_session.get(&time).copied();
+        let due_time = overnight_open.unwrap_or(time);
+        let reserved_paise = if side == ReplaySide::Buy {
+            let estimated_price = close + self.costs.slippage_paise;
+            let charges = quote_charges(
+                self.costs,
+                &self.session_starts,
+                &trace,
+                instrument,
+                side,
+                due_time,
+                estimated_price,
+            )?;
+            // Rebuying a previously sold share can release provisional delivery charges.
+            u64::try_from((i64::try_from(estimated_price)? + charges.total_paise).max(0))?
+        } else {
+            0
+        };
         let intent = Intent {
             id: order_id(self.stock_pool, instrument, "SMA", time),
             side,
-            due_time: overnight_open.unwrap_or(time),
+            due_time,
             overnight: overnight_open.is_some(),
-            reserved_paise: if side == ReplaySide::Buy {
-                close + self.costs.slippage_paise + self.costs.charge_paise
-            } else {
-                0
-            },
+            reserved_paise,
         };
         let status = if time == self.end_time {
             IntentStatus::CanceledAtCutoff
         } else if !intent.overnight && !stock.opens.contains(&time) {
             IntentStatus::MissingOpen
-        } else if intent.reserved_paise > trace.cash_paise - trace.reserved_paise {
+        } else if intent.reserved_paise > trace.cash_paise.saturating_sub(trace.reserved_paise) {
             IntentStatus::InsufficientCash
         } else {
             trace.reserved_paise += intent.reserved_paise;
@@ -985,26 +1080,31 @@ impl ReplayStrategy {
             "Only one market order can be active"
         );
         trace.reserved_paise -= execution.intent.reserved_paise;
-        if execution.intent.side == ReplaySide::Buy {
+        let side = execution.intent.side;
+        ensure!(
+            trace.shares(instrument) == u64::from(side == ReplaySide::Sell),
+            "Strategy holdings do not match the requested order side"
+        );
+        let charges = quote_charges(
+            self.costs,
+            &self.session_starts,
+            &trace,
+            instrument,
+            side,
+            execution.time,
+            execution.price_paise,
+        )?;
+        if settlement_cash(&trace, side, execution.price_paise, charges.total_paise)?.is_none() {
             ensure!(
-                trace.shares(instrument) == 0,
-                "Strategy already owns a share"
+                side == ReplaySide::Buy,
+                "Sale charges exceed available replay cash"
             );
-            if execution.price_paise + self.costs.charge_paise
-                > trace.cash_paise - trace.reserved_paise
-            {
-                trace.record(
-                    instrument,
-                    execution.frame_time,
-                    execution.intent.event(IntentStatus::InsufficientCash),
-                );
-                return Ok(());
-            }
-        } else {
-            ensure!(
-                trace.shares(instrument) == 1,
-                "Strategy does not own the share it would sell"
+            trace.record(
+                instrument,
+                execution.frame_time,
+                execution.intent.event(IntentStatus::InsufficientCash),
             );
+            return Ok(());
         }
 
         let order = self.order().market(
@@ -1029,14 +1129,14 @@ impl ReplayStrategy {
             execution.frame_time,
             execution.intent.event(status),
         );
-        trace.in_flight = Some(execution);
+        trace.in_flight = Some((execution, charges));
         drop(trace);
         self.submit_order(order, None, None, None)
     }
 
     fn record_fill(&self, fill: &OrderFilled) -> anyhow::Result<()> {
         let mut trace = self.trace.borrow_mut();
-        let execution = trace.in_flight.take().context("Unexpected native fill")?;
+        let (execution, charges) = trace.in_flight.take().context("Unexpected native fill")?;
         let (time, price_paise) = (
             epoch_seconds(fill.ts_event.as_u64()),
             price_paise(fill.last_px)?,
@@ -1051,22 +1151,23 @@ impl ReplayStrategy {
                 && fill.commission == Some(self.commission),
             "Native fill did not match the authorized timing, price, side, size or commission"
         );
-        match execution.intent.side {
-            ReplaySide::Buy => {
-                trace.cash_paise = trace
-                    .cash_paise
-                    .checked_sub(price_paise + self.costs.charge_paise)
-                    .context("Buy exceeded available cash")?;
-                trace.shares.insert(execution.instrument, 1);
-            }
-            ReplaySide::Sell => {
-                trace.cash_paise = trace
-                    .cash_paise
-                    .checked_add(price_paise - self.costs.charge_paise)
-                    .context("Sale overflowed cash")?;
-                trace.shares.insert(execution.instrument, 0);
-            }
-        }
+        let charges_paise = charges.total_paise;
+        trace.cash_paise =
+            settlement_cash(&trace, execution.intent.side, price_paise, charges_paise)?
+                .context("Fill exceeded available cash or overflowed the cash balance")?;
+        trace.charges_paise = trace
+            .charges_paise
+            .checked_add(charges_paise)
+            .context("Replay charges overflowed")?;
+        let charge_breakdown = charges.zerodha.map(|quote| {
+            let breakdown = quote.breakdown;
+            trace.zerodha.record(execution.instrument, quote);
+            breakdown
+        });
+        trace.shares.insert(
+            execution.instrument,
+            u64::from(execution.intent.side == ReplaySide::Buy),
+        );
         trace.record(
             execution.instrument,
             execution.frame_time,
@@ -1075,7 +1176,8 @@ impl ReplayStrategy {
                 side: execution.intent.side,
                 shares: 1,
                 price_paise,
-                charges_paise: self.costs.charge_paise,
+                charges_paise,
+                charge_breakdown,
                 slippage_paise: self.costs.slippage_paise,
                 execution_candle_time: execution.execution_candle_time,
                 cutoff: execution.cutoff,
@@ -1083,6 +1185,54 @@ impl ReplayStrategy {
         );
         Ok(())
     }
+}
+
+fn quote_charges(
+    costs: ReplayCosts,
+    session_starts: &[i64],
+    trace: &Trace,
+    instrument: InstrumentId,
+    side: ReplaySide,
+    execution_time: i64,
+    price_paise: u64,
+) -> anyhow::Result<QuotedCharges> {
+    if costs.broker == Some(ReplayBroker::ZerodhaNseCashV1) {
+        let session = session_starts.partition_point(|&start| start <= execution_time);
+        let quote = trace
+            .zerodha
+            .quote(session, instrument, side, price_paise)?;
+        Ok(QuotedCharges {
+            total_paise: quote.breakdown.total(),
+            zerodha: Some(quote),
+        })
+    } else {
+        Ok(QuotedCharges {
+            total_paise: i64::try_from(costs.fixed_charge(side))?,
+            zerodha: None,
+        })
+    }
+}
+
+fn settlement_cash(
+    trace: &Trace,
+    side: ReplaySide,
+    price_paise: u64,
+    charges_paise: i64,
+) -> anyhow::Result<Option<u64>> {
+    let turnover = i64::try_from(price_paise)?;
+    let gross_cash_change = match side {
+        ReplaySide::Buy => -turnover,
+        ReplaySide::Sell => turnover,
+    };
+    let cash_change = gross_cash_change
+        .checked_sub(charges_paise)
+        .context("Fill cash change overflowed")?;
+    Ok(trace
+        .cash_paise
+        .checked_add_signed(cash_change)
+        .filter(|cash| {
+            side == ReplaySide::Sell || *cash >= trace.reserved_paise || cash_change >= 0
+        }))
 }
 
 fn skipped(required_candles: usize, consecutive_candles: usize, reason: &str) -> ReplayEvent {
@@ -1186,7 +1336,7 @@ fn frames(
             candle,
             events,
             cash_paise,
-            spendable_cash_paise: cash_paise - reserved_paise,
+            spendable_cash_paise: cash_paise.saturating_sub(reserved_paise),
             shares,
             equity_paise,
             stock_pool,
@@ -1225,6 +1375,297 @@ mod tests {
     }
 
     #[test]
+    fn custom_replay_charges_each_side_and_settles_net_cash() -> anyhow::Result<()> {
+        let mut candles = crossover();
+        candles.push(candle(3, 1_000, 1_100));
+        let frames = run_scheduled_replay_with_costs(
+            InstrumentId::from("INFY.NSE"),
+            &candles,
+            &[START..START + 4 * MINUTE],
+            CONFIG,
+            ReplayCosts {
+                broker: Some(ReplayBroker::Custom {
+                    buy_charge_paise: 23,
+                    sell_charge_paise: 41,
+                }),
+                slippage_paise: 5,
+                ..ReplayCosts::default()
+            },
+        )?;
+        assert!(frames[2].events.iter().any(|event| matches!(
+            event,
+            ReplayEvent::Fill {
+                side: ReplaySide::Buy,
+                charges_paise: 23,
+                price_paise: 1_005,
+                ..
+            }
+        )));
+        assert!(frames[3].events.iter().any(|event| matches!(
+            event,
+            ReplayEvent::Fill {
+                side: ReplaySide::Sell,
+                charges_paise: 41,
+                price_paise: 1_095,
+                ..
+            }
+        )));
+        assert_eq!(frames[2].cash_paise, 998_972);
+        assert_eq!(frames[3].cash_paise, 1_000_026);
+        Ok(())
+    }
+
+    #[test]
+    fn zerodha_same_session_cutoff_reconciles_delivery_buy_to_intraday() -> anyhow::Result<()> {
+        let mut candles = crossover();
+        candles.push(candle(3, 900_000, 500_000));
+        let frames = run_scheduled_replay_with_costs(
+            InstrumentId::from("INFY.NSE"),
+            &candles,
+            &[START..START + 4 * MINUTE],
+            CONFIG,
+            ReplayCosts {
+                broker: Some(ReplayBroker::ZerodhaNseCashV1),
+                ..ReplayCosts::default()
+            },
+        )?;
+        assert!(frames[2].events.iter().any(|event| matches!(
+            event,
+            ReplayEvent::Fill {
+                side: ReplaySide::Buy,
+                charges_paise: 1_069,
+                ..
+            }
+        )));
+        assert!(frames[3].events.iter().any(|event| matches!(
+            event,
+            ReplayEvent::Fill {
+                side: ReplaySide::Sell,
+                charges_paise: -294,
+                charge_breakdown: Some(ReplayChargeBreakdown {
+                    stt_paise: -700,
+                    dp_paise: 0,
+                    ..
+                }),
+                cutoff: true,
+                ..
+            }
+        )));
+        assert_eq!(frames[2].cash_paise, 98_931);
+        assert_eq!(frames[3].cash_paise, 599_225);
+        Ok(())
+    }
+
+    #[test]
+    fn zerodha_buyback_reconciles_delivery_sale_and_cutoff_charges_dp_once() -> anyhow::Result<()> {
+        let mut candles = crossover();
+        candles.push(candle(3, 900_000, 110));
+        let second_day = START + 86_400;
+        candles.extend([
+            candle(1_440, 100, 100),
+            candle(1_441, 500_000, 120),
+            candle(1_442, 400_000, 120),
+        ]);
+        let frames = run_scheduled_replay_with_costs(
+            InstrumentId::from("INFY.NSE"),
+            &candles,
+            &[
+                START..START + 4 * MINUTE,
+                second_day..second_day + 3 * MINUTE,
+            ],
+            CONFIG,
+            ReplayCosts {
+                broker: Some(ReplayBroker::ZerodhaNseCashV1),
+                ..ReplayCosts::default()
+            },
+        )?;
+        let fills: Vec<_> = frames
+            .iter()
+            .flat_map(|frame| &frame.events)
+            .filter_map(|event| match event {
+                ReplayEvent::Fill {
+                    side,
+                    charges_paise,
+                    charge_breakdown: Some(charges),
+                    ..
+                } => Some((*side, *charges_paise, charges.dp_paise, charges.stt_paise)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            fills,
+            [
+                (ReplaySide::Buy, 1_069, 0, 900),
+                (ReplaySide::Sell, 2_053, 1_534, 500),
+                (ReplaySide::Buy, -1_588, -1_534, -400),
+                (ReplaySide::Sell, 1_834, 1_534, 300),
+            ]
+        );
+        assert_eq!(frames.last().unwrap().cash_paise, 196_752);
+        Ok(())
+    }
+
+    #[test]
+    fn zerodha_buy_funding_includes_provisional_delivery_charges() -> anyhow::Result<()> {
+        let mut candles = crossover();
+        candles.push(candle(3, 999_900, 1_000));
+        let frames = run_scheduled_replay_with_costs(
+            InstrumentId::from("INFY.NSE"),
+            &candles,
+            &[START..START + 4 * MINUTE],
+            CONFIG,
+            ReplayCosts {
+                broker: Some(ReplayBroker::ZerodhaNseCashV1),
+                ..ReplayCosts::default()
+            },
+        )?;
+        assert!(frames[2].events.iter().any(|event| matches!(
+            event,
+            ReplayEvent::Intent {
+                side: ReplaySide::Buy,
+                status: IntentStatus::InsufficientCash,
+                ..
+            }
+        )));
+        assert_eq!(frames[3].cash_paise, INITIAL_CASH_PAISE);
+        Ok(())
+    }
+
+    #[test]
+    fn zerodha_can_debit_cash_for_dp_when_sale_proceeds_are_smaller() -> anyhow::Result<()> {
+        let mut candles = crossover();
+        candles.push(candle(3, 997_000, 110));
+        let second_day = START + 86_400;
+        candles.push(candle(1_440, 1, 1));
+        let sessions = [
+            START..START + 4 * MINUTE,
+            second_day..second_day + 2 * MINUTE,
+        ];
+        let costs = ReplayCosts {
+            broker: Some(ReplayBroker::ZerodhaNseCashV1),
+            ..ReplayCosts::default()
+        };
+        let instrument = InstrumentId::from("INFY.NSE");
+        let frames =
+            run_scheduled_replay_with_costs(instrument, &candles, &sessions, CONFIG, costs)?;
+        assert_eq!(frames.last().unwrap().cash_paise, 279);
+
+        candles[3] = candle(3, 998_500, 110);
+        let error = run_scheduled_replay_with_costs(instrument, &candles, &sessions, CONFIG, costs)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Sale charges exceed available replay cash"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn zerodha_rounds_stt_across_the_stock_pool_each_session() -> anyhow::Result<()> {
+        let mut candles = crossover();
+        candles.push(candle(3, 40_000, 40_000));
+        let frames = run_stock_pool_with_costs(
+            &[
+                (InstrumentId::from("TCS.NSE"), &candles),
+                (InstrumentId::from("INFY.NSE"), &candles),
+            ],
+            &[START..START + 4 * MINUTE],
+            CONFIG,
+            OpeningFramePlacement::BySession,
+            ReplayCosts {
+                broker: Some(ReplayBroker::ZerodhaNseCashV1),
+                ..ReplayCosts::default()
+            },
+        )?;
+        let session_stt: Vec<i64> = frames[2..]
+            .iter()
+            .map(|frame| {
+                frame
+                    .stock_pool
+                    .as_ref()
+                    .unwrap()
+                    .events
+                    .iter()
+                    .filter_map(|entry| match &entry.event {
+                        ReplayEvent::Fill {
+                            charge_breakdown: Some(charges),
+                            ..
+                        } => Some(charges.stt_paise),
+                        _ => None,
+                    })
+                    .sum()
+            })
+            .collect();
+        assert_eq!(session_stt, [100, -100]);
+        Ok(())
+    }
+
+    #[test]
+    fn zerodha_sale_can_reduce_cash_below_a_pending_buy_reservation() -> anyhow::Result<()> {
+        let mut tcs = crossover();
+        tcs.push(candle(3, 997_000, 110));
+        tcs.extend([
+            candle(1_440, 110, 110),
+            candle(1_441, 110, 110),
+            candle(1_442, 110, 100),
+            candle(1_443, 1, 1),
+        ]);
+        let infy = [
+            candle(1_440, 1_400, 1_400),
+            candle(1_441, 1_400, 1_300),
+            candle(1_442, 1_300, 1_500),
+            candle(1_443, 1_500, 1_500),
+        ];
+        let second_day = START + 86_400;
+        let frames = run_stock_pool_with_costs(
+            &[
+                (InstrumentId::from("TCS.NSE"), &tcs),
+                (InstrumentId::from("INFY.NSE"), &infy),
+            ],
+            &[
+                START..START + 4 * MINUTE,
+                second_day..second_day + 4 * MINUTE,
+            ],
+            CONFIG,
+            OpeningFramePlacement::BySession,
+            ReplayCosts {
+                broker: Some(ReplayBroker::ZerodhaNseCashV1),
+                ..ReplayCosts::default()
+            },
+        )?;
+        let opening = &frames[6];
+        let events = &opening.stock_pool.as_ref().unwrap().events;
+        assert!(events.iter().any(|entry| entry.symbol == "INFY"
+            && matches!(
+                entry.event,
+                ReplayEvent::Intent {
+                    status: IntentStatus::Queued,
+                    ..
+                }
+            )));
+        assert!(events.iter().any(|entry| entry.symbol == "TCS"
+            && matches!(
+                entry.event,
+                ReplayEvent::Fill {
+                    side: ReplaySide::Sell,
+                    charges_paise: 1_534,
+                    ..
+                }
+            )));
+        assert!(events.iter().any(|entry| entry.symbol == "INFY"
+            && matches!(
+                entry.event,
+                ReplayEvent::Intent {
+                    status: IntentStatus::InsufficientCash,
+                    ..
+                }
+            )));
+        assert_eq!(opening.cash_paise, 279);
+        assert_eq!(opening.spendable_cash_paise, 279);
+        Ok(())
+    }
+
+    #[test]
     fn costed_pool_rechecks_open_cash_and_charges_the_native_buy_and_cutoff_sale()
     -> anyhow::Result<()> {
         let mut first = crossover();
@@ -1242,6 +1683,7 @@ mod tests {
             ReplayCosts {
                 charge_paise: 16,
                 slippage_paise: 5,
+                broker: None,
             },
         )?;
         let opening = &frames[2];
