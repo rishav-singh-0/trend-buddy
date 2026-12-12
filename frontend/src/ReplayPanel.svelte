@@ -5,7 +5,7 @@
   import ReplayPresets from './ReplayPresets.svelte'
   import { exampleQuery, loadSnapshot, loadWorkspaceExample, replaySelectionIssue, marketDate, marketDateRange, marketDateTime, marketTime, SECONDS_PER_MINUTE, type Candle, type Snapshot, type SnapshotCatalogEntry, type SnapshotState, type WorkspaceExample } from './market-data'
 
-  import { summarizeReplay, type ReplayResult, type TradeCounts } from './replay-comparison'
+  import { costProfileLabel, summarizeReplay, type CostProfile, type ReplayResult, type TradeCounts } from './replay-comparison'
   import { validateLookbacks } from './replay-settings'
 
   type Side = 'buy' | 'sell'
@@ -250,8 +250,19 @@
     return example
   })
   let setupCash = $derived(inr(replay?.initialCashPaise ?? 1_000_000))
-  let setupCharge = $derived(inr(replay?.chargePaise ?? 0))
-  let setupSlippage = $derived(inr(replay?.slippagePaise ?? 0))
+  const profilesEndpoint = '/api/replays/cost-profiles'
+  let profiles = $state<CostProfile[]>([])
+  let profileId = $state(0)
+  let activeProfile = $derived(profiles.find(({ id }) => id === profileId)
+    ?? (replay?.costProfile?.id === profileId ? replay.costProfile : undefined))
+  let profileName = $state('')
+  let profileCharge = $state<number | undefined>(0)
+  let profileSlippage = $state<number | undefined>(0)
+  let profileIssue = $state('')
+  let savingProfile = $state(false)
+  let profileRequest: AbortController | undefined
+  let setupCharge = $derived(inr(activeProfile?.chargePaise ?? 0))
+  let setupSlippage = $derived(inr(activeProfile?.slippagePaise ?? 0))
 
   function setupDraft() {
     const draft = new URLSearchParams({
@@ -380,7 +391,10 @@
       fastPeriod = next.config.fastPeriod
       slowPeriod = next.config.slowPeriod
       chartStock = next.stockPool?.[0].symbol ?? ''
-      if (mode === 'setup') additional = hasDraftSelection ? [] : next.stockPool?.slice(1) ?? []
+      if (mode === 'setup') {
+        additional = hasDraftSelection ? [] : next.stockPool?.slice(1) ?? []
+        profileId = next.costProfile?.id ?? 0
+      }
     }
     const followProgress = follow || cursor === replay?.cursor
     replay = next
@@ -452,8 +466,61 @@
     return query('load', `/api/replays/${replay.id}`, undefined, false)
   }
 
+  async function readCostProfiles(signal: AbortSignal) {
+    profileIssue = ''
+    try {
+      const response = await fetch(profilesEndpoint, { signal, cache: 'no-store' })
+      if (response.status === 401) onSignedOut?.()
+      if (!response.ok) throw new Error('Could not load simulation cost profiles.')
+      const listed: CostProfile[] = await response.json()
+      if (!signal.aborted) profiles = listed
+    } catch {
+      if (!signal.aborted) profileIssue = 'Could not load simulation cost profiles.'
+    }
+  }
+
+  function loadCostProfiles() {
+    profileRequest?.abort()
+    profileRequest = new AbortController()
+    void readCostProfiles(profileRequest.signal)
+  }
+
+  async function saveCostProfile(event: SubmitEvent) {
+    event.preventDefault()
+    if (savingProfile) return
+    savingProfile = true
+    profileIssue = ''
+    profileRequest?.abort()
+    const controller = new AbortController()
+    profileRequest = controller
+    try {
+      const response = await fetch(profilesEndpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: profileName, chargePaise: profileCharge, slippagePaise: profileSlippage }),
+        signal: controller.signal,
+      })
+      if (response.status === 401) onSignedOut?.()
+      if (!response.ok) {
+        const problem = await response.json().catch(() => null)
+        throw new Error(typeof problem?.error === 'string' ? problem.error : 'Could not save the simulation cost profile.')
+      }
+      const saved: CostProfile = await response.json()
+      if (controller.signal.aborted) return
+      profiles = [...profiles, saved].sort((a, b) => a.name.localeCompare(b.name))
+      profileId = saved.id
+      profileName = ''
+      profileCharge = 0
+      profileSlippage = 0
+    } catch (error) {
+      if (!controller.signal.aborted) profileIssue = error instanceof Error ? error.message : 'Could not save the simulation cost profile.'
+    } finally {
+      savingProfile = false
+    }
+  }
+
   function start() {
-    if (!validPeriods || !selectedSnapshot || selectionIssue || !poolReady) return
+    if (!validPeriods || !selectedSnapshot || selectionIssue || !poolReady || savingProfile) return
     const { symbol, revision } = selectedSnapshot
     const dates = { sessionDate: firstSession, endSessionDate: lastSession }
     const inputs = additional.length
@@ -462,7 +529,7 @@
     return query('start', '/api/replays', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...validPeriods, ...inputs }),
+      body: JSON.stringify({ ...validPeriods, ...inputs, costProfileId: profileId || undefined }),
     })
   }
 
@@ -627,6 +694,7 @@
     if (mode === 'setup') {
       void readExample(controller.signal)
       void loadCatalog(controller.signal)
+      loadCostProfiles()
     }
     if (mode === 'inspector' || exactRun) void load()
     else {
@@ -635,6 +703,7 @@
     }
     return () => {
       controller.abort()
+      profileRequest?.abort()
       stopPlaying()
       request?.abort()
       closeStream()
@@ -757,9 +826,41 @@
             <dl class="fixed-settings field-pair">
               <div><dt>Starting cash</dt><dd>{setupCash}</dd></div>
               <div><dt>Order size</dt><dd>1 share</dd></div>
-              <div><dt>Charges per fill</dt><dd>{setupCharge}</dd></div>
-              <div><dt>Slippage per fill</dt><dd>{setupSlippage}</dd></div>
+
             </dl>
+            <label>Simulation cost profile
+              <select bind:value={profileId} disabled={savingProfile || busy}>
+                <option value={0}>Zero simulated costs</option>
+                {#if activeProfile && !profiles.some(({ id }) => id === activeProfile?.id)}
+                  <option value={activeProfile.id}>{costProfileLabel(activeProfile)}</option>
+                {/if}
+                {#each profiles as profile (profile.id)}
+                  <option value={profile.id}>{costProfileLabel(profile)}</option>
+                {/each}
+              </select>
+            </label>
+            <p class="muted">Costed runs use a named simulation profile with a fixed charge per executed order and adverse slippage per share. These are hypothetical costs for dates without a verified tariff.</p>
+            <details>
+              <summary>Save a new simulation cost profile</summary>
+              <form class="replay-setup" onsubmit={saveCostProfile}>
+                <label>Profile name
+                  <input type="text" required maxlength="80" bind:value={profileName} />
+                </label>
+                <div class="field-pair">
+                  <label>Fixed charge per order (paise)
+                    <input type="number" min="0" max="1000000" step="1" required bind:value={profileCharge} />
+                  </label>
+                  <label>Adverse slippage per share (paise)
+                    <input type="number" min="0" max="1000000" step="1" required bind:value={profileSlippage} />
+                  </label>
+                </div>
+                <button type="submit" class="secondary" disabled={savingProfile || busy}>{savingProfile ? 'Saving…' : 'Save and select profile'}</button>
+              </form>
+            </details>
+            {#if profileIssue}
+              <p class="warning" role="alert">{profileIssue}</p>
+              <button type="button" class="secondary" disabled={savingProfile} onclick={loadCostProfiles}>Reload profiles</button>
+            {/if}
             <p class="muted">Market orders fill at the next scheduled open. A missing open within a session expires the order. An overnight order waits for the first observed open. Open positions square off at the last available close at the selected cutoff.</p>
           </div>
         </section>
@@ -774,7 +875,9 @@
             <div><dt>{additional.length ? 'First stock series' : 'Candle series'}</dt><dd>{selectedSnapshot ? `${selectedSnapshot.interval} · ${selectedSnapshot.source} · ${selectedSnapshot.adjustmentPolicy}` : 'Unavailable'}</dd></div>
             <div><dt>{additional.length ? 'First stock revision' : 'Snapshot revision'}</dt><dd>{#if selectedSnapshot}<code title={selectedSnapshot.revision}>{selectedSnapshot.revision.slice(0, 12)}</code>{:else}Unavailable{/if}</dd></div>
             <div><dt>Starting cash</dt><dd>{setupCash}</dd></div>
-            <div><dt>Charges / slippage per fill</dt><dd>{setupCharge} / {setupSlippage}</dd></div>
+            <div><dt>Simulation cost profile</dt><dd>{costProfileLabel(activeProfile)}</dd></div>
+            <div><dt>Fixed charge per order</dt><dd>{setupCharge}</dd></div>
+            <div><dt>Adverse slippage per share</dt><dd>{setupSlippage}</dd></div>
           </dl>
           {#if failure}
             <p class="warning" role="alert">{failure}</p>
@@ -786,7 +889,7 @@
           {:else if busy}
             <p role="status">{pending === 'start' ? 'Starting replay…' : 'Loading saved settings…'}</p>
           {/if}
-          <button type="submit" form="backtest-settings" disabled={!validPeriods || !selectedSnapshot || Boolean(selectionIssue) || !poolReady || busy || (exactRun && !replay)}>Start backtest</button>
+          <button type="submit" form="backtest-settings" disabled={!validPeriods || !selectedSnapshot || Boolean(selectionIssue) || !poolReady || busy || savingProfile || (exactRun && !replay)}>Start backtest</button>
         </div>
       </section>
     </div>
@@ -978,7 +1081,13 @@
           <div><dt>Net P&amp;L</dt><dd>{inr(savedPerformance.netPnlPaise)}</dd></div>
           <div><dt>Net return</dt><dd>{rate(savedPerformance.netReturn)}</dd></div>
           <div><dt>Fills</dt><dd>{quantity.format(savedPerformance.buyFills + savedPerformance.sellFills)}</dd></div>
+          <div><dt>Simulation cost profile</dt><dd>{costProfileLabel(replay.costProfile)}</dd></div>
+          {#if replay.costProfile}
+            <div><dt>Fixed charge per executed order</dt><dd>{inr(replay.chargePaise)}</dd></div>
+            <div><dt>Adverse slippage per share</dt><dd>{inr(replay.slippagePaise)}</dd></div>
+          {/if}
           <div><dt>Charges</dt><dd>{inr(savedPerformance.chargesPaise)}</dd></div>
+          <div><dt>Slippage</dt><dd>{inr(savedPerformance.slippagePaise)}</dd></div>
           <div><dt>Drawdown at candle closes</dt><dd>{rate(savedPerformance.drawdownRate)}</dd></div>
           <div><dt>Buy-and-hold net P&amp;L</dt><dd>{inr(savedPerformance.benchmark?.netPnlPaise)}</dd></div>
           <div><dt>Buy-and-hold net return</dt><dd>{rate(savedPerformance.benchmark?.netReturn)}</dd></div>
@@ -1033,8 +1142,9 @@
         <summary>Execution assumptions</summary>
         <p class="muted">Market orders fill at the next scheduled open. A missing open within a session expires the order. An overnight order waits for the first observed open. Open positions square off at the last available close at the selected cutoff.</p>
         <dl class="account-metrics">
-          <div><dt>Charge per fill</dt><dd>{inr(replay.chargePaise)}</dd></div>
-          <div><dt>Slippage</dt><dd>{inr(replay.slippagePaise)}</dd></div>
+          <div><dt>Simulation cost profile</dt><dd>{costProfileLabel(replay.costProfile)}</dd></div>
+          <div><dt>Fixed charge per executed order</dt><dd>{inr(replay.chargePaise)}</dd></div>
+          <div><dt>Adverse slippage per share</dt><dd>{inr(replay.slippagePaise)}</dd></div>
         </dl>
       </details>
       <details class="panel">

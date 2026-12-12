@@ -621,6 +621,148 @@ async fn stock_pool_reopens_with_each_pinned_revision_and_matches_uninterrupted_
     Ok(())
 }
 
+#[sqlx::test]
+#[ignore = "requires DATABASE_URL for a disposable TimescaleDB instance"]
+async fn saved_replay_pins_the_selected_cost_profile_and_commits_costed_fills(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    sqlx::raw_sql(
+        "INSERT INTO venues (code) VALUES ('NSE');
+         INSERT INTO instruments (venue_id, symbol, asset_class, currency, tick_size, lot_size)
+            VALUES (1, 'INFY', 'equity', 'INR', 0.05, 1);
+         INSERT INTO data_sources (code) VALUES ('saved-fixture');
+         INSERT INTO candle_series (instrument_id, data_source_id, interval_code, adjustment_policy, price_scale, quantity_scale)
+            VALUES (1, 1, '1m', 'unadjusted', 2, 0);
+         INSERT INTO snapshot_revisions (content_hash) VALUES (decode(repeat('a1', 32), 'hex'));
+         INSERT INTO snapshot_series
+            VALUES (1, 1, '2025-09-15T03:45:00Z', '2025-09-15T10:00:00Z');
+         INSERT INTO historical_candles VALUES
+            (1, 1, '2025-09-15T03:45:00Z', 10000, 10000, 10000, 10000, 100),
+            (1, 1, '2025-09-15T03:46:00Z', 10000, 10000, 9000, 9000, 100),
+            (1, 1, '2025-09-15T03:47:00Z', 9000, 11000, 9000, 11000, 100),
+            (1, 1, '2025-09-15T03:48:00Z', 12000, 14000, 12000, 14000, 100);",
+    )
+    .execute(&pool)
+    .await?;
+
+    let (_app, client, base, _) = start_app(&pool).await?;
+    let profiles = format!("{base}/cost-profiles");
+    let profile = |name, charge| {
+        client.post(&profiles).json(&json!({
+            "name": name, "chargePaise": charge, "slippagePaise": 5,
+        }))
+    };
+    let original: Value = profile("Small order", 16)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let mut draft = json!({
+        "fastPeriod": 1, "slowPeriod": 2, "costProfileId": 9999,
+        "selection": { "symbol": "INFY", "sessionDate": "2025-09-15", "revision": "a1".repeat(32) }
+    });
+    assert_eq!(
+        client.post(&base).json(&draft).send().await?.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let incompatible: Value = profile("Too expensive", 1_000_000)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    draft["costProfileId"] = incompatible["id"].clone();
+    let rejected = client.post(&base).json(&draft).send().await?;
+    assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        rejected.json::<Value>().await?["error"]
+            .as_str()
+            .unwrap()
+            .contains("sale proceeds")
+    );
+
+    draft["costProfileId"] = original["id"].clone();
+    let ready: Value = client
+        .post(&base)
+        .json(&draft)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(ready["costProfile"], original);
+    let endpoint = format!("{base}/{}/advance", ready["id"]);
+    let advance = |action, cursor| {
+        client.post(&endpoint).json(&json!({
+            "action": action, "expectedCursor": cursor,
+        }))
+    };
+    let step: Value = advance("step", 0)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let replacement: Value = profile("Higher charge", 40)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    draft["costProfileId"] = replacement["id"].clone();
+    assert_eq!(
+        client.post(&base).json(&draft).send().await?.status(),
+        StatusCode::CONFLICT
+    );
+    let result: Value = advance("finish", 1)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(result["costProfile"], original);
+    assert_eq!(result["frames"][0], step["frames"][0]);
+    assert_eq!(result["cashPaise"], 1_001_958);
+    let fills: Vec<_> = result["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|frame| {
+            frame["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|event| event["type"] == "fill")
+        })
+        .collect();
+    assert_eq!(fills.len(), 2);
+    assert_eq!(fills[0]["pricePaise"], 12_005);
+    assert_eq!(fills[1]["pricePaise"], 13_995);
+    assert!(
+        fills
+            .iter()
+            .all(|fill| fill["chargesPaise"] == 16 && fill["slippagePaise"] == 5)
+    );
+    let history: Value = client
+        .get(format!("{base}/history"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(history[0]["costProfile"], original);
+    let listed: Vec<Value> = client
+        .get(&profiles)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert!(listed.contains(&original) && listed.contains(&replacement));
+    Ok(())
+}
+
 async fn start_app(
     pool: &PgPool,
 ) -> anyhow::Result<(tokio::process::Child, Client, String, Value)> {

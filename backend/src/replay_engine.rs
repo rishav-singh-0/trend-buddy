@@ -15,10 +15,11 @@ use nautilus_backtest::{
 };
 use nautilus_common::actor::DataActor;
 use nautilus_execution::models::{
-    fee::{FeeModelHandle, MakerTakerFeeModel},
+    fee::{FeeModelHandle, FixedFeeModel, MakerTakerFeeModel},
     fill::{DefaultFillModel, FillModelHandle},
 };
 use nautilus_model::{
+    accounts::Account,
     data::{Bar, BarSpecification, BarType, Data, QuoteTick},
     enums::{
         AccountType, AggregationSource, BarAggregation, BookType, OmsType, OrderSide, PriceType,
@@ -36,10 +37,56 @@ use nautilus_trading::{
 use serde::{Deserialize, Serialize};
 
 pub const INITIAL_CASH_PAISE: u64 = 1_000_000;
-pub const CHARGES_PAISE: u64 = 0;
-pub const SLIPPAGE_PAISE: u64 = 0;
 const MINUTE: i64 = 60;
 const MAX_SESSION_MINUTES: usize = 375;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayCosts {
+    pub charge_paise: u64,
+    pub slippage_paise: u64,
+}
+
+impl ReplayCosts {
+    pub fn validate(self) -> anyhow::Result<()> {
+        ensure!(
+            self.charge_paise <= INITIAL_CASH_PAISE && self.slippage_paise <= INITIAL_CASH_PAISE,
+            "Each cost must be between 0 and {INITIAL_CASH_PAISE} paise"
+        );
+        Ok(())
+    }
+
+    fn bid_ask(self, reference: u64) -> anyhow::Result<(u64, u64)> {
+        let bid = reference
+            .checked_sub(self.slippage_paise)
+            .unwrap_or_default();
+        ensure!(
+            bid > 0,
+            "Slippage leaves a nonpositive simulated sell price"
+        );
+        ensure!(
+            bid >= self.charge_paise,
+            "The fixed charge exceeds simulated sale proceeds"
+        );
+        let ask = reference
+            .checked_add(self.slippage_paise)
+            .context("Slippage overflowed the simulated buy price")?;
+        Ok((bid, ask))
+    }
+
+    pub fn validate_candles(self, candles: &[ReplayCandle]) -> anyhow::Result<()> {
+        self.validate()?;
+        for reference in candles
+            .iter()
+            .map(|candle| candle.open_paise)
+            .chain(candles.last().map(|candle| candle.close_paise))
+        {
+            let (_, ask) = self.bid_ask(reference)?;
+            price(ask)?;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -268,7 +315,23 @@ pub fn run_scheduled_replay(
     sessions: &[Range<i64>],
     config: ReplayConfig,
 ) -> anyhow::Result<Vec<ReplayFrame>> {
-    run_inputs(&[(instrument_id, candles)], sessions, config, false)
+    run_scheduled_replay_with_costs(
+        instrument_id,
+        candles,
+        sessions,
+        config,
+        ReplayCosts::default(),
+    )
+}
+
+pub fn run_scheduled_replay_with_costs(
+    instrument_id: InstrumentId,
+    candles: &[ReplayCandle],
+    sessions: &[Range<i64>],
+    config: ReplayConfig,
+    costs: ReplayCosts,
+) -> anyhow::Result<Vec<ReplayFrame>> {
+    run_inputs(&[(instrument_id, candles)], sessions, config, false, costs)
 }
 
 /// Evaluate stocks in the supplied order before processing each scheduled opening batch.
@@ -277,11 +340,20 @@ pub fn run_stock_pool(
     sessions: &[Range<i64>],
     config: ReplayConfig,
 ) -> anyhow::Result<Vec<ReplayFrame>> {
+    run_stock_pool_with_costs(inputs, sessions, config, ReplayCosts::default())
+}
+
+pub fn run_stock_pool_with_costs(
+    inputs: &[(InstrumentId, &[ReplayCandle])],
+    sessions: &[Range<i64>],
+    config: ReplayConfig,
+    costs: ReplayCosts,
+) -> anyhow::Result<Vec<ReplayFrame>> {
     ensure!(
         inputs.len() >= 2,
         "The stock pool must have at least two inputs"
     );
-    run_inputs(inputs, sessions, config, true)
+    run_inputs(inputs, sessions, config, true, costs)
 }
 
 fn run_inputs(
@@ -289,6 +361,7 @@ fn run_inputs(
     sessions: &[Range<i64>],
     config: ReplayConfig,
     stock_pool: bool,
+    costs: ReplayCosts,
 ) -> anyhow::Result<Vec<ReplayFrame>> {
     let venue = inputs[0].0.venue;
     let mut instruments = BTreeSet::new();
@@ -298,6 +371,7 @@ fn run_inputs(
             "Stock pool instruments must be distinct and share a venue"
         );
         validate_schedule(candles, sessions, config)?;
+        costs.validate_candles(candles)?;
     }
     let end_time = sessions.last().expect("validated replay schedule").end;
     let next_session: BTreeMap<_, _> = sessions
@@ -313,6 +387,12 @@ fn run_inputs(
         bypass_logging: true,
         ..Default::default()
     })?;
+    let commission = inr(costs.charge_paise);
+    let fee_model = if costs.charge_paise == 0 {
+        FeeModelHandle::new(MakerTakerFeeModel::zero())
+    } else {
+        FeeModelHandle::new(FixedFeeModel::new(commission, Some(true))?)
+    };
     engine.add_venue(
         SimulatedVenueConfig::builder()
             .venue(venue)
@@ -326,7 +406,7 @@ fn run_inputs(
                 0.0,
                 Some(0),
             )?))
-            .fee_model(FeeModelHandle::new(MakerTakerFeeModel::zero()))
+            .fee_model(fee_model)
             .build()?,
     )?;
     let mut data = Vec::new();
@@ -361,7 +441,7 @@ fn run_inputs(
                 open_ns,
                 true,
                 index,
-                quote(instrument_id, open_ns, candle.open_paise)?,
+                quote(instrument_id, open_ns, candle.open_paise, costs)?,
             ));
             data.push((
                 close_ns,
@@ -385,7 +465,7 @@ fn run_inputs(
             end_ns,
             true,
             index,
-            quote(instrument_id, end_ns, last_candle.close_paise)?,
+            quote(instrument_id, end_ns, last_candle.close_paise, costs)?,
         ));
         states.insert(
             instrument_id,
@@ -420,6 +500,8 @@ fn run_inputs(
         close_batch_sizes,
         completed_bars: Vec::with_capacity(inputs.len()),
         stock_pool,
+        costs,
+        commission,
         trace: Rc::clone(&trace),
     })?;
     engine.add_data(
@@ -446,6 +528,18 @@ fn run_inputs(
         trace.shares.values().all(|&shares| shares == 0),
         "Replay ended with unsettled shares"
     );
+    if costs != ReplayCosts::default() {
+        let balance = engine
+            .kernel()
+            .cache
+            .borrow()
+            .account_for_venue(&venue)
+            .and_then(|account| account.balance_total(Some(Currency::INR())));
+        ensure!(
+            balance == Some(inr(trace.cash_paise)),
+            "Native cash balance differs from recorded replay cash"
+        );
+    }
     frames(
         inputs,
         sessions,
@@ -453,6 +547,10 @@ fn run_inputs(
         std::mem::take(&mut trace.events),
         stock_pool,
     )
+}
+
+fn inr(paise: u64) -> Money {
+    Money::from(format!("{}.{:02} INR", paise / 100, paise % 100).as_str())
 }
 
 fn timestamp(seconds: i64) -> anyhow::Result<u64> {
@@ -480,13 +578,18 @@ fn price_paise(price: Price) -> anyhow::Result<u64> {
     Ok(whole.parse::<u64>()? * 100 + fraction.parse::<u64>()?)
 }
 
-fn quote(instrument_id: InstrumentId, ns: u64, paise: u64) -> anyhow::Result<Data> {
-    let price = price(paise)?;
+fn quote(
+    instrument_id: InstrumentId,
+    ns: u64,
+    paise: u64,
+    costs: ReplayCosts,
+) -> anyhow::Result<Data> {
+    let (bid, ask) = costs.bid_ask(paise)?;
     let depth = Quantity::from(2);
     Ok(Data::Quote(QuoteTick::new(
         instrument_id,
-        price,
-        price,
+        price(bid)?,
+        price(ask)?,
         depth,
         depth,
         ns.into(),
@@ -578,6 +681,8 @@ struct ReplayStrategy {
     close_batch_sizes: BTreeMap<u64, usize>,
     completed_bars: Vec<Bar>,
     stock_pool: bool,
+    costs: ReplayCosts,
+    commission: Money,
     trace: Rc<RefCell<Trace>>,
 }
 
@@ -649,7 +754,6 @@ impl DataActor for ReplayStrategy {
             .get_mut(&instrument)
             .context("Unknown replay stock")?;
         let time = epoch_seconds(quote.ts_event.as_u64());
-        let price_paise = price_paise(quote.ask_price)?;
         let execution = if time == self.end_time {
             let mut trace = self.trace.borrow_mut();
             trace.cutoff_seen.insert(instrument);
@@ -680,7 +784,7 @@ impl DataActor for ReplayStrategy {
                 time,
                 frame_time: time,
                 execution_candle_time: stock.last_candle_time,
-                price_paise,
+                price_paise: price_paise(quote.bid_price)?,
                 cutoff: true,
             }
         } else {
@@ -700,10 +804,13 @@ impl DataActor for ReplayStrategy {
                 } else {
                     time
                 },
+                price_paise: price_paise(match intent.side {
+                    ReplaySide::Buy => quote.ask_price,
+                    ReplaySide::Sell => quote.bid_price,
+                })?,
                 intent,
                 time,
                 execution_candle_time: time,
-                price_paise,
                 cutoff: false,
             }
         };
@@ -803,7 +910,11 @@ impl ReplayStrategy {
             side,
             due_time: overnight_open.unwrap_or(time),
             overnight: overnight_open.is_some(),
-            reserved_paise: if side == ReplaySide::Buy { close } else { 0 },
+            reserved_paise: if side == ReplaySide::Buy {
+                close + self.costs.slippage_paise + self.costs.charge_paise
+            } else {
+                0
+            },
         };
         let status = if time == self.end_time {
             IntentStatus::CanceledAtCutoff
@@ -851,7 +962,9 @@ impl ReplayStrategy {
                 trace.shares(instrument) == 0,
                 "Strategy already owns a share"
             );
-            if execution.price_paise > trace.cash_paise - trace.reserved_paise {
+            if execution.price_paise + self.costs.charge_paise
+                > trace.cash_paise - trace.reserved_paise
+            {
                 trace.record(
                     instrument,
                     execution.frame_time,
@@ -907,21 +1020,21 @@ impl ReplayStrategy {
                 && fill.client_order_id.as_str() == execution.intent.id
                 && fill.order_side == execution.intent.side.into()
                 && fill.last_qty == Quantity::from(1)
-                && fill.commission == Some(Money::from("0.00 INR")),
+                && fill.commission == Some(self.commission),
             "Native fill did not match the authorized timing, price, side, size or commission"
         );
         match execution.intent.side {
             ReplaySide::Buy => {
                 trace.cash_paise = trace
                     .cash_paise
-                    .checked_sub(price_paise)
+                    .checked_sub(price_paise + self.costs.charge_paise)
                     .context("Buy exceeded available cash")?;
                 trace.shares.insert(execution.instrument, 1);
             }
             ReplaySide::Sell => {
                 trace.cash_paise = trace
                     .cash_paise
-                    .checked_add(price_paise)
+                    .checked_add(price_paise - self.costs.charge_paise)
                     .context("Sale overflowed cash")?;
                 trace.shares.insert(execution.instrument, 0);
             }
@@ -934,8 +1047,8 @@ impl ReplayStrategy {
                 side: execution.intent.side,
                 shares: 1,
                 price_paise,
-                charges_paise: CHARGES_PAISE,
-                slippage_paise: SLIPPAGE_PAISE,
+                charges_paise: self.costs.charge_paise,
+                slippage_paise: self.costs.slippage_paise,
                 execution_candle_time: execution.execution_candle_time,
                 cutoff: execution.cutoff,
             },
@@ -1081,6 +1194,78 @@ mod tests {
 
     fn crossover() -> Vec<ReplayCandle> {
         vec![candle(0, 100, 100), candle(1, 100, 90), candle(2, 100, 110)]
+    }
+
+    #[test]
+    fn costed_pool_rechecks_open_cash_and_charges_the_native_buy_and_cutoff_sale()
+    -> anyhow::Result<()> {
+        let mut first = crossover();
+        first.push(candle(3, 499_980, 140));
+        let mut second = crossover();
+        second.push(candle(3, 499_980, 140));
+        let frames = run_stock_pool_with_costs(
+            &[
+                (InstrumentId::from("TCS.NSE"), &first),
+                (InstrumentId::from("INFY.NSE"), &second),
+            ],
+            &[START..START + 5 * MINUTE],
+            CONFIG,
+            ReplayCosts {
+                charge_paise: 16,
+                slippage_paise: 5,
+            },
+        )?;
+        let opening = &frames[2];
+        let events = &opening.stock_pool.as_ref().unwrap().events;
+        assert!(events.iter().any(|entry| entry.symbol == "TCS"
+            && matches!(
+                entry.event,
+                ReplayEvent::Fill {
+                    side: ReplaySide::Buy,
+                    price_paise: 499_985,
+                    charges_paise: 16,
+                    slippage_paise: 5,
+                    ..
+                }
+            )));
+        assert!(events.iter().any(|entry| entry.symbol == "INFY"
+            && matches!(
+                entry.event,
+                ReplayEvent::Intent {
+                    status: IntentStatus::InsufficientCash,
+                    ..
+                }
+            )));
+        assert_eq!(
+            (opening.cash_paise, opening.spendable_cash_paise),
+            (499_999, 499_999)
+        );
+        let final_frame = &frames[4];
+        assert!(
+            final_frame
+                .stock_pool
+                .as_ref()
+                .unwrap()
+                .events
+                .iter()
+                .any(|entry| entry.symbol == "TCS"
+                    && matches!(
+                        entry.event,
+                        ReplayEvent::Fill {
+                            side: ReplaySide::Sell,
+                            cutoff: true,
+                            price_paise: 135,
+                            charges_paise: 16,
+                            slippage_paise: 5,
+                            ..
+                        }
+                    ))
+        );
+        assert_eq!(
+            (final_frame.cash_paise, final_frame.equity_paise),
+            (500_118, 500_118)
+        );
+        Ok(())
     }
 
     #[test]

@@ -1,5 +1,18 @@
+export type CostProfile = {
+  id: number
+  name: string
+  model: string
+  chargePaise: number
+  slippagePaise: number
+}
+
+export function costProfileLabel(profile?: CostProfile) {
+  return profile ? `${profile.name} (#${profile.id})` : 'Zero simulated costs'
+}
+
 export type ReplaySummary = {
   id: number
+  costProfile?: CostProfile
   strategy: string
   revision: string | null
   symbol?: string | null
@@ -142,7 +155,7 @@ function closedTrades(fills: Fill[]) {
     } else {
       if (fill.side !== 'sell') return undefined
       if (!buy) return undefined
-      const won = fill.pricePaise > buy.pricePaise
+      const won = fill.pricePaise - fill.chargesPaise > buy.pricePaise + buy.chargesPaise
       all.closed += 1
       if (won) all.wins += 1
       if (!fill.cutoff) {
@@ -204,10 +217,14 @@ export function summarizeReplay(run: ReplayResult) {
 
   const buyFills = fills.filter((fill) => fill.side === 'buy').length
   const chargesPaise = fills.reduce((sum, fill) => sum + fill.chargesPaise, 0)
+  const slippagePaise = fills.reduce((sum, fill) => sum + fill.slippagePaise * fill.shares, 0)
   const zeroCosts = run.chargePaise === 0 && run.slippagePaise === 0
     && fills.every((fill) => fill.chargesPaise === 0 && fill.slippagePaise === 0)
-  // The compiled SMA trades one share at a time under the recorded zero-cost assumptions.
-  const supported = zeroCosts && run.strategy === 'infosys-sma-cross-v1'
+  const fixedCosts = run.costProfile?.model === 'fixed-charge-adverse-slippage-v1'
+    && run.costProfile.chargePaise === run.chargePaise
+    && run.costProfile.slippagePaise === run.slippagePaise
+    && fills.every((fill) => fill.chargesPaise === run.chargePaise && fill.slippagePaise === run.slippagePaise)
+  const supported = (zeroCosts || fixedCosts) && run.strategy === 'infosys-sma-cross-v1'
     && run.initialCashPaise === 1_000_000
   const closingEquityPaise = run.frames.at(-1)?.equityPaise ?? run.initialCashPaise
   const netPnlPaise = closingEquityPaise - run.initialCashPaise
@@ -215,12 +232,13 @@ export function summarizeReplay(run: ReplayResult) {
     buyFills,
     sellFills: fills.length - buyFills,
     chargesPaise,
+    slippagePaise,
     closingEquityPaise,
-    grossPnlPaise: zeroCosts ? netPnlPaise : undefined,
+    grossPnlPaise: zeroCosts || fixedCosts ? netPnlPaise + chargesPaise + slippagePaise : undefined,
     netPnlPaise,
     netReturn: run.initialCashPaise > 0 ? netPnlPaise / run.initialCashPaise : undefined,
     ...drawdownAtCloses(run.initialCashPaise, closingEquities),
-    benchmark: supported ? (run.stockPool ? buyAndHoldPool(run, run.stockPool) : buyAndHold(run.initialCashPaise, candles)) : undefined,
+    benchmark: supported && zeroCosts ? (run.stockPool ? buyAndHoldPool(run, run.stockPool) : buyAndHold(run.initialCashPaise, candles)) : undefined,
     trades: supported ? (run.stockPool ? closedPoolTrades(run.stockPool, stockFills) : closedTrades(fills)) : undefined,
   }
 }

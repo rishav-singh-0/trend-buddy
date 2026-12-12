@@ -24,8 +24,9 @@ use tokio::process::Command;
 use crate::auth::SessionLease;
 use crate::market_data::{self, StoredCandle};
 use crate::replay_engine::{
-    CHARGES_PAISE, INITIAL_CASH_PAISE, ReplayCandle, ReplayConfig, ReplayFrame, SLIPPAGE_PAISE,
-    run_replay, run_scheduled_replay, run_stock_pool, validate_schedule,
+    INITIAL_CASH_PAISE, ReplayCandle, ReplayConfig, ReplayCosts, ReplayFrame, run_replay,
+    run_scheduled_replay, run_scheduled_replay_with_costs, run_stock_pool,
+    run_stock_pool_with_costs, validate_schedule,
 };
 
 use crate::snapshot_import::{self, ApiError, api_error};
@@ -35,6 +36,8 @@ pub(crate) const STRATEGY: &str = "infosys-sma-cross-v1";
 const ENGINE_VERSION: i16 = 1;
 const SCHEDULED_ENGINE_VERSION: i16 = 2;
 const STOCK_POOL_ENGINE_VERSION: i16 = 3;
+const COSTED_ENGINE_VERSION: i16 = 5;
+const COST_PROFILE_MODEL: &str = "fixed-charge-adverse-slippage-v1";
 const REGULAR_SESSION_ID: &str = "nse-declared-regular-session-v1";
 const WRITER_LOCK: i64 = 741692584;
 const INDIA_OFFSET: FixedOffset = FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap();
@@ -61,6 +64,55 @@ const SAVED_RUNS: &str = "
     LEFT JOIN venues venue ON venue.id = instrument.venue_id
     LEFT JOIN data_sources source ON source.id = series.data_source_id";
 
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CostProfileIdentity {
+    id: i64,
+    name: String,
+    model: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CostProfile {
+    #[serde(flatten)]
+    identity: CostProfileIdentity,
+    #[serde(flatten)]
+    costs: ReplayCosts,
+}
+
+#[derive(FromRow)]
+struct StoredCostProfile {
+    id: i64,
+    name: String,
+    charge_paise: i64,
+    slippage_paise: i64,
+}
+
+impl From<StoredCostProfile> for CostProfile {
+    fn from(stored: StoredCostProfile) -> Self {
+        Self {
+            identity: CostProfileIdentity {
+                id: stored.id,
+                name: stored.name,
+                model: COST_PROFILE_MODEL.to_owned(),
+            },
+            costs: ReplayCosts {
+                charge_paise: stored.charge_paise as u64,
+                slippage_paise: stored.slippage_paise as u64,
+            },
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NewCostProfile {
+    name: String,
+    charge_paise: u64,
+    slippage_paise: u64,
+}
+
 #[derive(FromRow)]
 struct Run {
     id: i64,
@@ -82,6 +134,7 @@ struct Run {
     session_windows: Option<SqlJson<Vec<Range<i64>>>>,
     observed_count: Option<i16>,
     stock_pool: Option<SqlJson<Vec<PinnedStock>>>,
+    cost_profile: Option<SqlJson<CostProfileIdentity>>,
     revision: Option<String>,
     symbol: Option<String>,
     venue: Option<String>,
@@ -116,6 +169,8 @@ struct RunSummary {
     observed_count: Option<i16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stock_pool: Option<Vec<StockCoverage>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cost_profile: Option<CostProfile>,
     start_time: DateTime<Utc>,
     end_time: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -149,22 +204,38 @@ impl Run {
         }
     }
 
+    fn costs(&self) -> ReplayCosts {
+        ReplayCosts {
+            charge_paise: self.charge_paise as u64,
+            slippage_paise: self.slippage_paise as u64,
+        }
+    }
+
     fn metadata_issue(&self) -> Option<ResumeIssue> {
         if self.cursor == self.total_steps {
             return None;
         }
-        let expected_engine = if self.stock_pool.is_some() {
+        let expected_engine = if self.cost_profile.is_some() {
+            COSTED_ENGINE_VERSION
+        } else if self.stock_pool.is_some() {
             STOCK_POOL_ENGINE_VERSION
         } else if self.session_windows.is_some() {
             SCHEDULED_ENGINE_VERSION
         } else {
             ENGINE_VERSION
         };
+        let valid_costs = match &self.cost_profile {
+            Some(profile) => {
+                profile.0.model == COST_PROFILE_MODEL
+                    && self.costs() != ReplayCosts::default()
+                    && self.costs().validate().is_ok()
+            }
+            None => self.costs() == ReplayCosts::default(),
+        };
         if self.engine_version.unwrap_or(ENGINE_VERSION) != expected_engine
             || self.strategy != STRATEGY
             || u64::try_from(self.initial_cash_paise) != Ok(INITIAL_CASH_PAISE)
-            || u64::try_from(self.charge_paise) != Ok(CHARGES_PAISE)
-            || u64::try_from(self.slippage_paise) != Ok(SLIPPAGE_PAISE)
+            || !valid_costs
         {
             return Some(ResumeIssue::IncompatibleEngine);
         }
@@ -211,6 +282,10 @@ impl Run {
                 .stock_pool
                 .as_ref()
                 .map(|pool| pool.0.iter().map(|stock| stock.coverage.clone()).collect()),
+            cost_profile: self.cost_profile.as_ref().map(|profile| CostProfile {
+                identity: profile.0.clone(),
+                costs: self.costs(),
+            }),
             start_time: self.start_time,
             end_time: self.end_time,
             resume_issue: issue.map(ResumeIssue::message),
@@ -304,6 +379,7 @@ struct StartReplay {
     slow_period: usize,
     selection: Option<Selection>,
     pool: Option<PoolSelection>,
+    cost_profile_id: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -571,6 +647,10 @@ pub fn routes(pool: PgPool) -> Router {
     Router::new()
         .route("/replays", get(latest).post(create))
         .route("/replays/history", get(history))
+        .route(
+            "/replays/cost-profiles",
+            get(cost_profiles).post(create_cost_profile),
+        )
         .route("/replays/{id}", get(read))
         .route("/replays/{id}/advance", post(advance))
         .route("/replays/{id}/events", get(events))
@@ -602,6 +682,61 @@ async fn history(State(pool): State<PgPool>) -> Result<Json<Vec<RunSummary>>, Ap
     Ok(Json(summaries))
 }
 
+async fn cost_profiles(State(pool): State<PgPool>) -> Result<Json<Vec<CostProfile>>, ApiError> {
+    let profiles = sqlx::query_as::<_, StoredCostProfile>(
+        "SELECT id, name, charge_paise, slippage_paise FROM replay_cost_profiles ORDER BY name",
+    )
+    .fetch_all(&pool)
+    .await
+    .map_err(database_error)?;
+    Ok(Json(profiles.into_iter().map(CostProfile::from).collect()))
+}
+
+async fn create_cost_profile(
+    State(pool): State<PgPool>,
+    payload: Result<Json<NewCostProfile>, JsonRejection>,
+) -> Result<(StatusCode, Json<CostProfile>), ApiError> {
+    let Json(request) = payload.map_err(|error| api_error(error.status(), error.body_text()))?;
+    let name = request.name.trim();
+    if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
+        return Err(api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Enter a profile name of 1 to 80 characters",
+        ));
+    }
+    let costs = ReplayCosts {
+        charge_paise: request.charge_paise,
+        slippage_paise: request.slippage_paise,
+    };
+    costs
+        .validate()
+        .map_err(|error| api_error(StatusCode::UNPROCESSABLE_ENTITY, error.to_string()))?;
+    if costs == ReplayCosts::default() {
+        return Err(api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Enter a positive charge or slippage for a cost profile",
+        ));
+    }
+    let profile = sqlx::query_as::<_, StoredCostProfile>(
+        "INSERT INTO replay_cost_profiles (name, charge_paise, slippage_paise)
+         VALUES ($1, $2, $3) ON CONFLICT (name) DO NOTHING
+         RETURNING id, name, charge_paise, slippage_paise",
+    )
+    .bind(name)
+    .bind(costs.charge_paise as i64)
+    .bind(costs.slippage_paise as i64)
+    .fetch_optional(&pool)
+    .await
+    .map_err(database_error)?
+    .ok_or_else(|| {
+        api_error(
+            StatusCode::CONFLICT,
+            "A simulation cost profile already uses that name",
+        )
+    })?;
+    Ok((StatusCode::CREATED, Json(profile.into())))
+}
+
 async fn create(
     State(pool): State<PgPool>,
     payload: Result<Option<Json<StartReplay>>, JsonRejection>,
@@ -627,8 +762,8 @@ async fn create(
         return view(&pool, run).await;
     }
 
-    let (config, selection, pool_selection) = request.map_or_else(
-        || (ReplayConfig::default(), None, None),
+    let (config, selection, pool_selection, profile_id) = request.map_or_else(
+        || (ReplayConfig::default(), None, None, None),
         |Json(request)| {
             (
                 ReplayConfig {
@@ -637,6 +772,7 @@ async fn create(
                 },
                 request.selection,
                 request.pool,
+                request.cost_profile_id,
             )
         },
     );
@@ -646,6 +782,26 @@ async fn create(
             "Choose either a single stock or a stock pool",
         ));
     }
+    let profile =
+        if let Some(id) = profile_id {
+            let stored = sqlx::query_as::<_, StoredCostProfile>(
+            "SELECT id, name, charge_paise, slippage_paise FROM replay_cost_profiles WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(database_error)?
+        .ok_or_else(|| api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Choose a saved named simulation cost profile for a costed replay",
+        ))?;
+            Some(CostProfile::from(stored))
+        } else {
+            None
+        };
+    let costs = profile
+        .as_ref()
+        .map_or_else(ReplayCosts::default, |profile| profile.costs);
     let is_example = selection.is_none() && pool_selection.is_none();
     if is_example && let Some(run) = &existing {
         let (start, end) = market_data::infosys_bounds();
@@ -702,13 +858,16 @@ async fn create(
         .await
         .map_err(database_error)?;
         let pin = pin_stock(stock, revision.clone(), &rows).map_err(internal_error)?;
-        validate_stock_candles(rows, stock, config)?;
+        validate_stock_candles(rows, stock, config, costs)?;
         pins.push(pin);
     }
 
     let id = if let Some(run) = existing {
         if run.strategy != STRATEGY
             || config != run.config()
+            || costs != run.costs()
+            || profile.as_ref().map(|profile| &profile.identity)
+                != run.cost_profile.as_ref().map(|profile| &profile.0)
             || input.revision_id != run.snapshot_revision_id
             || input.series_id != run.series_id
             || input.start != run.start_time
@@ -755,7 +914,7 @@ async fn create(
                 calendar_id.map(|calendar| (calendar, input.windows.as_slice())),
             );
             let observed_count = i16::try_from(rows.len()).map_err(internal_error)?;
-            validate_stock_candles(rows, input, config)?;
+            validate_stock_candles(rows, input, config, costs)?;
             (
                 fingerprint,
                 observed_count,
@@ -770,8 +929,8 @@ async fn create(
             "INSERT INTO replay_runs (
                 snapshot_revision_id, series_id, start_time, end_time, strategy,
                 fast_period, slow_period, initial_cash_paise, charge_paise, slippage_paise, total_steps,
-                engine_version, candle_fingerprint, calendar_id, session_windows, observed_count, stock_pool
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+                engine_version, candle_fingerprint, calendar_id, session_windows, observed_count, stock_pool, cost_profile
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
              RETURNING id",
         )
         .bind(input.revision_id)
@@ -782,15 +941,16 @@ async fn create(
         .bind(i16::try_from(config.fast_period).map_err(internal_error)?)
         .bind(i16::try_from(config.slow_period).map_err(internal_error)?)
         .bind(i64::try_from(INITIAL_CASH_PAISE).map_err(internal_error)?)
-        .bind(i64::try_from(CHARGES_PAISE).map_err(internal_error)?)
-        .bind(i64::try_from(SLIPPAGE_PAISE).map_err(internal_error)?)
+        .bind(costs.charge_paise as i64)
+        .bind(costs.slippage_paise as i64)
         .bind(total_steps)
-        .bind(engine_version)
+        .bind(if profile.is_some() { COSTED_ENGINE_VERSION } else { engine_version })
         .bind(fingerprint.as_slice())
         .bind(calendar_id)
         .bind(calendar_id.map(|_| SqlJson(&input.windows)))
         .bind(calendar_id.map(|_| observed_count))
         .bind((!pins.is_empty()).then_some(SqlJson(&pins)))
+        .bind(profile.as_ref().map(|profile| SqlJson(&profile.identity)))
         .fetch_one(&mut *transaction)
         .await
         .map_err(database_error)?
@@ -803,6 +963,7 @@ fn validate_stock_candles(
     rows: Vec<StoredCandle>,
     input: &ReplayInput,
     config: ReplayConfig,
+    costs: ReplayCosts,
 ) -> Result<(), ApiError> {
     if rows.is_empty() {
         return Err(api_error(
@@ -814,12 +975,15 @@ fn validate_stock_candles(
         ));
     }
     replay_candles(rows, input.price_scale)
-        .and_then(|candles| validate_schedule(&candles, &input.windows, config))
+        .and_then(|candles| {
+            validate_schedule(&candles, &input.windows, config)?;
+            costs.validate_candles(&candles)
+        })
         .map_err(|error| {
             api_error(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 format!(
-                    "{}: {error}. Choose another snapshot revision or session",
+                    "{}: {error}. Choose another snapshot revision, session or cost profile",
                     input.symbol
                 ),
             )
@@ -1347,7 +1511,11 @@ fn compute_frames(run: &Run, data: ReplayData) -> anyhow::Result<Vec<ReplayFrame
                 .iter()
                 .map(|(instrument, candles)| (*instrument, candles.as_slice()))
                 .collect();
-            run_stock_pool(&stocks, windows, run.config())?
+            if run.cost_profile.is_some() {
+                run_stock_pool_with_costs(&stocks, windows, run.config(), run.costs())?
+            } else {
+                run_stock_pool(&stocks, windows, run.config())?
+            }
         }
         ReplayData::Single(rows) => compute_single_frames(run, rows)?,
     };
@@ -1368,7 +1536,14 @@ fn compute_single_frames(run: &Run, rows: Vec<StoredCandle>) -> anyhow::Result<V
         .as_deref()
         .context("Saved candle symbol unavailable")?;
     let instrument = equity_id(symbol)?;
-    if let Some(windows) = &run.session_windows {
+    if run.cost_profile.is_some() {
+        let single = [run.start_time.timestamp()..run.end_time.timestamp()];
+        let windows = run
+            .session_windows
+            .as_ref()
+            .map_or(single.as_slice(), |windows| windows.0.as_slice());
+        run_scheduled_replay_with_costs(instrument, &candles, windows, run.config(), run.costs())
+    } else if let Some(windows) = &run.session_windows {
         run_scheduled_replay(instrument, &candles, &windows.0, run.config())
     } else {
         run_replay(

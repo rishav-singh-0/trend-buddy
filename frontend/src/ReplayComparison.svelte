@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { marketDateRange } from './market-data'
-  import { stockPoolLabel, summarizeReplay, type ReplayResult, type ReplaySummary, type TradeCounts } from './replay-comparison'
+  import { costProfileLabel, stockPoolLabel, summarizeReplay, type ReplayResult, type ReplaySummary, type TradeCounts } from './replay-comparison'
 
   let { onSignedOut }: { onSignedOut?: () => void } = $props()
 
@@ -46,14 +46,16 @@
     { label: 'Fast average', values: results.map(({ run }) => `${run.config.fastPeriod} candles`) },
     { label: 'Slow average', values: results.map(({ run }) => `${run.config.slowPeriod} candles`) },
     { label: 'Starting cash', values: results.map(({ run }) => inr(run.initialCashPaise)) },
-    { label: 'Charge per fill', values: results.map(({ run }) => inr(run.chargePaise)) },
-    { label: 'Slippage per fill', values: results.map(({ run }) => inr(run.slippagePaise)) },
+    { label: 'Simulation cost profile', values: results.map(({ run }) => costProfileLabel(run.costProfile)) },
+    { label: 'Fixed charge per executed order', values: results.map(({ run }) => inr(run.chargePaise)) },
+    { label: 'Adverse slippage per share', values: results.map(({ run }) => inr(run.slippagePaise)) },
   ])
   let outcomes = $derived([
     { label: 'Buy fills', values: results.map(({ metrics }) => metrics.buyFills) },
     { label: 'Sell fills', values: results.map(({ metrics }) => metrics.sellFills) },
     { label: 'Total simulated charges', values: results.map(({ metrics }) => inr(metrics.chargesPaise)) },
-    { label: 'Gross P&L', values: results.map(({ metrics }) => inr(metrics.grossPnlPaise)) },
+    { label: 'Total simulated slippage', values: results.map(({ metrics }) => inr(metrics.slippagePaise)) },
+    { label: 'P&L before charges and slippage', values: results.map(({ metrics }) => inr(metrics.grossPnlPaise)) },
     { label: 'Net P&L', values: results.map(({ metrics }) => inr(metrics.netPnlPaise)) },
     { label: 'Net return', values: results.map(({ metrics }) => rate(metrics.netReturn)) },
     { label: 'Closing equity', values: results.map(({ metrics }) => inr(metrics.closingEquityPaise)) },
