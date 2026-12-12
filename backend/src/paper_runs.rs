@@ -1261,10 +1261,19 @@ mod tests {
     fn scheduled_ioc_survives_manual_pause_and_gap_requires_review() {
         let mut state = account(vec![test_run(Strategy::EntryOne)]);
         state.advance().unwrap();
+        let reserved = state.balance();
+        assert_eq!(reserved.cash_paise, 10_000_000);
+        assert_eq!(reserved.blocked_paise, 3_040_000);
+        assert_eq!(reserved.available_paise, 6_960_000);
         let run = &mut state.runs[0];
         assert_eq!(run.view.blocked_paise, 3_040_000);
         assert!(action(run, Action::Pause));
         state.advance().unwrap();
+        // The recorded quote fills 8 shares at 150,050 paise and cancels the remaining 12.
+        let settled = state.balance();
+        assert_eq!(settled.cash_paise, 8_799_600);
+        assert_eq!(settled.blocked_paise, 0);
+        assert_eq!(settled.available_paise, 8_799_600);
         let run = &mut state.runs[0];
         assert_eq!(run.view.position_shares, 8);
         assert_eq!(run.view.blocked_paise, 0);

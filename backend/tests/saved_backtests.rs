@@ -441,7 +441,7 @@ async fn saved_replay_waits_for_the_first_observed_open_across_a_weekend(
 
 #[sqlx::test]
 #[ignore = "requires DATABASE_URL for a disposable TimescaleDB instance"]
-async fn stock_pool_reopens_with_each_pinned_revision_and_matches_uninterrupted_finish(
+async fn costed_stock_pool_reopens_with_pending_orders_and_matches_uninterrupted_finish(
     pool: PgPool,
 ) -> anyhow::Result<()> {
     let (app, client, base, _) = start_app(&pool).await?;
@@ -485,14 +485,45 @@ async fn stock_pool_reopens_with_each_pinned_revision_and_matches_uninterrupted_
             .await?;
         stocks.push(json!({"symbol": symbol, "revision": upload["revision"]}));
     }
-    let payload = json!({"fastPeriod": 1, "slowPeriod": 2, "pool": {
+    let cost_profile: Value = client
+        .post(format!("{base}/cost-profiles"))
+        .json(&json!({"name": "Overnight pool fixture", "chargePaise": 16, "slippagePaise": 5}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let zero_cost_payload = json!({"fastPeriod": 1, "slowPeriod": 2, "pool": {
         "sessionDate": "2026-11-27", "endSessionDate": "2026-11-30", "stocks": stocks
     }});
+    let mut payload = zero_cost_payload.clone();
+    payload["costProfileId"] = cost_profile["id"].clone();
+    let reference: Value = client
+        .post(&base)
+        .json(&payload)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let reference_id = reference["id"]
+        .as_i64()
+        .context("missing reference run ID")?;
+    let uninterrupted: Value = client
+        .post(format!("{base}/{reference_id}/advance"))
+        .json(&json!({"action": "finish", "expectedCursor": 0}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+
     let response = client.post(&base).json(&payload).send().await?;
     let status = response.status();
     let started: Value = response.json().await?;
     assert_eq!(status, StatusCode::OK, "{started}");
     assert_eq!(started["totalSteps"], 750);
+    assert_eq!(started["costProfile"], cost_profile);
     for i in 0..2 {
         assert_eq!(started["stockPool"][i]["symbol"], stocks[i]["symbol"]);
         assert_eq!(started["stockPool"][i]["revision"], stocks[i]["revision"]);
@@ -504,7 +535,7 @@ async fn stock_pool_reopens_with_each_pinned_revision_and_matches_uninterrupted_
             .bind(id)
             .fetch_one(&pool)
             .await?;
-    assert_eq!(engine_version, 4);
+    assert_eq!(engine_version, 5);
     let first: Value = client
         .post(format!("{base}/{id}/advance"))
         .json(&json!({"action": "step", "expectedCursor": 0}))
@@ -557,6 +588,49 @@ async fn stock_pool_reopens_with_each_pinned_revision_and_matches_uninterrupted_
         .execute(&pool)
         .await?;
 
+    // Seed the uneventful prefix from the uninterrupted run. Step the Friday close
+    // through the API so the worker checks that prefix and commits both intents.
+    let mut transaction = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO replay_steps (run_id, step_number, frame)
+         SELECT $1, step_number, frame FROM replay_steps
+         WHERE run_id = $2 AND step_number BETWEEN 2 AND 374",
+    )
+    .bind(id)
+    .bind(reference_id)
+    .execute(&mut *transaction)
+    .await?;
+    sqlx::query("UPDATE replay_runs SET cursor = 374 WHERE id = $1")
+        .bind(id)
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
+    let overnight: Value = client
+        .post(format!("{base}/{id}/advance"))
+        .json(&json!({"action": "step", "expectedCursor": 374}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(overnight["cursor"], 375);
+    // Two buy intents reserve ₹5,000 and ₹4,900, each with 5 paise of slippage and 16 paise of charges.
+    assert_eq!(overnight["cashPaise"], 1_000_000);
+    assert_eq!(overnight["spendableCashPaise"], 9_958);
+    let queued = overnight["frames"][374]["stockPool"]["events"]
+        .as_array()
+        .context("missing overnight pool events")?;
+    let pending_order_id = |symbol| -> anyhow::Result<&str> {
+        queued
+            .iter()
+            .find(|event| event["symbol"] == symbol && event["status"] == "queued")
+            .and_then(|event| event["orderId"].as_str())
+            .context("missing queued buy order ID")
+    };
+    let tcs_order_id = pending_order_id("TCS")?;
+    let infy_order_id = pending_order_id("INFY")?;
+    assert_ne!(tcs_order_id, infy_order_id);
+
     drop(app);
     let (_app, client, base, _) = start_app(&pool).await?;
     let reopened: Value = client
@@ -566,34 +640,51 @@ async fn stock_pool_reopens_with_each_pinned_revision_and_matches_uninterrupted_
         .error_for_status()?
         .json()
         .await?;
-    assert_eq!(reopened, first);
-    let finished: Value = client
+    assert_eq!(reopened, overnight);
+    let opened: Value = client
         .post(format!("{base}/{id}/advance"))
-        .json(&json!({"action": "finish", "expectedCursor": 1}))
+        .json(&json!({"action": "step", "expectedCursor": 375}))
         .send()
         .await?
         .error_for_status()?
         .json()
         .await?;
-    assert_eq!(finished["frames"][0], first["frames"][0]);
-    assert_eq!(finished["frames"][374]["spendableCashPaise"], 10_000);
+    assert_eq!(opened["cursor"], 376);
+    let opening_prefix = opened["frames"]
+        .as_array()
+        .context("missing opening frames")?;
     assert_eq!(
-        finished["frames"][375]["stockPool"]["stocks"][0]["shares"],
-        1
+        opening_prefix[..375],
+        overnight["frames"].as_array().unwrap()[..]
     );
-    assert!(
-        finished["frames"][375]["stockPool"]["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|event| event["symbol"] == "INFY" && event["type"] == "openingMissed")
-    );
-    assert!(
-        finished["frames"][375]["stockPool"]["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|event| event["symbol"] == "INFY" && event["status"] == "insufficientCash")
+    let open = &opening_prefix[375];
+    assert_eq!(open["stockPool"]["stocks"][0]["shares"], 1);
+    assert_eq!(open["cashPaise"], 499_979);
+    assert_eq!(open["spendableCashPaise"], 499_979);
+    assert_eq!(open["stockPool"]["stocks"][1]["shares"], 0);
+    let opening_events = open["stockPool"]["events"].as_array().unwrap();
+    assert!(opening_events.iter().any(|event| event["symbol"] == "TCS"
+        && event["type"] == "fill"
+        && event["orderId"] == tcs_order_id
+        && event["pricePaise"] == 500_005
+        && event["chargesPaise"] == 16));
+    assert!(opening_events.iter().any(|event| event["symbol"] == "INFY"
+        && event["type"] == "openingMissed"
+        && event["orderId"] == infy_order_id));
+    assert!(opening_events.iter().any(|event| event["symbol"] == "INFY"
+        && event["status"] == "insufficientCash"
+        && event["orderId"] == infy_order_id));
+    let finished: Value = client
+        .post(format!("{base}/{id}/advance"))
+        .json(&json!({"action": "finish", "expectedCursor": 376}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(
+        finished["frames"].as_array().unwrap()[..376],
+        opening_prefix[..]
     );
     assert!(
         finished["frames"][749]["stockPool"]["events"]
@@ -602,32 +693,35 @@ async fn stock_pool_reopens_with_each_pinned_revision_and_matches_uninterrupted_
             .iter()
             .any(|event| event["symbol"] == "TCS"
                 && event["cutoff"] == true
-                && event["pricePaise"] == 530_000)
+                && event["pricePaise"] == 529_995
+                && event["chargesPaise"] == 16)
     );
-    assert_eq!(finished["equityPaise"], 1_030_000);
+    assert_eq!(finished["cashPaise"], 1_029_958);
+    assert_eq!(finished["spendableCashPaise"], 1_029_958);
+    assert_eq!(finished["equityPaise"], 1_029_958);
+    let completed: Value = client
+        .get(format!("{base}/{id}"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(completed, finished);
 
-    let second: Value = client
-        .post(&base)
-        .json(&payload)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    let second_id = second["id"].as_i64().context("missing next run ID")?;
-    let uninterrupted: Value = client
-        .post(format!("{base}/{second_id}/advance"))
-        .json(&json!({"action": "finish", "expectedCursor": 0}))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
     assert_eq!(uninterrupted["frames"], finished["frames"]);
+    for field in [
+        "cashPaise",
+        "spendableCashPaise",
+        "equityPaise",
+        "shares",
+        "costProfile",
+    ] {
+        assert_eq!(uninterrupted[field], finished[field], "{field}");
+    }
 
     let legacy: Value = client
         .post(&base)
-        .json(&payload)
+        .json(&zero_cost_payload)
         .send()
         .await?
         .error_for_status()?
@@ -653,7 +747,7 @@ async fn stock_pool_reopens_with_each_pinned_revision_and_matches_uninterrupted_
             .iter()
             .any(|event| event["symbol"] == "INFY" && event["status"] == "insufficientCash")
     );
-    assert_eq!(legacy_finished["equityPaise"], finished["equityPaise"]);
+    assert_eq!(legacy_finished["equityPaise"], 1_030_000);
     Ok(())
 }
 
