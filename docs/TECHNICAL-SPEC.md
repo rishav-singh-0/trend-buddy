@@ -105,7 +105,7 @@ Adopt NautilusTrader for replay if these fixtures pass with its public API and T
 
 ## Decisions before financial results can be accepted
 
-Version the charge schedule, daily rounding, and NSE settlement calendar. Track broker buying credit separately from settled cash and reconcile eligible proceeds without double counting. Reserve a market buy using the signal close, slippage, and estimated charges. Recheck the full cost at the actual open before matching and reject the order if funding is insufficient. The first import accepts declared regular sessions with raw or unknown adjustment. Corporate actions and exceptional sessions need their own policy before import support expands.
+Version the charge schedule, daily rounding, and NSE settlement calendar. Pin the selected named simulation cost profile for a costed date without a verified tariff. Allocate shared account-day charges by applicable fill value and reconcile rounding against the single account charge. Track broker buying credit separately from settled cash and reconcile eligible proceeds without double counting. Reserve a market buy using the signal close, slippage, and estimated charges. Recheck the full cost at the actual open before matching and reject the order if funding is insufficient. The first import accepts declared regular sessions with raw or unknown adjustment. Corporate actions and exceptional sessions need their own policy before import support expands.
 
 ## Paper operation
 
