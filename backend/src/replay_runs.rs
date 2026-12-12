@@ -1093,6 +1093,7 @@ async fn events(
 
 async fn advance(
     State(pool): State<PgPool>,
+    current: Option<Extension<CompiledBuild>>,
     Path(id): Path<i64>,
     Json(request): Json<Advance>,
 ) -> Result<Json<RunView>, ApiError> {
@@ -1106,7 +1107,8 @@ async fn advance(
         action: request.action,
         expected_cursor,
     };
-    match tokio::time::timeout(WORKER_TIMEOUT, invoke_worker(&pool, &run, command)).await {
+    let current = current.as_ref().map(|Extension(build)| build);
+    match tokio::time::timeout(WORKER_TIMEOUT, invoke_worker(&pool, &run, current, command)).await {
         Ok(Ok(WorkerResult::Committed { cursor })) => {
             let run = load_run(&pool, id).await?;
             if run.cursor < cursor {
@@ -1216,28 +1218,46 @@ async fn committed_frames(
 async fn invoke_worker(
     pool: &PgPool,
     run: &Run,
+    current: Option<&CompiledBuild>,
     command: WorkerCommand,
 ) -> anyhow::Result<WorkerResult> {
     if let Some(issue) = run.metadata_issue() {
         return Ok(WorkerResult::Blocked { issue });
     }
     let build = run.compiled_build.as_deref();
-    let retained = if let Some(build) = build {
-        match build.executable(pool, &run.strategy).await? {
-            Ok(executable) => Some(executable),
-            Err(issue) => {
+    let mut retained = None;
+    let path = if let Some(build) = build {
+        let installed = if current == Some(build) {
+            let mut connection = pool.acquire().await?;
+            if let Some(issue) = build.issue(&mut connection, &run.strategy).await? {
                 return Ok(WorkerResult::Blocked {
                     issue: ResumeIssue::Artifact(issue),
                 });
             }
+            build.installed_path().await?
+        } else {
+            None
+        };
+        if let Some(path) = installed {
+            path
+        } else {
+            match build.executable(pool, &run.strategy).await? {
+                Ok(executable) => {
+                    let path = executable.path().to_path_buf();
+                    retained = Some(executable);
+                    path
+                }
+                Err(issue) => {
+                    return Ok(WorkerResult::Blocked {
+                        issue: ResumeIssue::Artifact(issue),
+                    });
+                }
+            }
         }
     } else {
-        None
+        std::env::current_exe()?
     };
-    let mut process = Command::new(match &retained {
-        Some(worker) => worker.path().to_path_buf(),
-        None => std::env::current_exe()?,
-    });
+    let mut process = Command::new(path);
     process
         .arg("--replay-worker")
         .env_clear()
@@ -1253,7 +1273,7 @@ async fn invoke_worker(
     }
     let mut child = match process.spawn() {
         Ok(child) => child,
-        Err(error) if retained.is_some() => {
+        Err(error) if build.is_some() => {
             eprintln!("Could not start retained replay worker: {error:#}");
             return Ok(WorkerResult::Blocked {
                 issue: ResumeIssue::Artifact(ArtifactIssue::Launch),
@@ -1269,10 +1289,14 @@ async fn invoke_worker(
 
     let stdout = child.stdout.take().context("Worker stdout unavailable")?;
     let mut lines = BufReader::new(stdout).lines();
-    let response = lines
-        .next_line()
-        .await?
-        .context("Missing worker response")?;
+    let response = lines.next_line().await?;
+    if response.is_none() && build.is_some() {
+        child.wait().await?;
+        return Ok(WorkerResult::Blocked {
+            issue: ResumeIssue::Artifact(ArtifactIssue::Launch),
+        });
+    }
+    let response = response.context("Missing worker response")?;
     ensure!(
         lines.next_line().await?.is_none(),
         "Unexpected worker output"
@@ -1281,6 +1305,7 @@ async fn invoke_worker(
         child.wait().await?.success(),
         "Replay worker exited unsuccessfully"
     );
+    drop(retained);
     serde_json::from_str(&response).context("Invalid replay worker response")
 }
 

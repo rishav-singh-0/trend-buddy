@@ -56,8 +56,11 @@
     }
   }
 
-  function detailLink(strategy: string, preset?: string) {
-    return `/strategies/${encodeURIComponent(strategy)}${preset ? '?' + new URLSearchParams({ preset }) : ''}`
+  function detailLink(strategy: string, preset?: string, checksum?: string) {
+    const query = new URLSearchParams()
+    if (preset) query.set('preset', preset)
+    if (checksum) query.set('workerChecksum', checksum)
+    return `/strategies/${encodeURIComponent(strategy)}${query.size ? '?' + query : ''}`
   }
 
   function setupLink(fast: number, slow: number) {
@@ -117,7 +120,7 @@
     <h2 id="compiled-versions">Compiled versions</h2>
     <div class="panel body">
       {#each builds as build (build.workerChecksum)}
-        <p><a href={detailLink(build.strategyVersion)}>{compiledBuildLabel(build)}</a> · {build.runtime}</p>
+        <p><a href={detailLink(build.strategyVersion, undefined, build.workerChecksum)}>{compiledBuildLabel(build)}</a> · {build.runtime}</p>
       {:else}
         <p role="status">No compiled versions are available on this deployment.</p>
       {/each}

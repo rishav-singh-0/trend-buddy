@@ -29,7 +29,8 @@
         results[0].run.sessionDate !== results[1].run.sessionDate ||
         results[0].run.endSessionDate !== results[1].run.endSessionDate ? 'market ranges' : '',
         results[0].run.calendarId !== results[1].run.calendarId ? 'market calendars' : '',
-        results[0].run.compiledBuild?.workerChecksum !== results[1].run.compiledBuild?.workerChecksum ? 'compiled worker builds' : '',
+        results[0].run.compiledBuild && results[1].run.compiledBuild &&
+        results[0].run.compiledBuild.workerChecksum !== results[1].run.compiledBuild.workerChecksum ? 'compiled worker builds' : '',
         results[0].run.interval !== results[1].run.interval ? 'candle intervals' : '',
         results[0].run.initialCashPaise !== results[1].run.initialCashPaise ? 'starting cash' : '',
       ].filter(Boolean).join(', ')

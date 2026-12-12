@@ -1018,6 +1018,9 @@
           <div>
             <h1>{replayTitle}</h1>
             <p class="muted">{[replay.venue, replay.stockPool ? undefined : replay.symbol, replay.strategy].filter(Boolean).join(' · ')}</p>
+            {#if replay.compiledBuild}
+              <p class="muted">Compiled worker <a href={`/strategies/${encodeURIComponent(replay.strategy)}?workerChecksum=${replay.compiledBuild.workerChecksum}`} title={replay.compiledBuild.workerChecksum}>{replay.compiledBuild.workerChecksum.slice(0, 12)}</a> · {replay.compiledBuild.runtime}</p>
+            {/if}
             <p class="muted">{marketDateRange(replay.sessionDate, replay.endSessionDate)} · {marketTime(startTime)}–{marketTime(endTime)} IST</p>
           </div>
           {#if replay.stockPool}
@@ -1172,9 +1175,6 @@
           <div><dt>Net return</dt><dd>{rate(savedPerformance.netReturn)}</dd></div>
           <div><dt>Fills</dt><dd>{quantity.format(savedPerformance.buyFills + savedPerformance.sellFills)}</dd></div>
           <div><dt>Simulation cost profile</dt><dd>{costProfileLabel(replay.costProfile)}</dd></div>
-          {#if replay.compiledBuild}
-            <div><dt>Compiled build</dt><dd>{compiledBuildLabel(replay.compiledBuild)}</dd></div>
-          {/if}
           {#if replay.costProfile}
             <div><dt>Fixed charge per executed order</dt><dd>{inr(replay.chargePaise)}</dd></div>
             <div><dt>Adverse slippage per share</dt><dd>{inr(replay.slippagePaise)}</dd></div>

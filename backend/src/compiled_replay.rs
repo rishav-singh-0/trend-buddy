@@ -63,14 +63,17 @@ fn checksum(contents: &[u8]) -> String {
     format!("{:x}", Sha256::digest(contents))
 }
 
-fn running_executable() -> anyhow::Result<Vec<u8>> {
-    // Linux can read the running executable even when a deployment replaces its path.
-    let path = if cfg!(target_os = "linux") {
-        PathBuf::from("/proc/self/exe")
+fn running_path() -> std::io::Result<PathBuf> {
+    if cfg!(target_os = "linux") {
+        // Use the process's executable inode even if a deployment replaces the installed path.
+        Ok(PathBuf::from(format!("/proc/{}/exe", std::process::id())))
     } else {
-        std::env::current_exe()?
-    };
-    fs::read(path).context("Read the deploy-built replay worker")
+        std::env::current_exe()
+    }
+}
+
+fn running_executable() -> anyhow::Result<Vec<u8>> {
+    fs::read(running_path()?).context("Read the deploy-built replay worker")
 }
 
 pub async fn running_checksum() -> anyhow::Result<String> {
@@ -150,6 +153,20 @@ impl CompiledBuild {
             Some((true, false)) => Some(ArtifactIssue::Corrupt),
             Some((true, true)) => None,
         })
+    }
+
+    pub async fn installed_path(&self) -> anyhow::Result<Option<PathBuf>> {
+        // On Linux the in-use inode cannot be overwritten. On other Unix hosts,
+        // fall back to the retained bytes if the installed path changed.
+        if cfg!(target_os = "linux")
+            || running_checksum()
+                .await
+                .is_ok_and(|checksum| checksum == self.worker_checksum)
+        {
+            Ok(Some(running_path()?))
+        } else {
+            Ok(None)
+        }
     }
 
     pub async fn executable(

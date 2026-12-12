@@ -33,3 +33,11 @@ tower-http = { version = "0.6", features = ["fs"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+
+# Replay workers hash the executable on launch. Optimize SHA-256 even in builds
+# that keep the application and large replay dependencies unoptimized.
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
