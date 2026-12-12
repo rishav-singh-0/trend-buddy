@@ -1,9 +1,7 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte'
+  import { isActive, needsFeedReview, type FeedStatus, type PlaybackStatus, type RunStatus } from './paper-runs'
 
-  type RunStatus = 'running' | 'paused' | 'closing' | 'softClosed' | 'squaredOff'
-  type FeedStatus = 'available' | 'interrupted' | 'awaitingReview' | 'exhausted'
-  type PlaybackStatus = 'ready' | 'available' | 'interrupted' | 'exhausted'
   type CloseAction = 'softClose' | 'squareOff'
   type RunAction = CloseAction | 'pause' | 'reconcile' | 'resume' | 'setAllocation'
   interface CloseSnapshot {
@@ -84,6 +82,7 @@
 
   let { onSignedOut }: { onSignedOut: () => void } = $props()
   let overview = $state.raw<Overview>()
+  let historicalRun = $state.raw<Run>()
   let location = $state(window.location.pathname.replace(/\/$/, ''))
   let pauseDialog = $state<HTMLDialogElement>()
   let selectedId = $derived(Number(/^\/paper\/runs\/(\d+)(?:\/close)?$/.exec(location)?.[1]))
@@ -102,7 +101,7 @@
   let allocation = $state<number | undefined>(50_000)
   let shares = $state<number | undefined>()
   let changedAllocation = $state<number | undefined>()
-  let closeReview = $state<{ id: number; action: CloseAction; snapshot: CloseSnapshot; confirmed?: boolean }>()
+  let closeReview = $state<{ id: number; action: CloseAction; snapshot: CloseSnapshot; status: RunStatus }>()
   const lifecycle = new AbortController()
   const endpoint = '/api/paper-runs'
   const money = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' })
@@ -121,7 +120,7 @@
     running: 'Running', paused: 'Paused', closing: 'Closing', softClosed: 'Soft-closed', squaredOff: 'Closed · Flat',
   }
   const feedLabels: Record<FeedStatus, string> = {
-    available: 'Available', interrupted: 'Interrupted', awaitingReview: 'Awaiting review', exhausted: 'Recording ended',
+    available: 'Available', interrupted: 'Interrupted', awaitingReview: 'Reconciled · Awaiting resume', exhausted: 'Recording ended',
   }
   const playbackLabels: Record<PlaybackStatus, string> = {
     ready: 'Paper feed unavailable', available: 'Feed healthy', interrupted: 'Feed stale', exhausted: 'Recording ended',
@@ -137,7 +136,8 @@
   }
   let canStartRun = $derived(overview?.playback.status === 'available')
   let playbackInUse = $derived(overview?.runs.some((run) => run.strategyActive || run.status === 'closing') ?? false)
-  let selected = $derived(overview?.runs.find((run) => run.id === selectedId))
+  let selected = $derived(overview?.runs.find((run) => run.id === selectedId)
+    ?? (historicalRun?.id === selectedId ? historicalRun : undefined))
   let activeStrategy = $derived(overview?.runs.find((run) => run.strategy === strategy && run.strategyActive))
   let recoveryRun = $derived(overview?.runs.find(needsFeedReview))
   let latestValuation = $derived(overview?.runs.reduce<string | null>((latest, run) => {
@@ -146,7 +146,7 @@
   }, null))
   let running = $derived(overview?.runs.some((run) => run.status === 'running') ?? false)
   let feedLabel = $derived(recoveryRun?.feedStatus === 'awaitingReview'
-    ? 'Awaiting review' : overview ? playbackLabels[overview.playback.status] : '')
+    ? feedLabels.awaitingReview : overview ? playbackLabels[overview.playback.status] : '')
   let activeRuns = $derived(runs.filter(isActive))
   let retainedRuns = $derived(runs.filter((run) => run.status === 'softClosed' && run.positionShares > 0))
   let completedRuns = $derived(runs.filter((run) => !isActive(run) && !retainedRuns.includes(run)))
@@ -162,13 +162,7 @@
   $effect(() => {
     const run = selected
     if (!closePage || !run || closeReview?.id === run.id) return
-    const action = run.status === 'running' || run.status === 'paused' ||
-      (run.status === 'softClosed' && run.positionShares === 0) ? 'softClose' : 'squareOff'
-    closeReview = {
-      id: run.id, action, snapshot: closeSnapshot(run),
-      confirmed: run.status === 'closing' || run.status === 'squaredOff' ||
-        (run.status === 'softClosed' && run.positionShares === 0),
-    }
+    prepareClose(run, run.status === 'closing' || run.status === 'squaredOff' ? 'squareOff' : 'softClose')
   })
   let runs = $derived([...(overview?.runs ?? [])].sort((first, second) =>
     Number(needsAttention(second)) - Number(needsAttention(first)) || second.id - first.id))
@@ -199,17 +193,13 @@
       snapshot.expectedBlockedPaise !== run.blockedPaise || snapshot.expectedEventCount !== run.events.length
   }
 
-  function isActive(run: Run) {
-    return run.status === 'running' || run.status === 'paused' || run.status === 'closing'
+  function prepareClose(run: Run, action: CloseAction) {
+    closeReview = { id: run.id, action, status: run.status, snapshot: closeSnapshot(run) }
   }
 
   function canClose(run: Run, action: CloseAction) {
     if (action === 'softClose') return isActive(run)
     return run.status === 'running' || run.status === 'paused' || (run.status === 'softClosed' && run.positionShares > 0)
-  }
-
-  function needsFeedReview(run: Run) {
-    return isActive(run) && (run.feedStatus === 'interrupted' || run.feedStatus === 'awaitingReview')
   }
 
   function needsAttention(run: Run) {
@@ -221,9 +211,12 @@
     return label.charAt(0).toUpperCase() + label.slice(1)
   }
 
+  class RunNotFound extends Error {}
+
   async function request<T>(path = '', method = 'GET', payload?: object): Promise<T> {
     const response = await fetch(`${endpoint}${path}`, {
       method,
+      cache: 'no-store',
       signal: lifecycle.signal,
       ...(payload ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) } : {}),
     })
@@ -232,6 +225,7 @@
       onSignedOut()
       throw new Error('Session expired.')
     }
+    if (response.status === 404 && method === 'GET' && path) throw new RunNotFound()
     if (!response.ok) {
       const detail = await response.json().catch(() => undefined)
       throw new Error(detail?.message ?? detail?.error ?? 'The paper account request failed. Try again.')
@@ -243,16 +237,26 @@
     if (refreshing || busy || lifecycle.signal.aborted) return
     refreshing = true
     const version = mutationVersion
+    const pathAtStart = location
+    const id = selectedId
     try {
       const result = await request<Overview>()
       if (version !== mutationVersion || lifecycle.signal.aborted) return
       overview = result
+      if (id && id === selectedId && !result.runs.some((run) => run.id === id)) {
+        const detail = await request<RunResult>(`/${id}`).catch((error) => {
+          if (!(error instanceof RunNotFound)) throw error
+          return undefined
+        })
+        if (version !== mutationVersion || lifecycle.signal.aborted) return
+        if (id === selectedId) historicalRun = detail?.run
+      }
       refreshError = ''
     } catch (error) {
       if (version === mutationVersion && !lifecycle.signal.aborted) refreshError = (error as Error).message
     } finally {
       refreshing = false
-      if (version !== mutationVersion && !busy) void refresh()
+      if ((version !== mutationVersion || pathAtStart !== location) && !busy) void refresh()
     }
   }
 
@@ -273,6 +277,7 @@
     closeReview = undefined
     actionError = ''
     feedback = ''
+    if (selectedId) void refresh()
     await tick()
     heading?.focus()
   }
@@ -285,7 +290,7 @@
   }
 
   function runStatus(run: Run) {
-    if (isActive(run) && run.feedStatus === 'awaitingReview') return 'Reconciliation required'
+    if (isActive(run) && run.feedStatus === 'awaitingReview') return 'Reconciled · Awaiting resume'
     if (isActive(run) && run.feedStatus === 'interrupted') return 'Paused during feed gap'
     return runLabels[run.status]
   }
@@ -333,11 +338,7 @@
   async function runAction(run: Run, action: RunAction, allocationPaise?: number, expectedClose?: CloseSnapshot) {
     await perform(actionLabels[action], async () => {
       updateRun(await request<RunResult>(`/${run.id}/actions`, 'POST', { action, allocationPaise, ...expectedClose }))
-      if ((action === 'softClose' || action === 'squareOff') && closeReview?.id === run.id) {
-        closeReview = { ...closeReview, confirmed: true }
-      } else {
-        feedback = actionFeedback[action]
-      }
+      if (!closePage || (action !== 'softClose' && action !== 'squareOff')) feedback = actionFeedback[action]
     })
   }
 
@@ -369,7 +370,8 @@
     window.addEventListener('popstate', restoreLocation)
     const interval = window.setInterval(() => {
       if (overview?.playback.status === 'available' ||
-        overview?.runs.some((run) => run.status === 'closing' && run.feedStatus === 'available')) void refresh()
+        overview?.runs.some((run) => run.status === 'closing' && run.feedStatus === 'available') ||
+        (closePage && selected && selected.status !== 'squaredOff')) void refresh()
     }, 1_000)
     return () => {
       window.clearInterval(interval)
@@ -436,8 +438,8 @@
         <button type="button" disabled={!!busy} onclick={() => runAction(run, 'resume')}>{run.status === 'closing' ? 'Resume square-off' : 'Resume run'}</button>
       {/if}
       {#if run.status === 'running' || run.status === 'paused'}<a href="#run-allocation">Change allocation</a>{/if}
-      {#if canClose(run, 'softClose') || canClose(run, 'squareOff') || run.status === 'squaredOff'}
-        <a href={`${runPath(run)}/close`} onclick={follow}>{run.status === 'closing' ? 'Review close progress' : run.status === 'squaredOff' ? 'View close result' : 'Review close'}</a>
+      {#if canClose(run, 'softClose') || canClose(run, 'squareOff') || run.status === 'squaredOff' || run.status === 'softClosed'}
+        <a href={`${runPath(run)}/close`} onclick={follow}>{run.status === 'closing' ? 'Review close progress' : !isActive(run) ? 'View close result' : 'Review close'}</a>
       {/if}
     </div>
   </header>
@@ -518,15 +520,20 @@
   {#if closePage}
     {#if closeReview}
       {@const review = closeReview}
-      {@const changed = !review.confirmed && closeChanged(run, review.snapshot)}
-      {@const completed = review.confirmed && (run.status === 'softClosed' || run.status === 'squaredOff')}
-      {@const sold = fills.filter(({ order }) => order.side.toLowerCase() === 'sell').reduce((sum, { fill }) => sum + fill.shares, 0)}
+      {@const completed = run.status === 'softClosed' || run.status === 'squaredOff'}
+      {@const closing = run.status === 'closing'}
+      {@const alternate = (run.status === 'softClosed' && review.status === 'softClosed' && review.action === 'squareOff') ||
+        (closing && review.status === 'closing' && review.action === 'softClose' && run.feedStatus === 'exhausted')}
+      {@const reviewing = ((!completed && !closing) || alternate) && canClose(run, review.action)}
+      {@const changed = reviewing && closeChanged(run, review.snapshot)}
+      {@const sold = run.orders.filter((order) => order.side === 'sell').reduce((total, order) => total + order.filledShares, 0)}
       <div class="panel close-review">
         <div class="close-grid">
           <section class="close-group close-type">
             <h2>Close type</h2>
-            {#if review.confirmed || run.status === 'softClosed'}
-              <strong>{actionLabels[review.action]}</strong>
+            {#if closing || completed}
+              <strong>{run.status === 'softClosed' ? 'Soft close' : 'Square off'}</strong>
+              {#if alternate}<p class="muted">Reviewing {review.action === 'squareOff' ? 'square-off of retained shares' : 'soft close of the remaining shares'}.</p>{/if}
             {:else}
               <fieldset class="close-modes">
                 <legend class="muted">Choose what happens to the shares</legend>
@@ -544,7 +551,7 @@
             <dl class="value-list">
               {@render metric('Open buy orders', pending.filter((order) => order.side.toLowerCase() === 'buy').length)}
               {@render metric('Reserved cash', cash(run.blockedPaise))}
-              {@render metric('Cancellation', pending.length ? review.confirmed ? 'Pending' : 'Required' : review.confirmed && run.orders.some((order) => order.canceledShares > 0) ? 'Confirmed' : 'No cancellation pending')}
+              {@render metric('Cancellation', pending.length ? closing ? 'Pending' : 'Required' : (completed || closing) && run.orders.some((order) => order.canceledShares > 0) ? 'Confirmed' : 'No cancellation pending')}
             </dl>
             {#if pending.length}
               <ul class="pending-list">
@@ -558,32 +565,43 @@
             <h2>Shares and progress</h2>
             <dl class="value-list">
               {@render metric('Current position', `${run.positionShares} shares · ${run.instrument}`)}
-              {@render metric(review.action === 'softClose' ? completed ? 'Shares retained' : 'Shares to retain' : 'Shares still to sell', run.positionShares)}
-              {#if review.confirmed && review.action === 'squareOff'}{@render metric('Shares sold', sold)}{/if}
+              {@render metric(run.status === 'softClosed' ? 'Shares retained'
+                : reviewing && review.action === 'softClose' ? 'Shares to retain' : 'Shares still to sell', run.positionShares)}
+              {#if completed || closing}{@render metric('Shares sold', sold)}{/if}
             </dl>
           </section>
           <div class="close-notice">
-            <p role="status" class:positive={completed} class:warning={changed || (review.confirmed && !completed)}>
-              {#if changed}Run activity changed. Review the updated orders, cash, and shares before confirming.
-              {:else if completed}{review.action === 'softClose' ? `Soft close complete. ${run.positionShares} shares retained.` : 'Square-off complete. The run is flat.'}
-              {:else if review.confirmed && pending.length}Waiting for order cancellation. Cash stays reserved until cancellation is confirmed.
-              {:else if review.confirmed && run.feedStatus === 'exhausted'}The recording ended before all shares sold. Review the run to soft close and retain them.
-              {:else if review.confirmed && needsFeedReview(run)}Square-off is paused. Review the affected run before resuming.
-              {:else if review.confirmed}Square-off in progress. Remaining shares depend on available recorded bids.
-              {:else}Review the affected orders and shares. Cash stays reserved until cancellation is confirmed. {review.action === 'squareOff' ? 'Shares may remain if recorded bids lack liquidity.' : ''}{/if}
-            </p>
+            {#if completed || closing}
+              <p role="status" class:positive={completed} class:warning={closing}>
+                {#if run.status === 'softClosed'}Soft close complete. {run.positionShares} shares retained.
+                {:else if run.status === 'squaredOff'}Square-off complete. The run is flat.
+                {:else if closing && pending.length}Waiting for order cancellation. Cash stays reserved until cancellation is confirmed.
+                {:else if closing && run.feedStatus === 'exhausted'}The recording ended before all shares sold. A soft close retains them.
+                {:else if closing && needsFeedReview(run)}Square-off is paused. Review the affected run before resuming.
+                {:else if closing}Square-off in progress. Remaining shares depend on available recorded bids.{/if}
+              </p>
+            {/if}
+            {#if reviewing}
+              <p role="status" class:warning={changed}>
+                {#if changed}Run activity changed. Review the updated orders, cash, and shares before confirming.
+                {:else}Review the affected orders and shares. Cash stays reserved until cancellation is confirmed.
+                  {review.action === 'squareOff' ? 'Shares may remain if recorded bids lack liquidity.' : ''}{/if}
+              </p>
+            {/if}
           </div>
         </div>
         <footer class="review-actions">
           <a href={runPath(run)} onclick={follow}>{completed ? 'Open run' : 'Back to run'}</a>
-          {#if !review.confirmed && canClose(run, review.action)}
+          {#if reviewing}
             {#if changed}
-              <button type="button" disabled={!!busy} onclick={() => closeReview = { ...review, snapshot: closeSnapshot(run) }}>Review updated figures</button>
+              <button type="button" disabled={!!busy} onclick={() => prepareClose(run, review.action)}>Review updated figures</button>
             {:else}
               <button type="button" disabled={!!busy} onclick={() => runAction(run, review.action, undefined, review.snapshot)}>{review.action === 'softClose' ? 'Confirm soft close' : 'Confirm square-off'}</button>
             {/if}
-          {:else if review.confirmed && run.status === 'closing' && run.feedStatus === 'exhausted'}
-            <button type="button" disabled={!!busy} onclick={() => closeReview = { id: run.id, action: 'softClose', snapshot: closeSnapshot(run) }}>Review soft close</button>
+          {:else if closing && run.feedStatus === 'exhausted'}
+            <button type="button" disabled={!!busy} onclick={() => prepareClose(run, 'softClose')}>Review soft close</button>
+          {:else if run.status === 'softClosed' && run.positionShares > 0}
+            <button type="button" disabled={!!busy} onclick={() => prepareClose(run, 'squareOff')}>Review square-off of retained shares</button>
           {/if}
         </footer>
       </div>
@@ -592,7 +610,7 @@
     <div class="run-layout">
       <section class="panel run-status body" aria-label="Run status">
         <div class="actions"><strong class:warning={needsAttention(run)} class:positive={run.status === 'running'}>{runStatus(run)}</strong><span class="muted">Recorded feed · {feedLabels[run.feedStatus]}</span></div>
-        <p class="muted">Last usable tick · {time(run.valuationTime)}</p>
+        <p class="muted">Last usable tick · {time(overview.playback.latestQuoteTime)}</p>
         {@render issues(run)}
         {#if run.status === 'paused' && run.feedStatus === 'available'}
           <p class="muted">The strategy is paused. Eligible open orders can still fill.</p>
@@ -697,6 +715,8 @@
       </section>
     </div>
   {/if}
+{:else if !accountPage && selectedId && refreshing}
+  <p role="status" class="muted">Loading paper run…</p>
 {:else if !accountPage}
   <header class="page-heading"><h1 tabindex="-1" bind:this={heading}>Paper page unavailable</h1></header>
   <p>{selectedId ? `Run #${selectedId} could not be found.` : 'This page could not be found.'} <a href="/paper" onclick={follow}>Back to Paper</a></p>
@@ -707,7 +727,7 @@
       <div class="row">
         <div>
           {#if recoveryRun}
-            <p class="warning">{recoveryRun.feedStatus === 'interrupted' ? 'A run has a feed gap to reconcile.' : 'A reconciled run is awaiting review.'} <a href={runPath(recoveryRun)} onclick={follow}>Open run #{recoveryRun.id}</a></p>
+            <p class="warning">{recoveryRun.feedStatus === 'interrupted' ? 'A run has a feed gap to reconcile.' : 'A reconciled run is awaiting resume.'} <a href={runPath(recoveryRun)} onclick={follow}>Open run #{recoveryRun.id}</a></p>
           {:else if overview.playback.status === 'ready'}
             <p>Start the shared recording before starting a paper run.</p>
           {:else if overview.playback.status === 'exhausted'}

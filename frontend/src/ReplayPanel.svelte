@@ -1,8 +1,12 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import CandleChart, { type CandleMarker } from './CandleChart.svelte'
+  import EquityChart from './EquityChart.svelte'
   import ReplayPresets from './ReplayPresets.svelte'
   import { marketDate, marketTime, SECONDS_PER_MINUTE, type Candle } from './market-data'
+
+  import { summarizeReplay, type ReplayResult, type TradeCounts } from './replay-comparison'
+  import { validateLookbacks } from './replay-settings'
 
   type Side = 'buy' | 'sell'
   const intentLabels = {
@@ -28,20 +32,7 @@
     shares: number
     equityPaise: number
   }
-  type Replay = {
-    id: number
-    strategy: string
-    revision: string
-    sessionDate: string
-    status: 'ready' | 'running' | 'completed'
-    cursor: number
-    totalSteps: number
-    initialCashPaise: number
-    chargePaise: number
-    slippagePaise: number
-    config: { fastPeriod: number; slowPeriod: number }
-    frames: ReplayFrame[]
-  }
+  type Replay = Omit<ReplayResult, 'frames'> & { frames: ReplayFrame[] }
   type Record = { key: string; time: number; event: ReplayEvent }
 
   let {
@@ -57,10 +48,12 @@
   const params = new URLSearchParams(location.search)
   const requestedId = Number(params.get('run'))
   const exactRun = Number.isSafeInteger(requestedId) && requestedId > 0
+  const originId = Number(params.get('from'))
+  const hasOrigin = exactRun && Number.isSafeInteger(originId) && originId > 0 && originId !== requestedId
   const setupPath = '/backtests/setup'
 
-  function replayPath(id: number) {
-    return `/replay?run=${id}`
+  function replayPath(id: number, from?: number) {
+    return `/replay?run=${id}${from && from !== id ? `&from=${from}` : ''}`
   }
 
   const timeframes = [
@@ -87,6 +80,7 @@
   let stream: EventSource | undefined
   let streamCursor = 0
   let reconnecting = $state(false)
+  let showPerformance = $state(false)
   let refreshOnIdle = false
 
   let frames = $derived(replay?.frames.slice(0, cursor) ?? [])
@@ -109,6 +103,8 @@
   let markers = $derived(chartMarkers(records, selected?.key, timeframe, startTime))
   let canAdvance = $derived(Boolean(replay && cursor < replay.totalSteps))
   let end = $derived(Boolean(replay?.status === 'completed' && cursor === replay.cursor))
+  let savedPerformance = $derived(replay?.status === 'completed' ? summarizeReplay(replay) : undefined)
+  let closingFrames = $derived(frames.filter(({ candle }) => candle !== null))
   let fills = $derived(records.filter(({ event }) => event.type === 'fill').length)
   let selectedFrame = $derived(frames.find((frame) => frame.time === selected?.time))
   let selectedOrderId = $derived(selected?.event.type === 'intent' || selected?.event.type === 'fill'
@@ -119,9 +115,7 @@
     event.type === 'intent' && event.status !== 'submitted' && event.status !== 'liquidatingAtCutoff'))
   let originatingSignal = $derived(originatingOrder && records.find(({ event, time }) =>
     event.type === 'signal' && time === originatingOrder?.time))
-  let validPeriods = $derived(fastPeriod !== undefined && slowPeriod !== undefined
-    && Number.isInteger(fastPeriod) && Number.isInteger(slowPeriod)
-    && fastPeriod > 0 && fastPeriod < slowPeriod && slowPeriod <= 375)
+  let validPeriods = $derived(validateLookbacks(fastPeriod, slowPeriod))
 
   let coveragePath = $derived.by(() => {
     const returnParams = new URLSearchParams({
@@ -143,8 +137,17 @@
     }
   }
 
-  function inr(paise: number) {
-    return money.format(paise / 100)
+  function inr(paise: number | undefined) {
+    return paise === undefined ? 'Unavailable' : money.format(paise / 100)
+  }
+
+  function rate(value: number | undefined) {
+    return value === undefined ? 'Unavailable' : percent.format(value)
+  }
+
+  function wins(counts: TradeCounts | undefined) {
+    if (!counts) return 'Unavailable'
+    return `${counts.wins} of ${counts.closed} (${counts.closed ? rate(counts.wins / counts.closed) : 'win rate unavailable'})`
   }
 
   function sideLabel(side: Side) {
@@ -254,7 +257,7 @@
       const next: Replay = await response.json()
       if (controller.signal.aborted) return false
       if (kind === 'start') {
-        location.assign(replayPath(next.id))
+        location.assign(replayPath(next.id, exactRun ? replay?.id : undefined))
         return true
       }
       applyReplay(next, follow)
@@ -296,7 +299,7 @@
     return query('start', '/api/replays', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ fastPeriod, slowPeriod }),
+      body: JSON.stringify(validPeriods),
     })
   }
 
@@ -630,13 +633,27 @@
       </section>
     </div>
 
-    {#if end}
-      <section class="panel notice" aria-labelledby="saved-replay-title">
-        <div>
+    {#if end && savedPerformance}
+      <section class="panel" aria-labelledby="saved-replay-title">
+        <header class="panel-heading">
           <h2 id="saved-replay-title">Saved result</h2>
-          <p>Net P&amp;L <strong>{inr(equity - replay.initialCashPaise)}</strong> · {quantity.format(fills)} fills</p>
-        </div>
-        <a href={`${setupPath}?run=${replay.id}`}>Run again with changes</a>
+          <div class="result-links">
+            {#if hasOrigin}<a class="button secondary" href={`/compare?first=${originId}&second=${replay.id}`}>Compare with run #{originId}</a>{/if}
+            <a class="button secondary" href={`${setupPath}?run=${replay.id}`}>Run again with changes</a>
+          </div>
+        </header>
+        <dl class="account-metrics result-metrics">
+          <div><dt>Net P&amp;L</dt><dd>{inr(savedPerformance.netPnlPaise)}</dd></div>
+          <div><dt>Net return</dt><dd>{rate(savedPerformance.netReturn)}</dd></div>
+          <div><dt>Fills</dt><dd>{quantity.format(savedPerformance.buyFills + savedPerformance.sellFills)}</dd></div>
+          <div><dt>Charges</dt><dd>{inr(savedPerformance.chargesPaise)}</dd></div>
+          <div><dt>Drawdown at candle closes</dt><dd>{rate(savedPerformance.drawdownRate)}</dd></div>
+          <div><dt>Buy-and-hold net P&amp;L</dt><dd>{inr(savedPerformance.benchmark?.netPnlPaise)}</dd></div>
+          <div><dt>Buy-and-hold net return</dt><dd>{rate(savedPerformance.benchmark?.netReturn)}</dd></div>
+          <div><dt>Buy-and-hold drawdown at candle closes</dt><dd>{rate(savedPerformance.benchmark?.drawdownRate)}</dd></div>
+          <div><dt>Wins, strategy exits</dt><dd>{wins(savedPerformance.trades?.strategy)}</dd></div>
+          <div><dt>Wins, including forced exits</dt><dd>{wins(savedPerformance.trades?.all)}</dd></div>
+        </dl>
       </section>
     {/if}
 
@@ -667,7 +684,7 @@
           <div><dt>Equity</dt><dd>{inr(equity)}</dd></div>
         </dl>
       </details>
-      <details class="panel">
+      <details class="panel" bind:open={showPerformance}>
         <summary>Performance at replay time</summary>
         <dl class="account-metrics">
           <div><dt>Net P&amp;L</dt><dd>{inr(equity - replay.initialCashPaise)}</dd></div>
@@ -676,6 +693,23 @@
           {/if}
           <div><dt>Fills</dt><dd>{quantity.format(fills)}</dd></div>
         </dl>
+        {#if showPerformance && closingFrames.length}
+          <h3>Equity at candle closes</h3>
+          <EquityChart frames={closingFrames} />
+          <details>
+            <summary>View equity values</summary>
+            <div class="equity-table">
+              <table aria-label="Equity at candle closes">
+                <thead><tr><th scope="col">Time (IST)</th><th scope="col">Equity (INR)</th></tr></thead>
+                <tbody>
+                  {#each closingFrames as frame (frame.time)}
+                    <tr><th scope="row">{marketTime(frame.time)}</th><td>{inr(frame.equityPaise)}</td></tr>
+                  {/each}
+                </tbody>
+              </table>
+            </div>
+          </details>
+        {/if}
       </details>
     </div>
   {/if}
@@ -799,6 +833,9 @@
   .replay-context details { padding-inline: 12px; }
   .replay-context details[open] summary { font-weight: 650; }
   .replay-context code { font-size: 12px; }
+  .result-links { display: flex; flex-wrap: wrap; gap: 8px; }
+  .result-metrics { padding: 12px 16px; }
+  .equity-table { overflow: auto; max-height: 260px; }
   .periods { display: flex; flex-wrap: wrap; gap: 8px; }
   .periods input { width: 145px; }
   .setup-content, .replay-setup { display: grid; gap: 8px; justify-items: start; }

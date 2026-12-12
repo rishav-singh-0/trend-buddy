@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
 
-  type Lookbacks = { fastPeriod: number; slowPeriod: number }
+  import { validateLookbacks, type Lookbacks } from './replay-settings'
   type Preset = Lookbacks & { name: string }
   type Presets = { strategy: string; presets: Preset[] }
 
@@ -87,15 +87,13 @@
   function saveDraft(lookbacks?: Lookbacks) {
     error = ''
     status = ''
-    const fast = lookbacks?.fastPeriod ?? fastPeriod
-    const slow = lookbacks?.slowPeriod ?? slowPeriod
-    if (fast === undefined || slow === undefined || !Number.isInteger(fast) || !Number.isInteger(slow)
-        || fast < 1 || fast >= slow || slow > 375) {
+    const parameters = validateLookbacks(lookbacks?.fastPeriod ?? fastPeriod, lookbacks?.slowPeriod ?? slowPeriod)
+    if (!parameters) {
       error = 'Lookbacks must satisfy 0 < fast < slow ≤ 375 minutes.'
       return
     }
     name = ''
-    draft = { fastPeriod: fast, slowPeriod: slow }
+    draft = parameters
   }
 
   async function save(event: SubmitEvent) {

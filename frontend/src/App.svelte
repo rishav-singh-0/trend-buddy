@@ -18,8 +18,13 @@
   let signingIn = $state(false)
   let signingOut = $state(false)
   let signOutError = $state(false)
-  const path = window.location.pathname.replace(/\/$/, '') || '/'
-  const query = new URLSearchParams(window.location.search)
+  const url = new URL(window.location.href)
+  const query = url.searchParams
+  if (url.pathname === '/' && query.has('revision')) {
+    url.pathname = '/market-data'
+    window.history.replaceState(window.history.state, '', url)
+  }
+  const path = url.pathname.replace(/\/$/, '') || '/'
   const dashboardPage = path === '/'
   const strategiesPage = path === '/strategies' || path.startsWith('/strategies/')
   const historyPage = path === '/backtests'

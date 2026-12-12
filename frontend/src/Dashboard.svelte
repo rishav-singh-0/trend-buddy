@@ -2,11 +2,25 @@
   import { onMount } from 'svelte'
   import CandleChart from './CandleChart.svelte'
   import { loadSnapshot, marketDate, type Snapshot } from './market-data'
+  import { isActive, needsFeedReview, type FeedStatus, type PlaybackStatus, type RunStatus } from './paper-runs'
   import { summarizeReplay, type ReplayResult, type ReplaySummary } from './replay-comparison'
 
+  interface PaperRun {
+    id: number
+    strategy: string
+    status: RunStatus
+    feedStatus: FeedStatus
+    allocationPaise: number
+    availablePaise: number
+    blockedPaise: number
+    realizedPnlPaise: number
+    unrealizedPnlPaise: number
+    orders: { id: number; side: string; status: string }[]
+    events: { kind: string }[]
+  }
   interface PaperStatus {
-    playback: { status: 'ready' | 'available' | 'interrupted' | 'exhausted' }
-    runs: { id: number; strategyActive: boolean; feedStatus: string }[]
+    playback: { status: PlaybackStatus }
+    runs: PaperRun[]
   }
 
   let { onSignedOut }: { onSignedOut: () => void } = $props()
@@ -27,8 +41,29 @@
   }
   let completed = $derived(runs?.filter((run) => run.status === 'completed'))
   let inProgress = $derived(runs?.find((run) => run.status !== 'completed'))
-  let active = $derived(paper?.runs.filter((run) => run.strategyActive))
-  let needsReview = $derived(active?.filter((run) => run.feedStatus === 'interrupted' || run.feedStatus === 'awaitingReview'))
+  const balances = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' })
+  const paperLabels = { running: 'Running', paused: 'Paused', closing: 'Closing' }
+  const strategyLabels: Record<string, string> = {
+    'recorded-infosys-entry-v1': 'Infosys recorded entry v1',
+    'recorded-infosys-entry-v2': 'Infosys recorded entry v2',
+  }
+  let active = $derived(paper?.runs.filter(isActive))
+  let needsReview = $derived(active?.filter((run) =>
+    needsFeedReview(run) || (run.status === 'closing' && run.feedStatus === 'exhausted')))
+
+  function affectedOrders(run: PaperRun) {
+    const pending = run.orders.filter((order) => order.status === 'pending')
+    if (pending.length) return pending
+    const reconciliation = run.events.findLastIndex(({ kind }) => kind === 'feedReconciled')
+    const last = run.orders.at(-1)
+    if (run.feedStatus === 'awaitingReview' && run.events[reconciliation - 1]?.kind === 'orderCanceled'
+      && last?.status === 'canceled') return [last]
+    if (run.status === 'closing') {
+      const sale = run.orders.findLast((order) => order.side === 'sell')
+      if (sale) return [sale]
+    }
+    return []
+  }
 
   async function read<T>(path: string, signal: AbortSignal): Promise<T> {
     const response = await fetch(path, { signal, cache: 'no-store' })
@@ -107,10 +142,16 @@
       <header class="panel-heading"><h2 id="attention-title">Needs attention</h2></header>
       <div class="dashboard-body">
         {#if needsReview?.length}
-          <p class="warning">Paper runs need feed review.</p>
-          <ul>
+          <ul class="alerts">
             {#each needsReview as run (run.id)}
-              <li><a href={`/paper/runs/${run.id}`}>Review run #{run.id}</a></li>
+              <li>
+                <strong class="warning">{run.feedStatus === 'awaitingReview' ? 'Reconciled · Awaiting resume'
+                  : run.feedStatus === 'exhausted' ? 'Recording ended during square-off' : 'Feed interruption'}</strong>
+                <a href={`/paper/runs/${run.id}#paper-activity`}>Review run #{run.id}</a>
+                {#each affectedOrders(run) as order (order.id)}
+                  <a href={`/paper/runs/${run.id}#paper-order-${order.id}`}>Review order #{order.id}</a>
+                {/each}
+              </li>
             {/each}
           </ul>
         {:else if paper?.playback.status === 'interrupted'}
@@ -135,6 +176,30 @@
       {#if inProgress}<a href={`/replay?run=${inProgress.id}`}>Continue replay #{inProgress.id}</a>{/if}
     </section>
   </aside>
+
+  {#if active?.length}
+    <section class="panel dashboard-paper" aria-labelledby="dashboard-paper-title">
+      <header class="panel-heading"><h2 id="dashboard-paper-title">Active paper runs</h2><a href="/paper">Paper account</a></header>
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex (Allow keyboard scrolling in every browser.) -->
+      <div class="table-scroll" role="region" aria-label="Active paper runs" tabindex="0">
+        <table>
+          <thead><tr><th scope="col">Strategy run</th><th scope="col">Status</th><th scope="col">Allocation</th><th scope="col">Available to trade</th><th scope="col">Blocked cash</th><th scope="col">P&amp;L before fees</th></tr></thead>
+          <tbody>
+            {#each active as run (run.id)}
+              <tr>
+                <th scope="row"><a href={`/paper/runs/${run.id}`}>{strategyLabels[run.strategy] ?? run.strategy} #{run.id}</a></th>
+                <td>{paperLabels[run.status]}</td>
+                <td>{balances.format(run.allocationPaise / 100)}</td>
+                <td>{balances.format(run.availablePaise / 100)}</td>
+                <td>{balances.format(run.blockedPaise / 100)}</td>
+                <td>{currency.format((run.realizedPnlPaise + run.unrealizedPnlPaise) / 100)}</td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  {/if}
 
   <section class="panel dashboard-recent" aria-labelledby="recent-title">
     <header class="panel-heading">
@@ -186,12 +251,13 @@
   .dashboard-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(230px, 1fr); gap: 12px; align-items: start; }
   .dashboard-actions { display: grid; gap: 12px; min-width: 0; }
   .dashboard-body { display: grid; gap: 8px; justify-items: start; padding: 12px 16px; }
-  ul { margin: 0; padding-inline-start: 20px; }
+  .alerts { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+  .alerts li { display: grid; justify-items: start; }
   .dashboard-credits { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; }
   .dashboard-placeholder { display: grid; place-content: center; min-height: 290px; }
-  .dashboard-recent { grid-column: 1 / -1; }
+  .dashboard-recent, .dashboard-paper { grid-column: 1 / -1; }
   .table-scroll { overflow-x: auto; }
-  table a { display: inline-flex; min-height: 32px; align-items: center; }
+  table a, .alerts a, .dashboard-recent header a, .dashboard-paper header a { display: inline-flex; min-height: 42px; align-items: center; }
 
   @media (max-width: 720px) {
     .dashboard-grid { grid-template-columns: minmax(0, 1fr); }

@@ -209,7 +209,7 @@
         type="button"
         onclick={startReplay}
         disabled={capturing || phase === 'starting' || (!interrupted && (phase === 'waiting' || phase === 'playing' || phase === 'stale'))}
-      >{phase === 'complete' ? 'Replay again' : 'Start replay'}</button>
+      >{phase === 'complete' ? 'Play recording again' : 'Play recorded feed'}</button>
     </div>
   </div>
 

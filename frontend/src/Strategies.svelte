@@ -2,6 +2,7 @@
   import { onMount } from 'svelte'
   import BacktestHistory from './BacktestHistory.svelte'
   import ReplayPresets from './ReplayPresets.svelte'
+  import { validateLookbacks } from './replay-settings'
 
   type Preset = { name: string; fastPeriod: number; slowPeriod: number }
   type Presets = { strategy: string; presets: Preset[] }
@@ -21,11 +22,7 @@
   let slowPeriod = $state<number>()
   let defaults = $derived(catalog?.presets.find(({ name }) => name === 'Defaults'))
   let customPresets = $derived(catalog?.presets.filter(({ name }) => name !== 'Defaults') ?? [])
-  let validLookbacks = $derived(
-    fastPeriod !== undefined && slowPeriod !== undefined
-    && Number.isInteger(fastPeriod) && Number.isInteger(slowPeriod)
-    && fastPeriod > 0 && fastPeriod < slowPeriod && slowPeriod <= 375
-  )
+  let validLookbacks = $derived(validateLookbacks(fastPeriod, slowPeriod))
 
   async function load() {
     loading = true
@@ -137,7 +134,7 @@
             onSelect={(preset) => { fastPeriod = preset.fastPeriod; slowPeriod = preset.slowPeriod }} />
           <form onsubmit={(event) => {
             event.preventDefault()
-            if (validLookbacks) location.assign(setupLink(fastPeriod!, slowPeriod!))
+            if (validLookbacks) location.assign(setupLink(validLookbacks.fastPeriod, validLookbacks.slowPeriod))
           }}>
             <div class="lookbacks">
               <label>Fast average
