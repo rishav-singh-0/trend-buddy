@@ -42,6 +42,7 @@ async fn saved_backtest_uses_its_own_series_revision_and_bounds(
         assert_eq!(run["endTime"], "2025-09-15T04:33:00Z");
     };
     check_inputs(&history[0]);
+    assert!(history[0].get("engineVersion").is_none());
     let detail = format!("{base}/1");
     check_inputs(
         &client
@@ -163,6 +164,14 @@ async fn saved_backtest_uses_its_own_series_revision_and_bounds(
     .await?;
     let completed: Value = advance(2).send().await?.error_for_status()?.json().await?;
     assert_eq!(completed["status"], "completed");
+    let reopened: Value = client
+        .get(&detail)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(reopened["engineVersion"], 1);
     assert_eq!(
         &completed["frames"].as_array().context("missing frames")?[..2],
         committed["frames"]

@@ -16,6 +16,7 @@ export type ReplaySummary = {
   id: number
   costProfile?: CostProfile
   compiledBuild?: CompiledBuild
+  engineVersion?: number
   strategy: string
   revision: string | null
   symbol?: string | null
@@ -64,6 +65,11 @@ export type ReplayResult = ReplaySummary & {
       events: (ReplayEvent & { symbol: string })[]
     }
   }[]
+}
+
+export function costModelLabel(run: ReplayResult) {
+  return run.costProfile?.model
+    ?? (run.chargePaise === 0 && run.slippagePaise === 0 ? 'Zero simulated costs' : 'Legacy settings')
 }
 
 function drawdownAtCloses(startingEquity: number, closingEquities: number[]) {
@@ -215,27 +221,45 @@ export function stockPoolLabel(run: ReplaySummary) {
   return run.stockPool?.map(({ symbol }) => symbol).join(', ') ?? run.symbol ?? 'Unknown stock'
 }
 
+function stocksBySymbol(run: ReplaySummary) {
+  return run.stockPool?.slice().sort((first, second) => first.symbol.localeCompare(second.symbol))
+}
+
 type CandleDataField = 'revision' | 'source' | 'adjustmentPolicy'
 
 export function replayCandleDataLabel(run: ReplaySummary, field: CandleDataField) {
-  return run.stockPool?.map((stock) => `${stock.symbol} ${stock[field]}`).join(' · ')
+  return stocksBySymbol(run)?.map((stock) => `${stock.symbol} ${stock[field]}`).join(' · ')
     ?? run[field] ?? 'Unavailable'
 }
 
+export function replayCandleCoverageLabel(run: ReplayResult) {
+  return stocksBySymbol(run)?.map((stock) =>
+    `${stock.symbol} ${stock.observedCount} of ${run.totalSteps}`).join(' · ')
+    ?? `${run.observedCount ?? run.frames.filter(({ candle }) => candle).length} of ${run.totalSteps}`
+}
+
 export function replayInputDifferences(first: ReplayResult, second: ReplayResult) {
-  const data = (run: ReplayResult, field: CandleDataField) =>
-    JSON.stringify(run.stockPool?.map((stock) => stock[field]) ?? [run[field]])
+  const firstStocks = stocksBySymbol(first)
+  const secondStocks = stocksBySymbol(second)
+  const samePoolMembers = firstStocks && secondStocks
+    && firstStocks.length === secondStocks.length
+    && firstStocks.every((stock, index) => stock.symbol === secondStocks[index].symbol)
+  const data = (run: ReplayResult, stocks: ReplaySummary['stockPool'], field: CandleDataField) =>
+    JSON.stringify(stocks?.map((stock) => [stock.symbol, stock[field]]) ?? [run[field]])
 
   return [
-    stockPoolLabel(first) !== stockPoolLabel(second) ? 'stock pools' : '',
-    data(first, 'revision') !== data(second, 'revision') ? 'snapshot revisions' : '',
-    data(first, 'source') !== data(second, 'source') ? 'candle sources' : '',
-    data(first, 'adjustmentPolicy') !== data(second, 'adjustmentPolicy') ? 'candle adjustments' : '',
+    stockPoolLabel(first) !== stockPoolLabel(second)
+      ? (samePoolMembers ? 'stock pool order' : 'stock pools')
+      : '',
+    data(first, firstStocks, 'revision') !== data(second, secondStocks, 'revision') ? 'snapshot revisions' : '',
+    data(first, firstStocks, 'source') !== data(second, secondStocks, 'source') ? 'candle sources' : '',
+    data(first, firstStocks, 'adjustmentPolicy') !== data(second, secondStocks, 'adjustmentPolicy') ? 'candle adjustments' : '',
     first.startTime !== second.startTime || first.endTime !== second.endTime
       || first.sessionDate !== second.sessionDate
       || (first.endSessionDate ?? first.sessionDate) !== (second.endSessionDate ?? second.sessionDate)
       ? 'market ranges' : '',
     first.calendarId !== second.calendarId ? 'market calendars' : '',
+    first.engineVersion !== second.engineVersion ? 'replay engine versions' : '',
     first.compiledBuild?.workerChecksum !== second.compiledBuild?.workerChecksum ? 'compiled worker builds' : '',
     first.venue !== second.venue ? 'venues' : '',
     first.currency !== second.currency ? 'currencies' : '',

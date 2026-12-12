@@ -1,7 +1,14 @@
 import { deepStrictEqual } from 'node:assert'
 import { test } from 'node:test'
 
-import { replayInputDifferences, summarizeReplay, type ReplayResult } from '../src/replay-comparison.ts'
+import {
+  costModelLabel,
+  replayCandleCoverageLabel,
+  replayCandleDataLabel,
+  replayInputDifferences,
+  summarizeReplay,
+  type ReplayResult,
+} from '../src/replay-comparison.ts'
 
 const profile = {
   id: 1,
@@ -159,4 +166,38 @@ test('comparison keeps lookback changes comparable when the saved inputs match',
     config: { fastPeriod: 3, slowPeriod: 5 },
   }
   deepStrictEqual(replayInputDifferences(singleStock, rerun), [])
+})
+
+const stockPool = [
+  { symbol: 'TCS', revision: 'revision-2', source: 'fixture-2', adjustmentPolicy: 'raw', observedCount: 1 },
+  { symbol: 'INFY', revision: 'revision-1', source: 'fixture-1', adjustmentPolicy: 'adjusted', observedCount: 2 },
+]
+
+test('comparison identifies recorded engine changes even without worker checksums', () => {
+  const poolRun = { ...singleStock, stockPool, costProfile: undefined, chargePaise: 0, slippagePaise: 0 }
+  const legacy = { ...poolRun, engineVersion: 3 }
+  const current = { ...poolRun, engineVersion: 4 }
+  deepStrictEqual(replayInputDifferences(legacy, current), ['replay engine versions'])
+  deepStrictEqual(replayInputDifferences(poolRun, current), ['replay engine versions'])
+})
+
+test('comparison identifies stock pool order without reporting changed candle provenance', () => {
+  const first = { ...singleStock, stockPool }
+  const reordered = { ...first, stockPool: [...stockPool].reverse() }
+
+  deepStrictEqual(replayInputDifferences(first, reordered), ['stock pool order'])
+  for (const run of [first, reordered]) {
+    deepStrictEqual(replayCandleDataLabel(run, 'revision'), 'INFY revision-1 · TCS revision-2')
+    deepStrictEqual(replayCandleDataLabel(run, 'source'), 'INFY fixture-1 · TCS fixture-2')
+    deepStrictEqual(replayCandleDataLabel(run, 'adjustmentPolicy'), 'INFY adjusted · TCS raw')
+    deepStrictEqual(replayCandleCoverageLabel(run), 'INFY 2 of 2 · TCS 1 of 2')
+  }
+  deepStrictEqual(first.stockPool.map(({ symbol }) => symbol), ['TCS', 'INFY'])
+})
+
+test('comparison names intentional zero costs and preserves recorded cost models', () => {
+  const zeroCostRun = { ...singleStock, costProfile: undefined, chargePaise: 0, slippagePaise: 0 }
+  deepStrictEqual(costModelLabel(zeroCostRun), 'Zero simulated costs')
+  deepStrictEqual(costModelLabel(singleStock), 'fixed-charge-adverse-slippage-v1')
+  deepStrictEqual(costModelLabel({ ...singleStock, costProfile: undefined }), 'Legacy settings')
 })

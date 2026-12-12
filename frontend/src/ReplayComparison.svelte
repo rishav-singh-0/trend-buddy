@@ -1,7 +1,18 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { marketDateRange, marketDateTime } from './market-data'
-  import { costProfileLabel, replayCandleDataLabel, replayInputDifferences, stockPoolLabel, summarizeReplay, type ReplayResult, type ReplaySummary, type TradeCounts } from './replay-comparison'
+  import {
+    costModelLabel,
+    costProfileLabel,
+    replayCandleCoverageLabel,
+    replayCandleDataLabel,
+    replayInputDifferences,
+    stockPoolLabel,
+    summarizeReplay,
+    type ReplayResult,
+    type ReplaySummary,
+    type TradeCounts,
+  } from './replay-comparison'
 
   let { onSignedOut }: { onSignedOut?: () => void } = $props()
 
@@ -25,6 +36,7 @@
     : '')
   let settings = $derived([
     { label: 'Strategy version', values: results.map(({ run }) => run.strategy) },
+    { label: 'Replay engine version', values: results.map(({ run }) => run.engineVersion ?? 'Unrecorded') },
     { label: 'Worker checksum', values: results.map(({ run }) => run.compiledBuild?.workerChecksum ?? 'Unrecorded') },
     { label: 'Stock pool', values: results.map(({ run }) => stockPoolLabel(run)) },
     { label: 'Snapshot revision', values: results.map(({ run }) => replayCandleDataLabel(run, 'revision')) },
@@ -38,14 +50,12 @@
       : 'Unavailable') },
     { label: 'Candle interval', values: results.map(({ run }) => run.interval ?? 'Unavailable') },
     { label: 'Trading calendar', values: results.map(({ run }) => run.calendarId ?? 'Regular session') },
-    { label: 'Candle coverage', values: results.map(({ run }) => run.stockPool?.map((stock) =>
-      `${stock.symbol} ${stock.observedCount} of ${run.totalSteps}`).join(' · ')
-      ?? `${run.observedCount ?? run.frames.filter(({ candle }) => candle).length} of ${run.totalSteps}`) },
+    { label: 'Candle coverage', values: results.map(({ run }) => replayCandleCoverageLabel(run)) },
     { label: 'Fast average', values: results.map(({ run }) => `${run.config.fastPeriod} candles`) },
     { label: 'Slow average', values: results.map(({ run }) => `${run.config.slowPeriod} candles`) },
     { label: 'Starting cash', values: results.map(({ run }) => inr(run.initialCashPaise)) },
     { label: 'Simulation cost profile', values: results.map(({ run }) => costProfileLabel(run.costProfile)) },
-    { label: 'Simulation cost model', values: results.map(({ run }) => run.costProfile?.model ?? 'Legacy settings') },
+    { label: 'Simulation cost model', values: results.map(({ run }) => costModelLabel(run)) },
     { label: 'Fixed charge per executed order', values: results.map(({ run }) => inr(run.chargePaise)) },
     { label: 'Adverse slippage per share', values: results.map(({ run }) => inr(run.slippagePaise)) },
   ])
