@@ -392,7 +392,7 @@
       slowPeriod = next.config.slowPeriod
       chartStock = next.stockPool?.[0].symbol ?? ''
       if (mode === 'setup') {
-        additional = hasDraftSelection ? [] : next.stockPool?.slice(1) ?? []
+        additional = hasDraftSelection ? [] : next.stockPool?.slice(1).map(({ symbol, revision }) => ({ symbol, revision })) ?? []
         profileId = next.costProfile?.id ?? 0
       }
     }
