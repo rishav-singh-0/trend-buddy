@@ -261,3 +261,155 @@ async fn starts_and_saves_a_backtest_on_the_uploaded_equity(
     assert_eq!(history[0]["revision"], uploaded["revision"]);
     Ok(())
 }
+
+#[sqlx::test]
+#[ignore = "requires a TimescaleDB DATABASE_URL with permission to create test databases"]
+async fn workspace_example_changes_without_rewriting_saved_backtest_inputs(
+    pool: sqlx::PgPool,
+) -> anyhow::Result<()> {
+    async fn call(
+        router: &axum::Router,
+        method: &str,
+        path: &str,
+        body: Value,
+        expected: StatusCode,
+    ) -> anyhow::Result<Value> {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("Host", "127.0.0.1:8080")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(body.to_string()))?,
+            )
+            .await?;
+        let status = response.status();
+        let data = to_bytes(response.into_body(), 64 * 1024).await?;
+        assert_eq!(status, expected, "{}", String::from_utf8_lossy(&data));
+        Ok(serde_json::from_slice(&data)?)
+    }
+
+    let router = app(pool.clone(), Auth::Local);
+    let ok = StatusCode::OK;
+    let example = "/api/workspace/example";
+    let snapshots = "/api/market-data/snapshots";
+    let default = call(&router, "GET", example, Value::Null, ok).await?;
+    assert_eq!(default["symbol"], "INFY");
+    assert_eq!(default["sessionDate"], "2025-12-31");
+    assert_eq!(default["strategy"], "infosys-sma-cross-v1");
+    assert_eq!(
+        call(&router, "GET", snapshots, Value::Null, ok).await?,
+        json!([])
+    );
+
+    sqlx::raw_sql(
+        "INSERT INTO venues (code) VALUES ('NSE');
+         INSERT INTO instruments (venue_id, symbol, asset_class, currency, tick_size, lot_size)
+         SELECT id, symbol, 'equity', 'INR', 0.05, 1
+         FROM venues CROSS JOIN (VALUES ('TCS'), ('INFY')) AS stocks(symbol);",
+    )
+    .execute(&pool)
+    .await?;
+
+    let upload = |symbol: &str| {
+        json!({
+            "symbol": symbol, "venue": "NSE", "interval": "1m", "sessionKind": "regular",
+            "source": "Test upload", "adjustmentPolicy": "raw", "sessionDate": "2025-12-30",
+            "candles": [
+                {"time": 1767066300, "open": 3500, "high": 3501, "low": 3499, "close": 3500, "volume": 10}
+            ]
+        })
+    };
+    let tcs = call(
+        &router,
+        "POST",
+        snapshots,
+        upload("TCS"),
+        StatusCode::CREATED,
+    )
+    .await?;
+    let infy = call(
+        &router,
+        "POST",
+        snapshots,
+        upload("INFY"),
+        StatusCode::CREATED,
+    )
+    .await?;
+    let catalog = call(&router, "GET", snapshots, Value::Null, ok).await?;
+    let tcs_entry = catalog
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["symbol"] == "TCS")
+        .unwrap();
+    assert_eq!(tcs_entry["revision"], tcs["revision"]);
+    assert_eq!(tcs_entry["firstDate"], "2025-12-30");
+    assert_eq!(tcs_entry["lastDate"], "2025-12-30");
+    assert_eq!(tcs_entry["source"], "Test upload");
+
+    let selection = json!({
+        "symbol": "TCS", "revision": tcs["revision"], "sessionDate": "2025-12-30"
+    });
+    let mut preferred = selection.clone();
+    preferred["strategy"] = default["strategy"].clone();
+    for (key, value, status) in [
+        ("symbol", "INFY", StatusCode::UNPROCESSABLE_ENTITY),
+        ("strategy", "unknown", StatusCode::UNPROCESSABLE_ENTITY),
+        ("sessionDate", "2025-12-31", StatusCode::NOT_FOUND),
+    ] {
+        let mut invalid = preferred.clone();
+        invalid[key] = json!(value);
+        call(&router, "PUT", example, invalid, status).await?;
+    }
+    assert_eq!(
+        call(&router, "GET", example, Value::Null, ok).await?,
+        default
+    );
+    assert_eq!(
+        call(&router, "PUT", example, preferred.clone(), ok).await?,
+        preferred
+    );
+
+    drop(router);
+    let reopened = app(pool, Auth::Local);
+    assert_eq!(
+        call(&reopened, "GET", example, Value::Null, ok).await?,
+        preferred
+    );
+    let run = call(
+        &reopened,
+        "POST",
+        "/api/replays",
+        json!({
+            "fastPeriod": 2, "slowPeriod": 5, "selection": selection
+        }),
+        ok,
+    )
+    .await?;
+
+    let mut replacement = preferred;
+    replacement["symbol"] = json!("INFY");
+    replacement["revision"] = infy["revision"].clone();
+    call(&reopened, "PUT", example, replacement.clone(), ok).await?;
+    assert_eq!(
+        call(&reopened, "GET", example, Value::Null, ok).await?,
+        replacement
+    );
+    let run_path = format!("/api/replays/{}", run["id"]);
+    let saved = call(&reopened, "GET", &run_path, Value::Null, ok).await?;
+    assert_eq!(saved["symbol"], "TCS");
+    assert_eq!(saved["revision"], tcs["revision"]);
+    assert_eq!(saved["sessionDate"], "2025-12-30");
+    call(
+        &reopened,
+        "GET",
+        "/api/market-data/infosys",
+        Value::Null,
+        StatusCode::NOT_FOUND,
+    )
+    .await?;
+    Ok(())
+}

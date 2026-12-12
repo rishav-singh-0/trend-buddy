@@ -3,7 +3,7 @@
   import CandleChart, { type CandleMarker } from './CandleChart.svelte'
   import EquityChart from './EquityChart.svelte'
   import ReplayPresets from './ReplayPresets.svelte'
-  import { exampleRevision, exampleSessionDate, loadSnapshot, replaySelectionIssue, marketDate, marketTime, SECONDS_PER_MINUTE, type Candle, type SnapshotState } from './market-data'
+  import { exampleQuery, loadSnapshot, loadWorkspaceExample, replaySelectionIssue, marketDate, marketTime, SECONDS_PER_MINUTE, type Candle, type SnapshotState, type WorkspaceExample } from './market-data'
 
   import { summarizeReplay, type ReplayResult, type TradeCounts } from './replay-comparison'
   import { validateLookbacks } from './replay-settings'
@@ -54,6 +54,7 @@
   const draftRevision = params.get('revision')
   const draftDate = params.get('sessionDate')
   const draftSymbol = params.get('symbol')
+  const draftStrategy = params.get('strategy')
   const hasDraftSelection = draftRevision !== null || draftDate !== null || draftSymbol !== null
 
   function replayPath(id: number, from?: number) {
@@ -126,12 +127,13 @@
   let validPeriods = $derived(validateLookbacks(fastPeriod, slowPeriod))
 
   let coverage = $state<SnapshotState>({ kind: 'loading' })
+  let example = $state<WorkspaceExample>()
   let selectedSnapshot = $derived(coverage.kind === 'ready' ? coverage.snapshot : undefined)
   let selectionIssue = $derived(selectedSnapshot ? replaySelectionIssue(selectedSnapshot) : '')
   let setupSelection = $derived.by(() => {
     if (hasDraftSelection) return { revision: draftRevision, sessionDate: draftDate, symbol: draftSymbol }
     if (exactRun) return replay && { revision: replay.revision, sessionDate: replay.sessionDate, symbol: replay.symbol }
-    return { revision: exampleRevision, sessionDate: exampleSessionDate, symbol: 'INFY' }
+    return example
   })
   let setupCash = $derived(inr(replay?.initialCashPaise ?? 1_000_000))
   let setupCharge = $derived(inr(replay?.chargePaise ?? 0))
@@ -143,6 +145,7 @@
       slow: slowPeriod?.toString() ?? '',
     })
     if (exactRun) draft.set('run', String(requestedId))
+    if (draftStrategy) draft.set('strategy', draftStrategy)
     return draft
   }
 
@@ -154,13 +157,7 @@
     return `/market-data?${search}`
   })
 
-  let examplePath = $derived.by(() => {
-    const search = setupDraft()
-    search.set('symbol', 'INFY')
-    search.set('revision', exampleRevision)
-    search.set('sessionDate', exampleSessionDate)
-    return `${setupPath}?${search}`
-  })
+  let examplePath = $derived(example && `${setupPath}?${exampleQuery(example, setupDraft())}`)
 
   function useDraftPeriods() {
     for (const name of ['fast', 'slow'] as const) {
@@ -332,7 +329,7 @@
   function start() {
     if (!validPeriods || !selectedSnapshot || selectionIssue) return
     const { symbol, revision, sessionDate } = selectedSnapshot
-    const selection = hasDraftSelection || exactRun ? { symbol, revision, sessionDate } : undefined
+    const selection = { symbol, revision, sessionDate }
     return query('start', '/api/replays', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -463,13 +460,25 @@
     return () => controller.abort()
   })
 
+  async function readExample(signal: AbortSignal) {
+    try {
+      const preferred = await loadWorkspaceExample(signal, onSignedOut)
+      if (!signal.aborted) example = preferred
+    } catch {
+      if (!signal.aborted && !hasDraftSelection && !exactRun) coverage = { kind: 'error' }
+    }
+  }
+
   onMount(() => {
+    const controller = new AbortController()
+    if (mode === 'setup') void readExample(controller.signal)
     if (mode === 'inspector' || exactRun) void load()
     else {
       useDraftPeriods()
       busy = false
     }
     return () => {
+      controller.abort()
       stopPlaying()
       request?.abort()
       closeStream()
@@ -504,7 +513,7 @@
         <section class="panel" aria-labelledby="replay-settings-title">
           <header class="panel-heading"><h2 id="replay-settings-title">Strategy and parameters</h2></header>
           <div class="setup-content">
-            <p class="muted">Moving-average crossover · {replay?.strategy ?? 'infosys-sma-cross-v1'}</p>
+            <p class="muted">Moving-average crossover · {draftStrategy ?? replay?.strategy ?? example?.strategy ?? 'infosys-sma-cross-v1'}</p>
             {#if !exactRun || replay}{@render setupForm()}{/if}
           </div>
         </section>
@@ -519,8 +528,8 @@
               <p class="muted" role="status">{coverage.kind === 'unavailable' ? coverage.reason : coverage.kind === 'loading' ? 'Checking candle coverage…' : 'Candle coverage is unavailable. Open Market Data to choose a snapshot.'}</p>
             {/if}
             <a class="button secondary" href={coveragePath}>Choose market data</a>
-            {#if setupSelection?.revision !== exampleRevision || setupSelection?.sessionDate !== exampleSessionDate}
-              <a href={examplePath}>Use archived Infosys example</a>
+            {#if examplePath && (setupSelection?.revision !== example?.revision || setupSelection?.sessionDate !== example?.sessionDate)}
+              <a href={examplePath}>Use workspace example</a>
             {/if}
           </div>
         </section>
@@ -565,7 +574,7 @@
     </div>
   {:else if !replay}
     <section class="panel replay-chart" aria-label="Replay price chart">
-      <header class="panel-heading chart-heading"><h1>Infosys replay</h1></header>
+      <header class="panel-heading chart-heading"><h1>Replay</h1></header>
       <div class="empty-plot">
         {#if failure}
           <p class="warning" role="alert">{failure}</p>
@@ -573,8 +582,8 @@
         {:else if busy}
           <p role="status">Loading replay…</p>
         {:else}
-          <p>Configure the built-in Infosys example to open its price chart and strategy decisions.</p>
-          <a class="button" href={setupPath}>Configure the Infosys example</a>
+          <p>Configure the workspace example to open its price chart and strategy decisions.</p>
+          <a class="button" href={setupPath}>Configure the workspace example</a>
         {/if}
       </div>
     </section>

@@ -31,8 +31,29 @@ export type SnapshotState =
 
 export const SECONDS_PER_MINUTE = 60
 
-export const exampleRevision = '26d9d4fcc827a2fbf67f14b69d70f9eff7d88529708e908db509de1b982c73ff'
-export const exampleSessionDate = '2025-12-31'
+export interface WorkspaceExample {
+  strategy: string
+  symbol: string
+  revision: string
+  sessionDate: string
+}
+
+export const workspaceExamplePath = '/api/workspace/example'
+
+export async function loadWorkspaceExample(signal: AbortSignal, onSignedOut?: () => void): Promise<WorkspaceExample> {
+  const response = await fetch(workspaceExamplePath, { signal, cache: 'no-store' })
+  if (response.status === 401) onSignedOut?.()
+  if (!response.ok) throw new Error('The workspace example is unavailable.')
+  return response.json()
+}
+
+export function exampleQuery(example: WorkspaceExample, query = new URLSearchParams()) {
+  const { strategy, symbol, revision, sessionDate } = example
+  for (const [key, value] of Object.entries({ strategy, symbol, revision, sessionDate })) {
+    query.set(key, value)
+  }
+  return query
+}
 
 const marketClock = new Intl.DateTimeFormat('en-IN', {
   timeZone: 'Asia/Kolkata',
@@ -66,8 +87,8 @@ export function replaySelectionIssue(snapshot: Snapshot) {
 
 export async function loadSnapshot(
   signal: AbortSignal,
-  revision = exampleRevision,
-  sessionDate = revision.toLowerCase() === exampleRevision ? exampleSessionDate : undefined,
+  revision: string,
+  sessionDate?: string,
 ): Promise<SnapshotState> {
   const path = `/api/market-data/snapshots/${encodeURIComponent(revision)}`
   const query = sessionDate === undefined ? '' : `?${new URLSearchParams({ sessionDate })}`

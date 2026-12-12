@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
+  import { onMount, tick } from 'svelte'
   import BacktestHistory from './BacktestHistory.svelte'
   import Dashboard from './Dashboard.svelte'
   import Strategies from './Strategies.svelte'
@@ -9,7 +9,8 @@
   import ReplayComparison from './ReplayComparison.svelte'
   import ReplayPanel from './ReplayPanel.svelte'
   import SnapshotImport from './SnapshotImport.svelte'
-  import { loadSnapshot, replaySelectionIssue, marketDate, marketTime, type Snapshot, type SnapshotState } from './market-data'
+  import SnapshotCatalog from './SnapshotCatalog.svelte'
+  import { loadSnapshot, loadWorkspaceExample, workspaceExamplePath, replaySelectionIssue, marketDate, marketTime, type Snapshot, type SnapshotState, type WorkspaceExample } from './market-data'
 
   let state = $state<SnapshotState>({ kind: 'loading' })
   type Session = { mode: 'local' | 'github'; user: { login: string } | null }
@@ -44,7 +45,7 @@
     { href: '/paper', label: 'Paper', active: paperPage },
   ]
   const setupDraft = new URLSearchParams()
-  for (const key of ['fast', 'slow', 'run']) {
+  for (const key of ['fast', 'slow', 'run', 'strategy']) {
     const value = query.get(key)
     if (value !== null) setupDraft.set(key, value)
   }
@@ -58,6 +59,12 @@
   let sessionRequest: AbortController | undefined
   let request: AbortController | undefined
   const requestedRevision = query.get('revision')
+  let example = $state<WorkspaceExample>()
+  let importedRevision = $state<string>()
+  let savingExample = $state(false)
+  let exampleError = $state('')
+  let exampleSaved = $state('')
+  let exampleRequest: AbortController | undefined
   let activeRevision = $state(requestedRevision ?? undefined)
   let activeSessionDate = $state(query.get('sessionDate') || undefined)
   const price = new Intl.NumberFormat('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
@@ -87,6 +94,7 @@
   function expireSession() {
     if (session?.mode !== 'github') return
     request?.abort()
+    exampleRequest?.abort()
     session = { mode: 'github', user: null }
     state = { kind: 'loading' }
   }
@@ -122,7 +130,12 @@
     state = { kind: 'loading' }
 
     try {
-      const result = await loadSnapshot(signal, activeRevision, activeSessionDate)
+      const preferred = await loadWorkspaceExample(signal, expireSession)
+      if (signal.aborted) return
+      example = preferred
+      const revision = activeRevision ?? preferred.revision
+      const date = activeSessionDate ?? (revision === preferred.revision ? preferred.sessionDate : undefined)
+      const result = await loadSnapshot(signal, revision, date)
       if (signal.aborted) return
       if (result.kind === 'signed-out') {
         expireSession()
@@ -143,18 +156,65 @@
     return `/backtests/setup?${search}`
   }
 
-  function openSnapshot(snapshot?: Snapshot) {
-    request?.abort()
-    activeRevision = snapshot?.revision
-    activeSessionDate = snapshot?.sessionDate
+  function openSelection(revision?: string, sessionDate?: string) {
+    exampleError = ''
+    exampleSaved = ''
+    activeRevision = revision
+    activeSessionDate = sessionDate
     const url = new URL(window.location.href)
     if (activeSessionDate) url.searchParams.set('sessionDate', activeSessionDate)
     else url.searchParams.delete('sessionDate')
     if (activeRevision) url.searchParams.set('revision', activeRevision)
     else url.searchParams.delete('revision')
     window.history.replaceState(null, '', url)
-    if (snapshot) state = { kind: 'ready', snapshot }
-    else void refresh()
+  }
+
+  async function reviewSnapshot(revision?: string, sessionDate?: string) {
+    openSelection(revision, sessionDate)
+    await refresh()
+    if (activeRevision !== revision || activeSessionDate !== sessionDate) return
+    await tick()
+    document.getElementById(state.kind === 'ready' ? 'snapshot-title' : 'snapshot-status')?.focus()
+  }
+
+  function openImported(snapshot: Snapshot) {
+    request?.abort()
+    importedRevision = snapshot.revision
+    openSelection(snapshot.revision, snapshot.sessionDate)
+    state = { kind: 'ready', snapshot }
+  }
+
+  async function saveExample(event: SubmitEvent, snapshot: Snapshot) {
+    event.preventDefault()
+    if (savingExample || replaySelectionIssue(snapshot)) return
+    const strategy = new FormData(event.currentTarget as HTMLFormElement).get('strategy')
+    const { symbol, revision, sessionDate } = snapshot
+    exampleError = ''
+    exampleSaved = ''
+    savingExample = true
+    exampleRequest = new AbortController()
+    const { signal } = exampleRequest
+    try {
+      const response = await fetch(workspaceExamplePath, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ strategy, symbol, revision, sessionDate }),
+        signal,
+      })
+      if (response.status === 401) {
+        expireSession()
+        return
+      }
+      const result = await response.json()
+      if (signal.aborted) return
+      if (!response.ok) throw new Error(result.error)
+      example = result
+      exampleSaved = `${symbol} · ${marketDate(sessionDate)} is now the workspace example.`
+    } catch (error) {
+      if (!signal.aborted) exampleError = error instanceof Error ? error.message : 'The example could not be saved.'
+    } finally {
+      if (!signal.aborted) savingExample = false
+    }
   }
 
   onMount(() => {
@@ -165,6 +225,7 @@
       window.removeEventListener('pageshow', restoreSignIn)
       sessionRequest?.abort()
       request?.abort()
+      exampleRequest?.abort()
     }
   })
 </script>
@@ -263,9 +324,10 @@
     {:else if !marketDataPage}
       <p class="panel notice">Open an available page from the workspace navigation.</p>
     {:else}
-      <SnapshotImport onImported={openSnapshot} onSessionExpired={expireSession} />
-      <section class="panel notice" aria-labelledby="saved-snapshot-title">
-        <h2 id="saved-snapshot-title">Open a saved snapshot</h2>
+      <SnapshotCatalog {example} {importedRevision} onOpen={reviewSnapshot} onSignedOut={expireSession} />
+      <SnapshotImport onImported={openImported} onSessionExpired={expireSession} />
+      <details class="panel notice">
+        <summary>Open a snapshot by revision</summary>
         <form action="/market-data">
           {#if setupReturn}<input type="hidden" name="return" value="backtest-setup" />{/if}
           {#each Array.from(setupDraft) as [name, value] (name)}
@@ -275,7 +337,7 @@
           <label>Market session <input name="sessionDate" type="date" value={activeSessionDate ?? ''} /></label>
           <button type="submit" class="secondary">Open snapshot</button>
         </form>
-      </section>
+      </details>
       {#if state.kind === 'loading' || state.kind === 'signed-out'}
         <section class="panel notice" aria-label="Market data snapshot">
           <p role="status">Loading the snapshot…</p>
@@ -283,7 +345,7 @@
       {:else if state.kind === 'unavailable' || state.kind === 'error'}
         <section class="panel notice" aria-labelledby="snapshot-status">
           <div role={state.kind === 'error' ? 'alert' : 'status'}>
-            <h2 id="snapshot-status">{state.kind === 'error' ? 'Snapshot could not load' : 'Snapshot unavailable'}</h2>
+            <h2 id="snapshot-status" tabindex="-1">{state.kind === 'error' ? 'Snapshot could not load' : 'Snapshot unavailable'}</h2>
             <p>{state.kind === 'error' ? 'The snapshot could not be loaded. Check the revision and session date.' : state.reason}</p>
           </div>
           <button type="button" onclick={refresh}>Retry</button>
@@ -298,7 +360,7 @@
 
         <section class="panel" aria-labelledby="snapshot-title">
           <header class="panel-heading">
-            <h2 id="snapshot-title">{snapshot.symbol === 'INFY' ? 'Infosys' : snapshot.symbol} <span class="instrument-symbol">{snapshot.symbol === 'INFY' ? '· INFY' : ''}</span></h2>
+            <h2 id="snapshot-title" tabindex="-1">{snapshot.symbol === 'INFY' ? 'Infosys' : snapshot.symbol} <span class="instrument-symbol">{snapshot.symbol === 'INFY' ? '· INFY' : ''}</span></h2>
             <span class="muted">{snapshot.venue} · {marketDate(snapshot.sessionDate)}</span>
             {#if !replaySelectionIssue(snapshot)}
               <a class="button secondary" href={useForBacktest(snapshot)}>Use for backtest</a>
@@ -333,6 +395,23 @@
               <p class:warning={missing > 0}>{quantity.format(missing)} missing candles</p>
             {/if}
           </div>
+          {#if !replaySelectionIssue(snapshot)}
+            {#if example?.symbol === snapshot.symbol && example.revision === snapshot.revision && example.sessionDate === snapshot.sessionDate}
+              <p class="coverage" role="status">{exampleSaved || 'This session is the workspace example.'}</p>
+            {:else}
+              <form class="coverage example-confirmation" onsubmit={(event) => saveExample(event, snapshot)}>
+                <label>Strategy version
+                  <select name="strategy">
+                    <option value="infosys-sma-cross-v1">Moving-average crossover · infosys-sma-cross-v1</option>
+                  </select>
+                </label>
+                <button type="submit" disabled={savingExample}>
+                  {savingExample ? 'Saving example…' : 'Save as workspace example'}
+                </button>
+              </form>
+            {/if}
+            {#if exampleError}<p class="coverage warning" role="alert">{exampleError}</p>{/if}
+          {/if}
         </section>
 
         <section class="panel" aria-labelledby="price-title">
@@ -373,7 +452,7 @@
         </section>
       {/if}
       {#if activeRevision}
-        <button class="secondary" type="button" onclick={() => openSnapshot()}>Open the archived Infosys session</button>
+        <button class="secondary" type="button" onclick={() => reviewSnapshot()}>Open the workspace example</button>
       {/if}
       <LiveRecorded onSessionExpired={expireSession} onStreamError={checkSession} />
     {/if}
@@ -389,3 +468,9 @@
   </main>
 </div>
 {/if}
+
+<style>
+  .example-confirmation { display: flex; align-items: end; flex-wrap: wrap; gap: 12px; padding-block: 12px; }
+  .example-confirmation label { display: grid; gap: 4px; max-width: 100%; }
+  .example-confirmation select { font: inherit; min-height: 42px; max-width: 100%; }
+</style>

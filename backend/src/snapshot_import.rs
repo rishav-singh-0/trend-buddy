@@ -398,6 +398,49 @@ pub(crate) struct SnapshotMetadata {
     pub(crate) price_scale: i16,
 }
 
+#[derive(FromRow, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CatalogEntry {
+    symbol: String,
+    source: String,
+    adjustment_policy: String,
+    revision: String,
+    first_date: NaiveDate,
+    last_date: NaiveDate,
+}
+
+pub(crate) async fn catalog(
+    State(pool): State<PgPool>,
+) -> Result<Json<Vec<CatalogEntry>>, ApiError> {
+    sqlx::query_as(
+        "SELECT instrument.symbol, source.code AS source, series.adjustment_policy,
+                encode(revision.content_hash, 'hex') AS revision,
+                (coverage.starts_at AT TIME ZONE 'Asia/Kolkata')::date AS first_date,
+                ((coverage.ends_at - interval '1 microsecond') AT TIME ZONE 'Asia/Kolkata')::date AS last_date
+         FROM snapshot_revisions revision
+         JOIN snapshot_series coverage ON coverage.snapshot_revision_id = revision.id
+         JOIN candle_series series ON series.id = coverage.series_id
+         JOIN instruments instrument ON instrument.id = series.instrument_id
+         JOIN venues venue ON venue.id = instrument.venue_id
+         JOIN data_sources source ON source.id = series.data_source_id
+         WHERE venue.code = 'NSE' AND instrument.asset_class = 'equity'
+           AND instrument.currency = 'INR' AND series.interval_code = '1m'
+           AND series.quantity_scale = 0
+           AND (source.code <> $1 OR series.adjustment_policy <> $2)
+           AND NOT EXISTS (
+               SELECT 1 FROM snapshot_series other
+               WHERE other.snapshot_revision_id = revision.id AND other.series_id <> series.id
+           )
+         ORDER BY instrument.symbol, coverage.ends_at DESC, revision.created_at DESC, revision.id DESC",
+    )
+    .bind(RECORDED_SOURCE)
+    .bind(RECORDED_POLICY)
+    .fetch_all(&pool)
+    .await
+    .map(Json)
+    .map_err(database_error)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SnapshotQuery {
@@ -771,7 +814,7 @@ pub(crate) fn api_error(status: StatusCode, error: impl Into<String>) -> ApiErro
     )
 }
 
-fn database_error(error: sqlx::Error) -> ApiError {
+pub(crate) fn database_error(error: sqlx::Error) -> ApiError {
     eprintln!("Snapshot storage failed: {error}");
     match error {
         sqlx::Error::PoolClosed

@@ -6,7 +6,7 @@ use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::http::StatusCode;
 use axum::middleware::from_fn_with_state;
-use axum::routing::{get, post};
+use axum::routing::get;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
@@ -21,17 +21,24 @@ mod replay_engine;
 mod replay_presets;
 mod replay_runs;
 mod snapshot_import;
+mod workspace_example;
 
 fn app(pool: PgPool, auth: auth::Auth) -> Router {
     let api = Router::new()
         .route("/market-data/infosys", get(snapshot_import::infosys))
         .route(
             "/market-data/snapshots",
-            post(snapshot_import::publish).layer(DefaultBodyLimit::max(256 * 1024)),
+            get(snapshot_import::catalog)
+                .post(snapshot_import::publish)
+                .layer(DefaultBodyLimit::max(256 * 1024)),
         )
         .route(
             "/market-data/snapshots/{revision}",
             get(snapshot_import::get),
+        )
+        .route(
+            "/workspace/example",
+            get(workspace_example::get).put(workspace_example::save),
         )
         .fallback(|| async { StatusCode::NOT_FOUND })
         .with_state(pool.clone())

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import CandleChart from './CandleChart.svelte'
-  import { loadSnapshot, marketDate, marketTime, type Snapshot } from './market-data'
+  import { exampleQuery, loadSnapshot, loadWorkspaceExample, marketDate, marketTime, replaySelectionIssue, type Snapshot, type WorkspaceExample } from './market-data'
   import { isActive, needsFeedReview, type FeedStatus, type PlaybackStatus, type RunStatus } from './paper-runs'
   import { summarizeReplay, type ReplayResult, type ReplaySummary } from './replay-comparison'
 
@@ -26,6 +26,9 @@
   let { onSignedOut }: { onSignedOut: () => void } = $props()
   let paper = $state.raw<PaperStatus>()
   let runs = $state.raw<ReplaySummary[]>()
+  let example = $state<WorkspaceExample>()
+  let exampleLabel = $derived(example?.symbol === 'INFY' ? 'Infosys' : example?.symbol)
+  let canRunExample = $derived(snapshot && !replaySelectionIssue(snapshot))
   let snapshot = $state.raw<Snapshot>()
   let latestNet = $state<number>()
   let unavailable = $state<string[]>([])
@@ -80,12 +83,16 @@
     const { signal } = request
     loading = true
     const loads = [
-      ['Infosys prices', async () => {
-        const result = await loadSnapshot(signal)
+      ['Workspace example', async () => {
+        snapshot = undefined
+        const preferred = await loadWorkspaceExample(signal, onSignedOut)
+        if (signal.aborted) return
+        example = preferred
+        const result = await loadSnapshot(signal, preferred.revision, preferred.sessionDate)
         if (signal.aborted) return
         if (result.kind === 'signed-out') onSignedOut()
-        if (result.kind !== 'ready') throw new Error('Snapshot unavailable')
-        snapshot = result.snapshot
+        if (result.kind === 'ready') snapshot = result.snapshot
+        else if (result.kind === 'error') throw new Error('Snapshot unavailable')
       }],
       ['Recent backtests', async () => {
         const history = await read<ReplaySummary[]>('/api/replays/history', signal)
@@ -117,9 +124,14 @@
 
 {#snippet exampleCard()}
   <section class="panel example-body" aria-labelledby="example-title">
-    <h2 id="example-title">Infosys example</h2>
-    <p class="muted">Follow a moving-average buy signal through to its simulated fill.</p>
-    <a class="button" href="/backtests/setup">Run Infosys example</a>
+    <h2 id="example-title">{exampleLabel ? `${exampleLabel} example` : 'Workspace example'}</h2>
+    {#if example && canRunExample}
+      <p class="muted">Follow a moving-average buy signal through to its simulated fill.</p>
+      <a class="button" href={`/backtests/setup?${exampleQuery(example)}`}>Run {exampleLabel} example</a>
+    {:else if !loading}
+      <p class="muted">Import candles or choose an available session in Market Data.</p>
+    {/if}
+    <a href="/market-data#workspace-example">Change workspace example</a>
     {#if inProgress}<a href={`/replay?run=${inProgress.id}`}>Continue replay #{inProgress.id}</a>{/if}
   </section>
 {/snippet}
@@ -134,7 +146,7 @@
 <div class="dashboard-grid">
   <section class="panel dashboard-chart" aria-labelledby="dashboard-chart-title">
     <header class="panel-heading">
-      <h2 id="dashboard-chart-title">Infosys <span class="instrument-symbol">INFY · NSE</span></h2>
+      <h2 id="dashboard-chart-title">{exampleLabel ?? 'Example prices'} {#if example}<span class="instrument-symbol">{example.symbol === 'INFY' ? 'INFY · NSE' : 'NSE'}</span>{/if}</h2>
       {#if snapshot}<span class="muted">1 min · {marketDate(snapshot.sessionDate)}</span>{/if}
     </header>
     {#if snapshot}
@@ -155,7 +167,7 @@
     {#if snapshot?.candles.length}
       <CandleChart candles={snapshot.candles} />
       <footer class="chart-credits dashboard-credits">
-        <span>Archive prices in INR · Times in IST</span>
+        <span>Prices in INR · Times in IST</span>
         <details>
           <summary>Chart credits</summary>
           <span>TradingView Lightweight Charts™</span><br />
@@ -163,7 +175,7 @@
         </details>
       </footer>
     {:else}
-      <p class="plot-message dashboard-placeholder" role="status">{loading ? 'Loading Infosys prices…' : snapshot ? 'This snapshot has no candles.' : 'Infosys prices are unavailable.'}</p>
+      <p class="plot-message dashboard-placeholder" role="status">{loading ? 'Loading example prices…' : snapshot ? 'This snapshot has no candles.' : 'The selected session is unavailable.'}</p>
     {/if}
   </section>
 
@@ -211,7 +223,7 @@
       </div>
     </section>
     {#if !firstVisit}{@render exampleCard()}{/if}
-    {#if firstVisit}
+    {#if firstVisit && canRunExample}
       <section class="panel example-body" aria-labelledby="import-title">
         <h2 id="import-title">Run your own backtest</h2>
         <p class="muted">Import an NSE candle snapshot in <a href="/market-data">Market Data</a> to check its coverage.</p>
