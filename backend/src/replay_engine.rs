@@ -118,7 +118,7 @@ impl ReplayCosts {
             "Slippage leaves a nonpositive simulated sell price"
         );
         ensure!(
-            bid >= self.fixed_charge(ReplaySide::Sell),
+            bid >= self.charge_paise,
             "The fixed charge exceeds simulated sale proceeds"
         );
         let ask = reference
@@ -723,6 +723,58 @@ impl Trace {
     fn shares(&self, instrument: InstrumentId) -> u64 {
         self.shares.get(&instrument).copied().unwrap_or_default()
     }
+
+    fn reserve_cash(&mut self, paise: u64) -> bool {
+        if paise > self.cash_paise.saturating_sub(self.reserved_paise) {
+            return false;
+        }
+        self.reserved_paise += paise;
+        true
+    }
+
+    fn release_cash(&mut self, paise: u64) {
+        self.reserved_paise -= paise;
+    }
+
+    fn settlement_cash(
+        &self,
+        side: ReplaySide,
+        price_paise: u64,
+        charges_paise: i64,
+    ) -> anyhow::Result<Option<u64>> {
+        let turnover = i64::try_from(price_paise)?;
+        let gross_cash_change = match side {
+            ReplaySide::Buy => -turnover,
+            ReplaySide::Sell => turnover,
+        };
+        let cash_change = gross_cash_change
+            .checked_sub(charges_paise)
+            .context("Fill cash change overflowed")?;
+        Ok(self
+            .cash_paise
+            .checked_add_signed(cash_change)
+            .filter(|cash| {
+                side == ReplaySide::Sell || *cash >= self.reserved_paise || cash_change >= 0
+            }))
+    }
+
+    fn settle_fill(
+        &mut self,
+        side: ReplaySide,
+        price_paise: u64,
+        charges_paise: i64,
+    ) -> anyhow::Result<()> {
+        let cash = self
+            .settlement_cash(side, price_paise, charges_paise)?
+            .context("Fill exceeded available cash or overflowed the cash balance")?;
+        let charges = self
+            .charges_paise
+            .checked_add(charges_paise)
+            .context("Replay charges overflowed")?;
+        self.cash_paise = cash;
+        self.charges_paise = charges;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -857,7 +909,7 @@ impl DataActor for ReplayStrategy {
             let mut trace = self.trace.borrow_mut();
             trace.cutoff_seen.insert(instrument);
             if let Some(intent) = stock.pending.take() {
-                trace.reserved_paise -= intent.reserved_paise;
+                trace.release_cash(intent.reserved_paise);
                 trace.record(
                     instrument,
                     time,
@@ -1043,10 +1095,9 @@ impl ReplayStrategy {
             IntentStatus::CanceledAtCutoff
         } else if !intent.overnight && !stock.opens.contains(&time) {
             IntentStatus::MissingOpen
-        } else if intent.reserved_paise > trace.cash_paise.saturating_sub(trace.reserved_paise) {
+        } else if !trace.reserve_cash(intent.reserved_paise) {
             IntentStatus::InsufficientCash
         } else {
-            trace.reserved_paise += intent.reserved_paise;
             if intent.overnight && !stock.opens.contains(&intent.due_time) {
                 let due_frame = intent.due_time + MINUTE;
                 let event = ReplayEvent::OpeningMissed {
@@ -1079,7 +1130,7 @@ impl ReplayStrategy {
             trace.in_flight.is_none(),
             "Only one market order can be active"
         );
-        trace.reserved_paise -= execution.intent.reserved_paise;
+        trace.release_cash(execution.intent.reserved_paise);
         let side = execution.intent.side;
         ensure!(
             trace.shares(instrument) == u64::from(side == ReplaySide::Sell),
@@ -1094,7 +1145,10 @@ impl ReplayStrategy {
             execution.time,
             execution.price_paise,
         )?;
-        if settlement_cash(&trace, side, execution.price_paise, charges.total_paise)?.is_none() {
+        if trace
+            .settlement_cash(side, execution.price_paise, charges.total_paise)?
+            .is_none()
+        {
             ensure!(
                 side == ReplaySide::Buy,
                 "Sale charges exceed available replay cash"
@@ -1152,13 +1206,7 @@ impl ReplayStrategy {
             "Native fill did not match the authorized timing, price, side, size or commission"
         );
         let charges_paise = charges.total_paise;
-        trace.cash_paise =
-            settlement_cash(&trace, execution.intent.side, price_paise, charges_paise)?
-                .context("Fill exceeded available cash or overflowed the cash balance")?;
-        trace.charges_paise = trace
-            .charges_paise
-            .checked_add(charges_paise)
-            .context("Replay charges overflowed")?;
+        trace.settle_fill(execution.intent.side, price_paise, charges_paise)?;
         let charge_breakdown = charges.zerodha.map(|quote| {
             let breakdown = quote.breakdown;
             trace.zerodha.record(execution.instrument, quote);
@@ -1211,28 +1259,6 @@ fn quote_charges(
             zerodha: None,
         })
     }
-}
-
-fn settlement_cash(
-    trace: &Trace,
-    side: ReplaySide,
-    price_paise: u64,
-    charges_paise: i64,
-) -> anyhow::Result<Option<u64>> {
-    let turnover = i64::try_from(price_paise)?;
-    let gross_cash_change = match side {
-        ReplaySide::Buy => -turnover,
-        ReplaySide::Sell => turnover,
-    };
-    let cash_change = gross_cash_change
-        .checked_sub(charges_paise)
-        .context("Fill cash change overflowed")?;
-    Ok(trace
-        .cash_paise
-        .checked_add_signed(cash_change)
-        .filter(|cash| {
-            side == ReplaySide::Sell || *cash >= trace.reserved_paise || cash_change >= 0
-        }))
 }
 
 fn skipped(required_candles: usize, consecutive_candles: usize, reason: &str) -> ReplayEvent {
@@ -1412,6 +1438,54 @@ mod tests {
         )));
         assert_eq!(frames[2].cash_paise, 998_972);
         assert_eq!(frames[3].cash_paise, 1_000_026);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_sale_can_use_available_cash_but_cannot_overdraw() -> anyhow::Result<()> {
+        let mut candles = crossover();
+        candles.push(candle(3, 997_000, 100));
+        let instrument = InstrumentId::from("INFY.NSE");
+        let sessions = [START..START + 4 * MINUTE];
+        let costs = ReplayCosts {
+            broker: Some(ReplayBroker::Custom {
+                buy_charge_paise: 100,
+                sell_charge_paise: 1_000,
+            }),
+            ..ReplayCosts::default()
+        };
+        let frames =
+            run_scheduled_replay_with_costs(instrument, &candles, &sessions, CONFIG, costs)?;
+        assert_eq!(frames.last().unwrap().cash_paise, 2_000);
+        assert!(frames.last().unwrap().events.iter().any(|event| matches!(
+            event,
+            ReplayEvent::Fill {
+                side: ReplaySide::Sell,
+                price_paise: 100,
+                charges_paise: 1_000,
+                ..
+            }
+        )));
+
+        let legacy = ReplayCosts {
+            charge_paise: 1_000,
+            ..ReplayCosts::default()
+        };
+        let error =
+            run_scheduled_replay_with_costs(instrument, &candles, &sessions, CONFIG, legacy)
+                .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "The fixed charge exceeds simulated sale proceeds"
+        );
+
+        candles[3] = candle(3, 999_500, 100);
+        let error = run_scheduled_replay_with_costs(instrument, &candles, &sessions, CONFIG, costs)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Sale charges exceed available replay cash"
+        );
         Ok(())
     }
 
