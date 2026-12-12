@@ -33,34 +33,7 @@ async fn saved_backtest_uses_its_own_series_revision_and_bounds(
     .execute(&pool)
     .await?;
 
-    let reservation = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let port = reservation.local_addr()?.port();
-    drop(reservation);
-    let mut app = Command::new(env!("CARGO_BIN_EXE_trend-buddy"))
-        .env(
-            "DATABASE_URL",
-            pool.connect_options().to_url_lossy().as_str(),
-        )
-        .env("PORT", port.to_string())
-        .env("BIND_HOST", "127.0.0.1")
-        .env_remove("APP_PUBLIC_ORIGIN")
-        .env_remove("GITHUB_CLIENT_ID")
-        .env_remove("GITHUB_CLIENT_SECRET")
-        .env_remove("GITHUB_ALLOWED_USER_ID")
-        .kill_on_drop(true)
-        .spawn()?;
-    let client = Client::builder().timeout(Duration::from_secs(15)).build()?;
-    let base = format!("http://127.0.0.1:{port}/api/replays");
-    let history: Value = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            ensure!(app.try_wait()?.is_none(), "Replay server exited");
-            if let Ok(response) = client.get(format!("{base}/history")).send().await {
-                return Ok::<Value, anyhow::Error>(response.error_for_status()?.json().await?);
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await??;
+    let (_app, client, base, history) = start_app(&pool).await?;
     let check_inputs = |run: &Value| {
         assert_eq!(run["revision"], "a1".repeat(32));
         assert_eq!(run["symbol"], "INFY");
@@ -91,7 +64,12 @@ async fn saved_backtest_uses_its_own_series_revision_and_bounds(
     assert_eq!(committed["cursor"], 2);
     assert_eq!(committed["frames"][0], first["frames"][0]);
 
-    // A changed committed input invalidates the prefix even though the saved reference still resolves.
+    // Simulate an unfinished replay whose frames predate the execution identity migration.
+    sqlx::query(
+        "UPDATE replay_runs SET engine_version = NULL, candle_fingerprint = NULL WHERE id = 1",
+    )
+    .execute(&pool)
+    .await?;
     sqlx::query("UPDATE historical_candles SET open_price = 12450, low_price = 12450 WHERE starts_at = '2025-09-15T04:30:00Z'")
         .execute(&pool)
         .await?;
@@ -174,5 +152,174 @@ async fn saved_backtest_uses_its_own_series_revision_and_bounds(
     check_inputs(&history[0]);
     assert_eq!(history[0]["cursor"], 2);
     assert_eq!(history[0]["resumeIssue"], missing["resumeIssue"]);
+
+    sqlx::query(
+        "INSERT INTO historical_candles
+         SELECT 1, 1, minute, 12500, 12500, 12500, 12500, 100
+         FROM generate_series('2025-09-15T04:30:00Z'::timestamptz,
+                              '2025-09-15T04:32:00Z'::timestamptz, interval '1 minute') minute",
+    )
+    .execute(&pool)
+    .await?;
+    let completed: Value = advance(2).send().await?.error_for_status()?.json().await?;
+    assert_eq!(completed["status"], "completed");
+    assert_eq!(
+        &completed["frames"].as_array().context("missing frames")?[..2],
+        committed["frames"]
+            .as_array()
+            .context("missing committed frames")?
+    );
     Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires DATABASE_URL for a disposable TimescaleDB instance"]
+async fn saved_backtest_rejects_changes_after_a_committed_prefix(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    sqlx::raw_sql(
+        "INSERT INTO venues (code) VALUES ('NSE');
+         INSERT INTO instruments (venue_id, symbol, asset_class, currency, tick_size, lot_size)
+            VALUES (1, 'INFY', 'equity', 'INR', 0.05, 1);
+         INSERT INTO data_sources (code) VALUES ('saved-fixture');
+         INSERT INTO candle_series (instrument_id, data_source_id, interval_code, adjustment_policy, price_scale, quantity_scale)
+            VALUES (1, 1, '1m', 'unadjusted', 6, 0);
+         INSERT INTO snapshot_revisions (content_hash) VALUES (decode(repeat('a1', 32), 'hex'));
+         INSERT INTO snapshot_series
+            VALUES (1, 1, '2025-09-15T03:45:00Z', '2025-09-15T10:00:00Z');
+         INSERT INTO historical_candles
+            VALUES (1, 1, '2025-09-15T03:45:00Z', 125000000, 125000000, 125000000, 125000000, 100),
+                   (1, 1, '2025-09-15T03:47:00Z', 125000000, 125000000, 125000000, 125000000, 100);",
+    )
+    .execute(&pool)
+    .await?;
+
+    let (_app, client, base, _) = start_app(&pool).await?;
+    let ready: Value = client
+        .post(&base)
+        .json(&json!({
+            "fastPeriod": 1, "slowPeriod": 2,
+            "selection": { "symbol": "INFY", "sessionDate": "2025-09-15", "revision": "a1".repeat(32) }
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let detail = format!("{base}/{}", ready["id"]);
+    let advance = |cursor| {
+        client.post(format!("{detail}/advance")).json(&json!({
+            "action": "step", "expectedCursor": cursor,
+        }))
+    };
+    assert!(ready.get("resumeIssue").is_none());
+    sqlx::query("UPDATE replay_runs SET engine_version = engine_version + 1")
+        .execute(&pool)
+        .await?;
+    let incompatible: Value = client
+        .get(&detail)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(incompatible["cursor"], 0);
+    assert_eq!(incompatible["strategy"], ready["strategy"]);
+    assert!(
+        incompatible["resumeIssue"]
+            .as_str()
+            .context("missing runtime compatibility message")?
+            .contains("compatible")
+    );
+    let blocked = advance(0).send().await?;
+    assert_eq!(blocked.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        blocked.json::<Value>().await?["error"],
+        incompatible["resumeIssue"]
+    );
+    sqlx::query("UPDATE replay_runs SET engine_version = engine_version - 1")
+        .execute(&pool)
+        .await?;
+    let first: Value = advance(0).send().await?.error_for_status()?.json().await?;
+    let gap: Value = advance(1).send().await?.error_for_status()?.json().await?;
+    assert_eq!(gap["cursor"], 2);
+    assert_eq!(gap["frames"][0], first["frames"][0]);
+    assert!(gap["frames"][1]["candle"].is_null());
+
+    for (change, restore) in [
+        // The change is smaller than the replay engine's paise precision.
+        (
+            "UPDATE historical_candles SET high_price = high_price + 1 WHERE starts_at = '2025-09-15T03:47:00Z'",
+            "UPDATE historical_candles SET high_price = high_price - 1 WHERE starts_at = '2025-09-15T03:47:00Z'",
+        ),
+        (
+            "DELETE FROM historical_candles WHERE starts_at = '2025-09-15T03:47:00Z'",
+            "INSERT INTO historical_candles VALUES
+                (1, 1, '2025-09-15T03:47:00Z', 125000000, 125000000, 125000000, 125000000, 100)",
+        ),
+    ] {
+        sqlx::query(change).execute(&pool).await?;
+        let saved: Value = client
+            .get(&detail)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert!(saved["resumeIssue"].as_str().is_some());
+        assert_eq!(saved["cursor"], 2);
+        assert_eq!(saved["frames"], gap["frames"]);
+        let blocked = advance(2).send().await?;
+        assert_eq!(blocked.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            blocked.json::<Value>().await?["error"],
+            saved["resumeIssue"]
+        );
+        sqlx::query(restore).execute(&pool).await?;
+        let saved: Value = client
+            .get(&base)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert!(saved.get("resumeIssue").is_none());
+    }
+    let restored: Value = advance(2).send().await?.error_for_status()?.json().await?;
+    assert_eq!(restored["cursor"], 3);
+    Ok(())
+}
+
+async fn start_app(
+    pool: &PgPool,
+) -> anyhow::Result<(tokio::process::Child, Client, String, Value)> {
+    let reservation = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = reservation.local_addr()?.port();
+    drop(reservation);
+    let mut app = Command::new(env!("CARGO_BIN_EXE_trend-buddy"))
+        .env(
+            "DATABASE_URL",
+            pool.connect_options().to_url_lossy().as_str(),
+        )
+        .env("PORT", port.to_string())
+        .env("BIND_HOST", "127.0.0.1")
+        .env_remove("APP_PUBLIC_ORIGIN")
+        .env_remove("GITHUB_CLIENT_ID")
+        .env_remove("GITHUB_CLIENT_SECRET")
+        .env_remove("GITHUB_ALLOWED_USER_ID")
+        .kill_on_drop(true)
+        .spawn()?;
+    let client = Client::builder().timeout(Duration::from_secs(15)).build()?;
+    let base = format!("http://127.0.0.1:{port}/api/replays");
+    let history: Value = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            ensure!(app.try_wait()?.is_none(), "Replay server exited");
+            if let Ok(response) = client.get(format!("{base}/history")).send().await {
+                return Ok::<Value, anyhow::Error>(response.error_for_status()?.json().await?);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await??;
+    Ok((app, client, base, history))
 }

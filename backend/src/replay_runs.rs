@@ -14,6 +14,7 @@ use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use futures_util::{Stream, StreamExt, stream};
 use nautilus_model::identifiers::{InstrumentId, Symbol, Venue};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::{FromRow, PgConnection, PgPool};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -28,6 +29,9 @@ use crate::replay_engine::{
 use crate::snapshot_import::{self, ApiError, api_error};
 
 pub(crate) const STRATEGY: &str = "infosys-sma-cross-v1";
+// Bump when the runner, execution dependencies, or input decoding change replay behavior.
+const ENGINE_VERSION: i16 = 1;
+const LEGACY_ENGINE_VERSION: i16 = 1;
 const WRITER_LOCK: i64 = 741692584;
 const INDIA_OFFSET: FixedOffset = FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap();
 const WORKER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -68,6 +72,8 @@ struct Run {
     slippage_paise: i64,
     total_steps: i16,
     cursor: i16,
+    engine_version: Option<i16>,
+    candle_fingerprint: Option<Vec<u8>>,
     revision: Option<String>,
     symbol: Option<String>,
     venue: Option<String>,
@@ -128,18 +134,19 @@ impl Run {
         }
     }
 
-    fn resume_issue(&self) -> Option<ResumeIssue> {
+    fn metadata_issue(&self) -> Option<ResumeIssue> {
         if self.cursor == self.total_steps {
             return None;
         }
-        if self.strategy != STRATEGY
+        if self.engine_version.unwrap_or(LEGACY_ENGINE_VERSION) != ENGINE_VERSION
+            || self.strategy != STRATEGY
             || u64::try_from(self.initial_cash_paise) != Ok(INITIAL_CASH_PAISE)
             || u64::try_from(self.charge_paise) != Ok(CHARGES_PAISE)
             || u64::try_from(self.slippage_paise) != Ok(SLIPPAGE_PAISE)
         {
             return Some(ResumeIssue::IncompatibleEngine);
         }
-        if !self.has_saved_candles || self.price_scale.is_none() {
+        if !self.has_saved_candles || self.revision.is_none() || self.price_scale.is_none() {
             return Some(ResumeIssue::UnavailableCandles);
         }
         if self
@@ -158,7 +165,7 @@ impl Run {
         None
     }
 
-    fn summary(&self) -> RunSummary {
+    fn summary(&self, issue: Option<ResumeIssue>) -> RunSummary {
         RunSummary {
             id: self.id,
             strategy: self.strategy.clone(),
@@ -173,7 +180,7 @@ impl Run {
             session_date: self.start_time.with_timezone(&INDIA_OFFSET).date_naive(),
             start_time: self.start_time,
             end_time: self.end_time,
-            resume_issue: self.resume_issue().map(ResumeIssue::message),
+            resume_issue: issue.map(ResumeIssue::message),
             status: status(self.cursor, self.total_steps),
             cursor: self.cursor,
             total_steps: self.total_steps,
@@ -231,6 +238,7 @@ enum ResumeIssue {
     IncompatibleEngine,
     UnavailableCandles,
     IncompatibleCandles,
+    ChangedCandles,
     ChangedPrefix,
 }
 
@@ -238,13 +246,16 @@ impl ResumeIssue {
     fn message(self) -> &'static str {
         match self {
             Self::IncompatibleEngine => {
-                "Use an application version compatible with this saved strategy and execution settings to resume."
+                "Use an application version with a compatible replay engine, strategy, and execution settings to resume."
             }
             Self::UnavailableCandles => {
                 "Restore the saved candle series and snapshot revision for this replay's bounds to resume."
             }
             Self::IncompatibleCandles => {
                 "Use a compatible replay engine for this saved candle series and date range."
+            }
+            Self::ChangedCandles => {
+                "The saved candle inputs changed within this replay's bounds. Restore the original inputs to resume."
             }
             Self::ChangedPrefix => {
                 "The saved inputs or replay engine produce different results from the committed progress. Restore the original inputs and a compatible engine to resume."
@@ -273,6 +284,7 @@ struct ReplayInput {
     revision_id: i64,
     series_id: i64,
     price_scale: i16,
+    symbol: String,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
 }
@@ -291,6 +303,7 @@ async fn resolve_input(
             revision_id: series.revision_id,
             series_id: series.series_id,
             price_scale: series.price_scale,
+            symbol: "INFY".into(),
             start,
             end,
         });
@@ -330,6 +343,7 @@ async fn resolve_input(
         revision_id: stored.revision_id,
         series_id: stored.series_id,
         price_scale: stored.metadata.price_scale,
+        symbol: stored.metadata.symbol,
         start: session.starts_at,
         end: session.ends_at,
     })
@@ -359,7 +373,15 @@ async fn history(State(pool): State<PgPool>) -> Result<Json<Vec<RunSummary>>, Ap
         .fetch_all(&pool)
         .await
         .map_err(database_error)?;
-    Ok(Json(runs.iter().map(Run::summary).collect()))
+    let mut summaries = Vec::with_capacity(runs.len());
+    let mut connection = pool.acquire().await.map_err(database_error)?;
+    for run in runs {
+        let issue = resume_issue(&mut connection, &run)
+            .await
+            .map_err(database_error)?;
+        summaries.push(run.summary(issue));
+    }
+    Ok(Json(summaries))
 }
 
 async fn create(
@@ -451,6 +473,13 @@ async fn create(
                 )
             });
         }
+        let fingerprint = candle_fingerprint(
+            &rows,
+            &input.symbol,
+            input.price_scale,
+            input.start,
+            input.end,
+        );
         replay_candles(rows, input.price_scale)
             .and_then(|candles| {
                 validate_input(
@@ -469,8 +498,9 @@ async fn create(
         sqlx::query_scalar::<_, i64>(
             "INSERT INTO replay_runs (
                 snapshot_revision_id, series_id, start_time, end_time, strategy,
-                fast_period, slow_period, initial_cash_paise, charge_paise, slippage_paise, total_steps
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                fast_period, slow_period, initial_cash_paise, charge_paise, slippage_paise, total_steps,
+                engine_version, candle_fingerprint
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
              RETURNING id",
         )
         .bind(input.revision_id)
@@ -484,6 +514,8 @@ async fn create(
         .bind(i64::try_from(CHARGES_PAISE).map_err(internal_error)?)
         .bind(i64::try_from(SLIPPAGE_PAISE).map_err(internal_error)?)
         .bind(total_steps)
+        .bind(ENGINE_VERSION)
+        .bind(fingerprint.as_slice())
         .fetch_one(&mut *transaction)
         .await
         .map_err(database_error)?
@@ -611,6 +643,9 @@ async fn view(pool: &PgPool, run: Run) -> Result<Json<RunView>, ApiError> {
     let frames = committed_frames(&mut connection, &run)
         .await
         .map_err(internal_error)?;
+    let issue = resume_issue(&mut connection, &run)
+        .await
+        .map_err(database_error)?;
     let initial_cash = u64::try_from(run.initial_cash_paise).map_err(internal_error)?;
     let (cash_paise, spendable_cash_paise, shares, equity_paise) =
         frames
@@ -624,7 +659,7 @@ async fn view(pool: &PgPool, run: Run) -> Result<Json<RunView>, ApiError> {
                 )
             });
     Ok(Json(RunView {
-        summary: run.summary(),
+        summary: run.summary(issue),
         initial_cash_paise: run.initial_cash_paise,
         cash_paise,
         spendable_cash_paise,
@@ -751,23 +786,11 @@ async fn execute_command(command: WorkerCommand) -> anyhow::Result<WorkerResult>
         Action::Step => run.cursor + 1,
         Action::Finish => run.total_steps,
     };
-    if let Some(issue) = run.resume_issue() {
-        return Ok(WorkerResult::Blocked { issue });
-    }
-    let rows = market_data::read_candles(
-        &mut transaction,
-        run.snapshot_revision_id,
-        run.series_id,
-        run.start_time,
-        run.end_time,
-    )
-    .await?;
-    if rows.is_empty() {
-        return Ok(WorkerResult::Blocked {
-            issue: ResumeIssue::UnavailableCandles,
-        });
-    }
-    let frames = match compute_frames(&run, rows) {
+    let candles = match verify_candles(&mut transaction, &run).await? {
+        Ok(candles) => candles,
+        Err(issue) => return Ok(WorkerResult::Blocked { issue }),
+    };
+    let frames = match compute_frames(&run, candles.rows) {
         Ok(frames) => frames,
         Err(error) => {
             eprintln!("Could not compute saved replay {}: {error:#}", run.id);
@@ -798,13 +821,97 @@ async fn execute_command(command: WorkerCommand) -> anyhow::Result<WorkerResult>
     .bind(new_frames)
     .execute(&mut *transaction)
     .await?;
-    sqlx::query("UPDATE replay_runs SET cursor = $1 WHERE id = $2")
-        .bind(cursor)
-        .bind(run.id)
-        .execute(&mut *transaction)
-        .await?;
+    // An unfinished legacy run adopts the current inputs only after its committed prefix matches.
+    // At cursor zero, the previous format has no committed inputs to compare.
+    sqlx::query(
+        "UPDATE replay_runs
+         SET cursor = $1, engine_version = COALESCE(engine_version, $2),
+             candle_fingerprint = COALESCE(candle_fingerprint, $3)
+         WHERE id = $4",
+    )
+    .bind(cursor)
+    .bind(ENGINE_VERSION)
+    .bind(candles.fingerprint.as_slice())
+    .bind(run.id)
+    .execute(&mut *transaction)
+    .await?;
     transaction.commit().await?;
     Ok(WorkerResult::Committed { cursor })
+}
+
+async fn resume_issue(
+    connection: &mut PgConnection,
+    run: &Run,
+) -> sqlx::Result<Option<ResumeIssue>> {
+    if run.cursor == run.total_steps || run.candle_fingerprint.is_none() {
+        return Ok(run.metadata_issue());
+    }
+    Ok(verify_candles(connection, run).await?.err())
+}
+
+struct VerifiedCandles {
+    rows: Vec<StoredCandle>,
+    fingerprint: [u8; 32],
+}
+
+async fn verify_candles(
+    connection: &mut PgConnection,
+    run: &Run,
+) -> sqlx::Result<Result<VerifiedCandles, ResumeIssue>> {
+    if let Some(issue) = run.metadata_issue() {
+        return Ok(Err(issue));
+    }
+    let (Some(symbol), Some(price_scale)) = (&run.symbol, run.price_scale) else {
+        return Ok(Err(ResumeIssue::UnavailableCandles));
+    };
+    let rows = market_data::read_candles(
+        connection,
+        run.snapshot_revision_id,
+        run.series_id,
+        run.start_time,
+        run.end_time,
+    )
+    .await?;
+    if rows.is_empty() {
+        return Ok(Err(ResumeIssue::UnavailableCandles));
+    }
+    let fingerprint = candle_fingerprint(&rows, symbol, price_scale, run.start_time, run.end_time);
+    if let Some(saved) = run.candle_fingerprint.as_deref()
+        && saved != fingerprint
+    {
+        return Ok(Err(ResumeIssue::ChangedCandles));
+    }
+    Ok(Ok(VerifiedCandles { rows, fingerprint }))
+}
+
+fn candle_fingerprint(
+    rows: &[StoredCandle],
+    symbol: &str,
+    price_scale: i16,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"trend-buddy/replay-candles/v1\0");
+    hash.update((symbol.len() as u64).to_be_bytes());
+    hash.update(symbol.as_bytes());
+    hash.update(price_scale.to_be_bytes());
+    hash.update(start.timestamp_micros().to_be_bytes());
+    hash.update(end.timestamp_micros().to_be_bytes());
+    // The bounded reader orders rows by time. Hash fixed-width values before conversion to paise.
+    for candle in rows {
+        for value in [
+            candle.starts_at.timestamp_micros(),
+            candle.open_price,
+            candle.high_price,
+            candle.low_price,
+            candle.close_price,
+            candle.volume,
+        ] {
+            hash.update(value.to_be_bytes());
+        }
+    }
+    hash.finalize().into()
 }
 
 fn compute_frames(run: &Run, rows: Vec<StoredCandle>) -> anyhow::Result<Vec<ReplayFrame>> {
