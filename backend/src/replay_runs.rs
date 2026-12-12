@@ -24,8 +24,8 @@ use tokio::process::Command;
 use crate::auth::SessionLease;
 use crate::market_data::{self, StoredCandle};
 use crate::replay_engine::{
-    INITIAL_CASH_PAISE, ReplayCandle, ReplayConfig, ReplayCosts, ReplayFrame, run_replay,
-    run_scheduled_replay, run_scheduled_replay_with_costs, run_stock_pool,
+    INITIAL_CASH_PAISE, OpeningFramePlacement, ReplayCandle, ReplayConfig, ReplayCosts,
+    ReplayFrame, run_replay, run_scheduled_replay, run_scheduled_replay_with_costs, run_stock_pool,
     run_stock_pool_with_costs, validate_schedule,
 };
 
@@ -35,7 +35,8 @@ pub(crate) const STRATEGY: &str = "infosys-sma-cross-v1";
 // Bump when the runner, execution dependencies, or input decoding change replay behavior.
 const ENGINE_VERSION: i16 = 1;
 const SCHEDULED_ENGINE_VERSION: i16 = 2;
-const STOCK_POOL_ENGINE_VERSION: i16 = 3;
+const LEGACY_STOCK_POOL_ENGINE_VERSION: i16 = 3;
+const STOCK_POOL_ENGINE_VERSION: i16 = 4;
 const COSTED_ENGINE_VERSION: i16 = 5;
 const COST_PROFILE_MODEL: &str = "fixed-charge-adverse-slippage-v1";
 const REGULAR_SESSION_ID: &str = "nse-declared-regular-session-v1";
@@ -215,14 +216,18 @@ impl Run {
         if self.cursor == self.total_steps {
             return None;
         }
-        let expected_engine = if self.cost_profile.is_some() {
-            COSTED_ENGINE_VERSION
+        let engine_version = self.engine_version.unwrap_or(ENGINE_VERSION);
+        let compatible_engine = if self.cost_profile.is_some() {
+            engine_version == COSTED_ENGINE_VERSION
         } else if self.stock_pool.is_some() {
-            STOCK_POOL_ENGINE_VERSION
+            matches!(
+                engine_version,
+                LEGACY_STOCK_POOL_ENGINE_VERSION | STOCK_POOL_ENGINE_VERSION
+            )
         } else if self.session_windows.is_some() {
-            SCHEDULED_ENGINE_VERSION
+            engine_version == SCHEDULED_ENGINE_VERSION
         } else {
-            ENGINE_VERSION
+            engine_version == ENGINE_VERSION
         };
         let valid_costs = match &self.cost_profile {
             Some(profile) => {
@@ -232,7 +237,7 @@ impl Run {
             }
             None => self.costs() == ReplayCosts::default(),
         };
-        if self.engine_version.unwrap_or(ENGINE_VERSION) != expected_engine
+        if !compatible_engine
             || self.strategy != STRATEGY
             || u64::try_from(self.initial_cash_paise) != Ok(INITIAL_CASH_PAISE)
             || !valid_costs
@@ -1511,10 +1516,23 @@ fn compute_frames(run: &Run, data: ReplayData) -> anyhow::Result<Vec<ReplayFrame
                 .iter()
                 .map(|(instrument, candles)| (*instrument, candles.as_slice()))
                 .collect();
+            let opening_frame = match run.engine_version {
+                Some(LEGACY_STOCK_POOL_ENGINE_VERSION) => OpeningFramePlacement::ByIntent,
+                Some(STOCK_POOL_ENGINE_VERSION | COSTED_ENGINE_VERSION) => {
+                    OpeningFramePlacement::BySession
+                }
+                _ => anyhow::bail!("Unknown stock pool engine version"),
+            };
             if run.cost_profile.is_some() {
-                run_stock_pool_with_costs(&stocks, windows, run.config(), run.costs())?
+                run_stock_pool_with_costs(
+                    &stocks,
+                    windows,
+                    run.config(),
+                    opening_frame,
+                    run.costs(),
+                )?
             } else {
-                run_stock_pool(&stocks, windows, run.config())?
+                run_stock_pool(&stocks, windows, run.config(), opening_frame)?
             }
         }
         ReplayData::Single(rows) => compute_single_frames(run, rows)?,
