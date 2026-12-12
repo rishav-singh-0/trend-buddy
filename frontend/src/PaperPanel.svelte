@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte'
+  import { onMount, tick, untrack } from 'svelte'
 
   type RunStatus = 'running' | 'paused' | 'closing' | 'softClosed' | 'squaredOff'
   type FeedStatus = 'available' | 'interrupted' | 'awaitingReview' | 'exhausted'
@@ -84,20 +84,25 @@
 
   let { onSignedOut }: { onSignedOut: () => void } = $props()
   let overview = $state.raw<Overview>()
-  let selectedId = $state<number>()
-  let detailHeading = $state<HTMLHeadingElement>()
-  let closeHeading = $state<HTMLHeadingElement>()
+  let location = $state(window.location.pathname.replace(/\/$/, ''))
+  let pauseDialog = $state<HTMLDialogElement>()
+  let selectedId = $derived(Number(/^\/paper\/runs\/(\d+)(?:\/close)?$/.exec(location)?.[1]))
+  let startPage = $derived(location === '/paper/start')
+  let closePage = $derived(location.endsWith('/close'))
+  let accountPage = $derived(location === '/paper')
+  let heading = $state<HTMLHeadingElement>()
   let busy = $state('')
   let refreshing = $state(false)
   let mutationVersion = 0
   let refreshError = $state('')
   let actionError = $state('')
   let feedback = $state('')
-  let strategy = $state<Strategy>('recorded-infosys-entry-v1')
+  const requestedStrategy = new URLSearchParams(window.location.search).get('strategy')
+  let strategy = $state<Strategy>(requestedStrategy === 'recorded-infosys-entry-v2' ? requestedStrategy : 'recorded-infosys-entry-v1')
   let allocation = $state<number | undefined>(50_000)
   let shares = $state<number | undefined>()
   let changedAllocation = $state<number | undefined>()
-  let closeReview = $state<{ id: number; action: CloseAction; snapshot: CloseSnapshot }>()
+  let closeReview = $state<{ id: number; action: CloseAction; snapshot: CloseSnapshot; confirmed?: boolean }>()
   const lifecycle = new AbortController()
   const endpoint = '/api/paper-runs'
   const money = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' })
@@ -113,13 +118,13 @@
     'recorded-infosys-entry-v2': 150_050,
   }
   const runLabels: Record<RunStatus, string> = {
-    running: 'Running', paused: 'Paused', closing: 'Closing', softClosed: 'Soft-closed', squaredOff: 'Squared off',
+    running: 'Running', paused: 'Paused', closing: 'Closing', softClosed: 'Soft-closed', squaredOff: 'Closed · Flat',
   }
   const feedLabels: Record<FeedStatus, string> = {
     available: 'Available', interrupted: 'Interrupted', awaitingReview: 'Awaiting review', exhausted: 'Recording ended',
   }
   const playbackLabels: Record<PlaybackStatus, string> = {
-    ready: 'Ready to start', available: 'Available', interrupted: 'Interrupted', exhausted: 'Recording ended',
+    ready: 'Paper feed unavailable', available: 'Feed healthy', interrupted: 'Feed stale', exhausted: 'Recording ended',
   }
   const actionLabels: Record<RunAction, string> = {
     pause: 'Pause run', reconcile: 'Reconcile feed gap', resume: 'Resume run', softClose: 'Soft close',
@@ -140,6 +145,31 @@
     return !latest || Date.parse(run.valuationTime) > Date.parse(latest) ? run.valuationTime : latest
   }, null))
   let running = $derived(overview?.runs.some((run) => run.status === 'running') ?? false)
+  let feedLabel = $derived(recoveryRun?.feedStatus === 'awaitingReview'
+    ? 'Awaiting review' : overview ? playbackLabels[overview.playback.status] : '')
+  let activeRuns = $derived(runs.filter(isActive))
+  let retainedRuns = $derived(runs.filter((run) => run.status === 'softClosed' && run.positionShares > 0))
+  let completedRuns = $derived(runs.filter((run) => !isActive(run) && !retainedRuns.includes(run)))
+  let selectedRunId = $derived(selected?.id)
+
+  $effect(() => {
+    const id = selectedRunId
+    if (id === undefined) return
+    const run = untrack(() => selected)
+    changedAllocation = run ? run.allocationPaise / 100 : undefined
+  })
+
+  $effect(() => {
+    const run = selected
+    if (!closePage || !run || closeReview?.id === run.id) return
+    const action = run.status === 'running' || run.status === 'paused' ||
+      (run.status === 'softClosed' && run.positionShares === 0) ? 'softClose' : 'squareOff'
+    closeReview = {
+      id: run.id, action, snapshot: closeSnapshot(run),
+      confirmed: run.status === 'closing' || run.status === 'squaredOff' ||
+        (run.status === 'softClosed' && run.positionShares === 0),
+    }
+  })
   let runs = $derived([...(overview?.runs ?? [])].sort((first, second) =>
     Number(needsAttention(second)) - Number(needsAttention(first)) || second.id - first.id))
 
@@ -231,14 +261,41 @@
     overview = { account, playback, runs: [run, ...others] }
   }
 
-  async function selectRun(run: Run) {
-    selectedId = run.id
-    changedAllocation = run.allocationPaise / 100
+  function runPath(run: Run) {
+    return `/paper/runs/${run.id}`
+  }
+
+  async function navigate(path: string, push = true) {
+    const pathname = path.replace(/\/$/, '')
+    if (pathname === location) return
+    if (push) window.history.pushState(null, '', pathname)
+    location = pathname
     closeReview = undefined
     actionError = ''
     feedback = ''
     await tick()
-    detailHeading?.focus()
+    heading?.focus()
+  }
+
+  function follow(event: MouseEvent) {
+    if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+    const anchor = event.currentTarget as HTMLAnchorElement
+    event.preventDefault()
+    void navigate(anchor.pathname)
+  }
+
+  function runStatus(run: Run) {
+    if (isActive(run) && run.feedStatus === 'awaitingReview') return 'Reconciliation required'
+    if (isActive(run) && run.feedStatus === 'interrupted') return 'Paused during feed gap'
+    return runLabels[run.status]
+  }
+
+  function positionValue(run: Run) {
+    return run.valuationPricePaise === null ? 'Unavailable' : cash(run.positionShares * run.valuationPricePaise)
+  }
+
+  function remainingShares(order: Order) {
+    return order.requestedShares - order.filledShares - order.canceledShares
   }
 
   async function start(event: SubmitEvent) {
@@ -250,8 +307,10 @@
         strategy, allocationPaise: Math.round(initialAllocation * 100), ...(shares === undefined ? {} : { shares }),
       })
       updateRun(result)
-      await selectRun(result.run)
-      feedback = 'Paper run joined the shared recording.'
+      if (startPage) {
+        await navigate(runPath(result.run))
+        feedback = 'Paper run joined the shared recording.'
+      }
     })
   }
 
@@ -274,8 +333,11 @@
   async function runAction(run: Run, action: RunAction, allocationPaise?: number, expectedClose?: CloseSnapshot) {
     await perform(actionLabels[action], async () => {
       updateRun(await request<RunResult>(`/${run.id}/actions`, 'POST', { action, allocationPaise, ...expectedClose }))
-      if (action === 'softClose' || action === 'squareOff') await dismissClose()
-      feedback = actionFeedback[action]
+      if ((action === 'softClose' || action === 'squareOff') && closeReview?.id === run.id) {
+        closeReview = { ...closeReview, confirmed: true }
+      } else {
+        feedback = actionFeedback[action]
+      }
     })
   }
 
@@ -291,354 +353,517 @@
   async function pauseAll() {
     await perform('Pause all', async () => {
       overview = await request<Overview>('/pause-all', 'POST')
-      feedback = 'Running paper runs paused.'
+      feedback = overview.runs.some((run) => run.status === 'running')
+        ? 'Some runs still report Running. Review their latest confirmed status.'
+        : 'Running paper runs paused.'
     })
   }
 
-  async function reviewClose(run: Run, action: CloseAction) {
-    closeReview = { id: run.id, action, snapshot: closeSnapshot(run) }
-    await tick()
-    closeHeading?.focus()
-  }
-
-  async function dismissClose() {
-    closeReview = undefined
-    await tick()
-    detailHeading?.focus()
-  }
-
   onMount(() => {
-    void refresh()
+    void refresh().then(async () => {
+      await tick()
+      const target = document.getElementById(window.location.hash.slice(1))
+      target?.scrollIntoView()
+    })
+    const restoreLocation = () => { void navigate(window.location.pathname, false) }
+    window.addEventListener('popstate', restoreLocation)
     const interval = window.setInterval(() => {
       if (overview?.playback.status === 'available' ||
         overview?.runs.some((run) => run.status === 'closing' && run.feedStatus === 'available')) void refresh()
     }, 1_000)
     return () => {
       window.clearInterval(interval)
+      window.removeEventListener('popstate', restoreLocation)
       lifecycle.abort()
     }
   })
 </script>
 
-<section class="panel" aria-labelledby="paper-account-heading">
-  <header class="panel-heading">
-    <h2 id="paper-account-heading" tabindex="-1">Shared paper account</h2>
-    <span class="muted">Shared synthetic Infosys recording · Simulated fills · INR</span>
-  </header>
-  {#if overview}
-    <dl class="balances playback">
-      <div><dt>Shared playback</dt><dd class:warning={overview.playback.status === 'interrupted'}>{overview.playback.status === 'exhausted' && overview.playback.cursor < overview.playback.frameCount ? 'Entry playback ended · Square-off quotes available' : playbackLabels[overview.playback.status]}</dd></div>
-      <div><dt>Latest shared quote</dt><dd>{time(overview.playback.latestQuoteTime)}</dd></div>
-      <div><dt>Recorded frames processed</dt><dd>{overview.playback.cursor} of {overview.playback.frameCount}</dd></div>
-    </dl>
-    <dl class="balances">
-      <div><dt>Available cash</dt><dd>{cash(overview.account.availablePaise)}</dd></div>
-      <div><dt>Reserved cash</dt><dd>{cash(overview.account.blockedPaise)}</dd></div>
-      <div><dt>Total cash</dt><dd>{cash(overview.account.cashPaise)}</dd></div>
-      <div><dt>Opening cash</dt><dd>{cash(overview.account.initialCashPaise)}</dd></div>
-      <div><dt>Latest run valuation</dt><dd>{time(latestValuation)}</dd></div>
-    </dl>
-    <div class="account-actions">
-      {#if recoveryRun}
-        <p class="warning">{recoveryRun.feedStatus === 'interrupted' ? 'A run has a feed gap to reconcile.' : 'A reconciled run is awaiting review.'}</p>
-      {:else if playbackInUse}
-        <p class="muted">Close active runs before restarting playback.</p>
-      {:else if overview.playback.status === 'ready'}
-        <p class="muted">Start the shared recording before starting a strategy.</p>
-      {:else}
-        <p class="muted">Restart from the first frame with your existing holdings and cash.</p>
-      {/if}
-      <div class="actions">
-        {#if recoveryRun}
-          <button class="secondary" type="button" disabled={!!busy} onclick={() => recoveryRun && selectRun(recoveryRun)}>Inspect run #{recoveryRun.id}</button>
-        {/if}
-        {#if !playbackInUse}
-          <button type="button" disabled={!!busy} onclick={startPlayback}>{overview.playback.status === 'ready' ? 'Start playback' : 'Restart playback'}</button>
-        {/if}
-        <button class="secondary" type="button" disabled={!!busy || refreshing} onclick={refresh}>Refresh account</button>
-        {#if running}<button class="secondary" type="button" disabled={!!busy} onclick={pauseAll}>Pause all</button>{/if}
-      </div>
+{#snippet runRow(run: Run)}
+  {@const orders = pendingOrders(run)}
+  <li class="row">
+    <div>
+      <h3>{strategies[run.strategy] ?? run.strategy} <span class="muted">#{run.id}</span></h3>
+      <p class="muted">{run.instrument} · {cash(run.allocationPaise)} allocated · {orders.length} open orders · {cash(run.blockedPaise)} reserved</p>
+      {#if run.positionShares}<p class="muted">{run.positionShares} shares {run.status === 'softClosed' ? 'retained' : 'held'}</p>{/if}
+      <a href={runPath(run)} onclick={follow} aria-label={`Open paper run ${run.id}`}>Open run</a>
     </div>
-  {:else if !refreshError}
-    <p class="body muted" role="status">Loading paper account…</p>
-  {/if}
-  {#if refreshError}
-    <div class="notice">
-      <p class="warning" role="alert">{refreshError}{overview ? ' Showing the last loaded account.' : ''}</p>
-      {#if !overview}<button type="button" disabled={refreshing} onclick={refresh}>Retry</button>{/if}
-    </div>
-  {/if}
-</section>
+    <span class="status" class:warning={needsAttention(run)} class:positive={run.status === 'running'}>{runStatus(run)}</span>
+  </li>
+{/snippet}
 
-{#if overview}
+{#snippet metric(label: string, value: string | number)}
+  <div><dt>{label}</dt><dd>{value}</dd></div>
+{/snippet}
+
+{#snippet issues(run: Run)}
+  {#if run.feedStatus === 'interrupted' && isActive(run)}
+    <p class="warning">The recording has a feed gap. Reconcile the run before resuming.</p>
+  {:else if run.feedStatus === 'awaitingReview' && isActive(run)}
+    <p class="warning">Review the <a href="#paper-activity">reconciliation activity</a> before resuming.</p>
+  {/if}
+  {#if needsFeedReview(run)}
+    {#each pendingOrders(run) as order (order.id)}
+      <p class="muted"><a href={`#paper-order-${order.id}`}>Review affected {order.side.toLowerCase()} order #{order.id}</a> · {cash(order.reservedPaise)} reserved</p>
+    {/each}
+  {/if}
+{/snippet}
+
+{#if accountPage}
+  <header class="page-heading">
+    <div><h1 tabindex="-1" bind:this={heading}>Paper account</h1><p class="muted">Simulated account · NSE cash equities</p></div>
+  </header>
+{:else if startPage}
+  <header class="page-heading"><h1 tabindex="-1" bind:this={heading}>Paper start review</h1></header>
+{:else if selected && closePage}
+  <header class="page-heading">
+    <div><h1 tabindex="-1" bind:this={heading}>Close paper run</h1><p class="muted">{strategies[selected.strategy] ?? selected.strategy} · {selected.instrument} · Run #{selected.id}</p></div>
+  </header>
+{:else if selected}
+  {@const run = selected}
+  <header class="page-heading">
+    <div>
+      <a href="/paper" onclick={follow}>Paper account</a>
+      <h1 tabindex="-1" bind:this={heading}>{strategies[run.strategy] ?? run.strategy}</h1>
+      <p class="muted">Paper run #{run.id} · {run.instrument}</p>
+    </div>
+    <div class="actions">
+      {#if run.status === 'running'}
+        <button type="button" disabled={!!busy} onclick={() => runAction(run, 'pause')}>Pause run</button>
+      {:else if isActive(run) && run.feedStatus === 'interrupted'}
+        <button type="button" disabled={!!busy} onclick={() => runAction(run, 'reconcile')}>Reconcile feed gap</button>
+      {:else if isActive(run) && (run.feedStatus === 'awaitingReview' || run.status === 'paused' && run.feedStatus === 'available')}
+        <button type="button" disabled={!!busy} onclick={() => runAction(run, 'resume')}>{run.status === 'closing' ? 'Resume square-off' : 'Resume run'}</button>
+      {/if}
+      {#if run.status === 'running' || run.status === 'paused'}<a href="#run-allocation">Change allocation</a>{/if}
+      {#if canClose(run, 'softClose') || canClose(run, 'squareOff') || run.status === 'squaredOff'}
+        <a href={`${runPath(run)}/close`} onclick={follow}>{run.status === 'closing' ? 'Review close progress' : run.status === 'squaredOff' ? 'View close result' : 'Review close'}</a>
+      {/if}
+    </div>
+  </header>
+{/if}
+
+{#if refreshError || actionError || busy || feedback}
   <div class="paper-feedback">
+    {#if refreshError}
+      <p class="warning" role="alert">{refreshError}{overview ? ' Showing the last loaded account.' : ''}</p>
+      <button class="secondary" type="button" disabled={refreshing || !!busy} onclick={refresh}>Retry</button>
+    {/if}
     {#if actionError}<p class="warning" role="alert">{actionError}</p>{/if}
     {#if busy || feedback}<p role="status">{busy ? `${busy}…` : feedback}</p>{/if}
   </div>
+{/if}
 
-  <section class="panel" aria-labelledby="paper-runs-heading">
-    <header class="panel-heading">
-      <h2 id="paper-runs-heading">Paper runs</h2>
-      <a class="start-link" href="#paper-start-heading">Start review</a>
-    </header>
-    {#if runs.length}
-      <ul class="run-list">
-        {#each runs as run (run.id)}
-          <li class:current={selectedId === run.id}>
-            <div>
-              <p><strong>{strategies[run.strategy] ?? run.strategy}</strong> <span class="muted">#{run.id}</span></p>
-              <p class:warning={needsAttention(run)}>{runLabels[run.status]} · {feedLabels[run.feedStatus]}</p>
-            </div>
-            <p class="muted">{run.positionShares} shares · {cash(run.blockedPaise)} reserved</p>
-            <button class="secondary" type="button" aria-label={`Inspect paper run ${run.id}`} disabled={!!busy} onclick={() => selectRun(run)}>Inspect run</button>
-          </li>
-        {/each}
-      </ul>
-    {:else}
-      <p class="body muted">No paper runs yet. Choose a strategy in Start review.</p>
-    {/if}
-  </section>
-
-  {#if selected}
-    {@const run = selected}
-    {@const pending = pendingOrders(run)}
-    <section class="panel" aria-labelledby="paper-run-heading">
-      <header class="panel-heading">
-        <h2 id="paper-run-heading" tabindex="-1" bind:this={detailHeading}>{strategies[run.strategy] ?? run.strategy} <span class="muted">#{run.id}</span></h2>
-        <strong class:warning={needsAttention(run)}>{runLabels[run.status]}</strong>
-      </header>
-      <dl class="balances">
-        <div><dt>Recorded feed</dt><dd>{feedLabels[run.feedStatus]}</dd></div>
-        <div><dt>Last usable quote and valuation time</dt><dd>{time(run.valuationTime)}</dd></div>
-        <div><dt>Strategy buying power</dt><dd>{cash(run.availablePaise)}</dd></div>
-        <div><dt>Net cash movement</dt><dd>{cash(run.netCashMovementPaise)}</dd></div>
-        <div><dt>Allocation</dt><dd>{cash(run.allocationPaise)}</dd></div>
-        <div><dt>Reserved cash</dt><dd>{cash(run.blockedPaise)}</dd></div>
-        <div><dt>Shares held</dt><dd>{run.positionShares} {run.instrument}</dd></div>
-        <div><dt>Last recorded bid</dt><dd>{run.valuationPricePaise === null ? 'No quote yet' : cash(run.valuationPricePaise)}</dd></div>
-        <div><dt>Marked position value</dt><dd>{run.valuationPricePaise === null ? 'No quote yet' : cash(run.positionShares * run.valuationPricePaise)}</dd></div>
-        <div><dt>Orders with remaining shares</dt><dd>{pending.length}</dd></div>
-        <div><dt>Realized P&amp;L before fees</dt><dd>{cash(run.realizedPnlPaise)}</dd></div>
-        <div><dt>Unrealized P&amp;L before fees</dt><dd>{cash(run.unrealizedPnlPaise)}</dd></div>
-        {#if run.softCloseSnapshot}
-          {@const frozen = run.softCloseSnapshot}
-          <div><dt>Soft close</dt><dd>{time(frozen.recordedAt)} · {frozen.positionShares} shares retained</dd></div>
-          <div><dt>Value at soft close</dt><dd>{frozen.valuationPricePaise === null ? 'No quote available' : cash(frozen.positionShares * frozen.valuationPricePaise)}</dd></div>
-          <div><dt>P&amp;L after soft close, before fees</dt><dd>{frozen.valuationPricePaise === null ? 'Unavailable' : cash(run.realizedPnlPaise + run.unrealizedPnlPaise - frozen.realizedPnlPaise - frozen.unrealizedPnlPaise)}</dd></div>
-        {/if}
-      </dl>
-      <div class="body run-actions">
-        {#if isActive(run) && run.feedStatus === 'interrupted'}
-          <p class="warning">The recording has a feed gap. Reconcile the run before resuming.</p>
-        {:else if isActive(run) && run.feedStatus === 'awaitingReview'}
-          <p class="warning">Review the reconciliation in Recorded activity before resuming.</p>
-        {/if}
-        {#if run.status === 'paused' && run.feedStatus === 'available'}
-          <p class="muted">The strategy is paused. Eligible open orders can still fill.</p>
-        {:else if run.status === 'closing'}
-          {#if run.feedStatus === 'exhausted'}
-            <p class="warning">The recording ended with {run.positionShares} shares unsold. Use soft close to retain them.</p>
-          {:else}
-            <p class="warning">Close in progress. {run.positionShares} shares remain in the run, with {cash(run.blockedPaise)} reserved.</p>
-          {/if}
-        {:else if run.status === 'softClosed' && run.positionShares > 0}
-          <p>The soft-closed run retains {run.positionShares} shares.</p>
-        {/if}
-        <div class="actions">
-          {#if run.status === 'running'}
-            <button type="button" disabled={!!busy} onclick={() => runAction(run, 'pause')}>Pause run</button>
-          {:else if (run.status === 'paused' || run.status === 'closing') && run.feedStatus === 'interrupted'}
-            <button type="button" disabled={!!busy} onclick={() => runAction(run, 'reconcile')}>Reconcile feed gap</button>
-          {:else if run.status === 'paused' || run.status === 'closing'}
-            {#if run.feedStatus === 'awaitingReview' || (run.status === 'paused' && run.feedStatus === 'available')}
-              <button type="button" disabled={!!busy} onclick={() => runAction(run, 'resume')}>{run.status === 'closing' ? 'Resume square-off' : 'Resume run'}</button>
-            {/if}
-          {/if}
-          {#if canClose(run, 'softClose')}
-            <button class="secondary" type="button" disabled={!!busy} onclick={() => reviewClose(run, 'softClose')}>Review soft close</button>
-          {/if}
-          {#if canClose(run, 'squareOff')}
-            <button class="secondary" type="button" disabled={!!busy} onclick={() => reviewClose(run, 'squareOff')}>Review square-off</button>
-          {/if}
+{#if !overview}
+  {#if !refreshError}<p role="status" class="muted">Loading paper account…</p>{/if}
+{:else if startPage}
+  <form class="panel start-review" onsubmit={start}>
+    <div class="start-grid">
+      <div class="start-identity"><strong>{strategies[strategy]}</strong><span class="muted">Stock pool · INFY · NSE</span></div>
+      <div class="start-feed" class:blocked={!canStartRun}>
+        <strong class:positive={canStartRun} class:warning={!canStartRun}>{feedLabel}</strong>
+        <span class="muted">Last usable tick · {time(overview.playback.latestQuoteTime)}</span>
+      </div>
+      <section class="start-group">
+        <h2>Strategy settings</h2>
+        <div class="fields">
+          <label>Strategy version<select bind:value={strategy}>
+            {#each Object.entries(strategies) as [value, label]}<option {value}>{label}</option>{/each}
+          </select></label>
+          <label>Shares (default 20)<input type="number" min="1" max="100" step="1" bind:value={shares}></label>
         </div>
-        {#if closeReview?.id === run.id}
-          {@const review = closeReview}
-          {@const changed = closeChanged(run, review.snapshot)}
-          <section class="close-review" aria-labelledby="paper-close-heading">
-            <h3 id="paper-close-heading" tabindex="-1" bind:this={closeHeading}>{review.action === 'softClose' ? 'Review soft close' : 'Review square-off'}</h3>
-            <p>Closing stops new strategy orders and requests cancellation of outstanding orders. Cash stays reserved until cancellation is confirmed.</p>
-            <p>{review.action === 'softClose' ? 'The run keeps its remaining shares.' : 'The run attempts to sell its remaining shares against recorded bids. Shares can remain if liquidity is unavailable.'}</p>
-            <dl>
-              <div><dt>Pending orders</dt><dd>{pending.length}</dd></div>
-              <div><dt>Reserved cash awaiting cancellation</dt><dd>{cash(run.blockedPaise)}</dd></div>
-              <div><dt>Shares currently held</dt><dd>{run.positionShares}</dd></div>
+        <dl class="value-list">{@render metric('Entry offer at or below', cash(entryThresholds[strategy]))}</dl>
+      </section>
+      <section class="start-group start-allocation">
+        <h2>Allocation</h2>
+        <div class="fields">
+          <label>Proposed allocation (INR)<input type="number" min="0" max={overview.account.initialCashPaise / 100} step="0.01" bind:value={allocation} required></label>
+        </div>
+        <dl class="value-list">{@render metric('Available paper cash', cash(overview.account.availablePaise))}</dl>
+      </section>
+      <section class="start-group fill-rules">
+        <h2>Fill rules</h2>
+        <dl class="value-list">
+          {@render metric('Order fills', 'Runs share displayed bid and offer quantities from the next unprocessed recorded frame. Unmatched shares are canceled.')}
+          {@render metric('Open buy orders', 'Reserve cash until fill or confirmed cancellation. P&L excludes fees.')}
+        </dl>
+      </section>
+    </div>
+    <footer class="review-actions">
+      {#if activeStrategy}
+        <p class="warning">This strategy already has an active run.</p>
+      {:else if !canStartRun}
+        <p class="warning">
+          {#if overview.playback.status === 'exhausted'}The recording ended. {playbackInUse ? 'Close active runs, then restart playback.' : 'Restart playback before starting a run.'}
+          {:else if overview.playback.status === 'interrupted'}Reconcile and resume an affected run before starting another run.
+          {:else}Start the shared recording before starting a run.{/if}
+        </p>
+      {:else}
+        <p class="muted">Paper orders use simulated money. The run keeps these starting parameters.</p>
+      {/if}
+      <div class="actions">
+        <a href="/paper" onclick={follow}>Back to Paper</a>
+        {#if activeStrategy}
+          <a class="button" href={runPath(activeStrategy)} onclick={follow}>Open existing run</a>
+        {:else}
+          <button type="submit" disabled={!!busy || !canStartRun}>Start paper run</button>
+        {/if}
+      </div>
+    </footer>
+  </form>
+{:else if selected}
+  {@const run = selected}
+  {@const pending = pendingOrders(run)}
+  {@const fills = run.orders.flatMap((order) => order.fills.map((fill) => ({ order, fill })))}
+  {#if closePage}
+    {#if closeReview}
+      {@const review = closeReview}
+      {@const changed = !review.confirmed && closeChanged(run, review.snapshot)}
+      {@const completed = review.confirmed && (run.status === 'softClosed' || run.status === 'squaredOff')}
+      {@const sold = fills.filter(({ order }) => order.side.toLowerCase() === 'sell').reduce((sum, { fill }) => sum + fill.shares, 0)}
+      <div class="panel close-review">
+        <div class="close-grid">
+          <section class="close-group close-type">
+            <h2>Close type</h2>
+            {#if review.confirmed || run.status === 'softClosed'}
+              <strong>{actionLabels[review.action]}</strong>
+            {:else}
+              <fieldset class="close-modes">
+                <legend class="muted">Choose what happens to the shares</legend>
+                {#each ['softClose', 'squareOff'] as choice}
+                  {@const action = choice as CloseAction}
+                  <label><input type="radio" name="close-type" value={action} checked={review.action === action} disabled={!!busy || !canClose(run, action)} onchange={() => closeReview = { ...review, action }}>
+                    <span><strong>{actionLabels[action]}</strong><small>{action === 'softClose' ? 'Cancel open orders and keep the shares.' : 'Cancel open orders, then sell the shares.'}</small></span>
+                  </label>
+                {/each}
+              </fieldset>
+            {/if}
+          </section>
+          <section class="close-group">
+            <h2>Open orders and cash</h2>
+            <dl class="value-list">
+              {@render metric('Open buy orders', pending.filter((order) => order.side.toLowerCase() === 'buy').length)}
+              {@render metric('Reserved cash', cash(run.blockedPaise))}
+              {@render metric('Cancellation', pending.length ? review.confirmed ? 'Pending' : 'Required' : review.confirmed && run.orders.some((order) => order.canceledShares > 0) ? 'Confirmed' : 'No cancellation pending')}
             </dl>
             {#if pending.length}
               <ul class="pending-list">
                 {#each pending as order (order.id)}
-                  <li>{readable(order.side)} order #{order.id} · {order.requestedShares - order.filledShares} shares remaining</li>
+                  <li><a href={`${runPath(run)}#paper-order-${order.id}`}>{readable(order.side)} order #{order.id}</a> · {remainingShares(order)} shares remaining</li>
                 {/each}
               </ul>
             {/if}
-            {#if changed}<p class="warning" role="status">Run activity changed. Review the current orders, cash, and shares before confirming.</p>{/if}
-            <div class="actions">
-              {#if !canClose(run, review.action)}
-                <p class="warning" role="status">This close action is now unavailable.</p>
-              {:else if changed}
-                <button type="button" disabled={!!busy} onclick={() => reviewClose(run, review.action)}>Review updated figures</button>
-              {:else}
-                <button type="button" disabled={!!busy} onclick={() => runAction(run, review.action, undefined, review.snapshot)}>{review.action === 'softClose' ? 'Confirm soft close' : 'Confirm square-off'}</button>
-              {/if}
-              <button class="secondary" type="button" disabled={!!busy} onclick={dismissClose}>Cancel review</button>
-            </div>
           </section>
-        {/if}
+          <section class="close-group">
+            <h2>Shares and progress</h2>
+            <dl class="value-list">
+              {@render metric('Current position', `${run.positionShares} shares · ${run.instrument}`)}
+              {@render metric(review.action === 'softClose' ? completed ? 'Shares retained' : 'Shares to retain' : 'Shares still to sell', run.positionShares)}
+              {#if review.confirmed && review.action === 'squareOff'}{@render metric('Shares sold', sold)}{/if}
+            </dl>
+          </section>
+          <div class="close-notice">
+            <p role="status" class:positive={completed} class:warning={changed || (review.confirmed && !completed)}>
+              {#if changed}Run activity changed. Review the updated orders, cash, and shares before confirming.
+              {:else if completed}{review.action === 'softClose' ? `Soft close complete. ${run.positionShares} shares retained.` : 'Square-off complete. The run is flat.'}
+              {:else if review.confirmed && pending.length}Waiting for order cancellation. Cash stays reserved until cancellation is confirmed.
+              {:else if review.confirmed && run.feedStatus === 'exhausted'}The recording ended before all shares sold. Review the run to soft close and retain them.
+              {:else if review.confirmed && needsFeedReview(run)}Square-off is paused. Review the affected run before resuming.
+              {:else if review.confirmed}Square-off in progress. Remaining shares depend on available recorded bids.
+              {:else}Review the affected orders and shares. Cash stays reserved until cancellation is confirmed. {review.action === 'squareOff' ? 'Shares may remain if recorded bids lack liquidity.' : ''}{/if}
+            </p>
+          </div>
+        </div>
+        <footer class="review-actions">
+          <a href={runPath(run)} onclick={follow}>{completed ? 'Open run' : 'Back to run'}</a>
+          {#if !review.confirmed && canClose(run, review.action)}
+            {#if changed}
+              <button type="button" disabled={!!busy} onclick={() => closeReview = { ...review, snapshot: closeSnapshot(run) }}>Review updated figures</button>
+            {:else}
+              <button type="button" disabled={!!busy} onclick={() => runAction(run, review.action, undefined, review.snapshot)}>{review.action === 'softClose' ? 'Confirm soft close' : 'Confirm square-off'}</button>
+            {/if}
+          {:else if review.confirmed && run.status === 'closing' && run.feedStatus === 'exhausted'}
+            <button type="button" disabled={!!busy} onclick={() => closeReview = { id: run.id, action: 'softClose', snapshot: closeSnapshot(run) }}>Review soft close</button>
+          {/if}
+        </footer>
       </div>
-      <div class="body evidence">
-        <h3>Orders and simulated fills</h3>
-        {#if run.orders.length}
-          <ul class="order-list">
-            {#each run.orders as order (order.id)}
-              <li>
-                <h4>{readable(order.side)} order #{order.id} <span class="muted">· {readable(order.status)}</span></h4>
-                <p>{order.requestedShares} requested · {order.filledShares} filled · {order.canceledShares} canceled · {cash(order.reservedPaise)} reserved</p>
-                {#if order.fills.length}
-                  <ul class="fills">
-                    {#each order.fills as fill}
-                      <li>
-                        <p><strong>{fill.shares} shares at {cash(fill.pricePaise)}</strong> <span class="muted">· {time(fill.quoteTime)}</span></p>
-                        <p class="muted">Recorded bid {cash(fill.bidPaise)} × {fill.bidShares} · Recorded offer {cash(fill.askPaise)} × {fill.askShares}</p>
-                        {#if fill.availableSharesBefore !== undefined}
-                          <p class="muted">{fill.availableSharesBefore} shares remained on the execution side before this order.</p>
-                        {/if}
-                      </li>
-                    {/each}
-                  </ul>
-                {/if}
-              </li>
-            {/each}
-          </ul>
-        {:else}
-          <p class="muted">No orders recorded yet.</p>
+    {/if}
+  {:else}
+    <div class="run-layout">
+      <section class="panel run-status body" aria-label="Run status">
+        <div class="actions"><strong class:warning={needsAttention(run)} class:positive={run.status === 'running'}>{runStatus(run)}</strong><span class="muted">Recorded feed · {feedLabels[run.feedStatus]}</span></div>
+        <p class="muted">Last usable tick · {time(run.valuationTime)}</p>
+        {@render issues(run)}
+        {#if run.status === 'paused' && run.feedStatus === 'available'}
+          <p class="muted">The strategy is paused. Eligible open orders can still fill.</p>
+        {:else if run.status === 'closing'}
+          <p class="warning">{run.feedStatus === 'exhausted'
+            ? `The recording ended with ${run.positionShares} shares unsold. Use soft close to retain them.`
+            : `Close in progress. ${run.positionShares} shares remain and ${cash(run.blockedPaise)} is reserved.`}</p>
+        {:else if run.status === 'softClosed'}
+          <p class="muted">The run stopped with {run.positionShares} shares retained.</p>
+        {:else if run.status === 'squaredOff'}
+          <p class="muted">No shares or open reservations remain.</p>
         {/if}
+      </section>
+      <dl class="panel balances run-balances">
+        {@render metric('Unrealized P&L before fees', cash(run.unrealizedPnlPaise))}
+        {@render metric('Realized P&L before fees', cash(run.realizedPnlPaise))}
+        {@render metric('Open buy reservation', cash(run.blockedPaise))}
+        {@render metric('Valuation as of', time(run.valuationTime))}
+      </dl>
+      <div class="run-columns">
+        <div>
+          <section class="panel">
+            <header class="panel-heading"><h2>Orders</h2></header>
+            {#if run.orders.length}
+              <ul class="rows">
+                {#each run.orders as order (order.id)}
+                  <li class="row" id={`paper-order-${order.id}`}>
+                    <div><h3>{readable(order.side)} order #{order.id}</h3><p class="muted">{order.requestedShares} requested · {order.filledShares} filled · {order.canceledShares} canceled · {cash(order.reservedPaise)} reserved</p></div>
+                    <span class="status" class:warning={order.status === 'pending' && needsAttention(run)}>{order.status === 'pending' ? 'Open' : readable(order.status)}</span>
+                  </li>
+                {/each}
+              </ul>
+            {:else}<p class="body muted">No orders recorded yet.</p>{/if}
+          </section>
+          <section class="panel">
+            <header class="panel-heading"><h2>Fills</h2></header>
+            {#if fills.length}
+              <ul class="rows">
+                {#each fills as { order, fill }}
+                  <li class="row">
+                    <div>
+                      <h3>{readable(order.side)} {fill.shares} {run.instrument} at {cash(fill.pricePaise)}</h3>
+                      <p class="muted">{time(fill.quoteTime)} · <a href={`#paper-order-${order.id}`}>Order #{order.id}</a></p>
+                      <p class="muted">Recorded bid {cash(fill.bidPaise)} × {fill.bidShares} · Offer {cash(fill.askPaise)} × {fill.askShares}</p>
+                      {#if fill.availableSharesBefore !== undefined}<p class="muted">{fill.availableSharesBefore} shares remained on the execution side before this order.</p>{/if}
+                    </div>
+                    <span class="status positive">Filled</span>
+                  </li>
+                {/each}
+              </ul>
+            {:else}<p class="body muted">No fills yet.</p>{/if}
+          </section>
+        </div>
+        <div>
+          <section class="panel">
+            <header class="panel-heading"><h2>Positions</h2></header>
+            {#if run.positionShares}
+              <div class="body"><h3>{run.instrument} · {run.positionShares} shares</h3><p class="muted">Marked value {positionValue(run)} · Last recorded bid {run.valuationPricePaise === null ? 'Unavailable' : cash(run.valuationPricePaise)}</p></div>
+            {:else}<p class="body muted">No shares held.</p>{/if}
+            {#if run.softCloseSnapshot}
+              {@const frozen = run.softCloseSnapshot}
+              <dl class="body value-list soft-snapshot">
+                {@render metric('Soft close', time(frozen.recordedAt))}
+                {@render metric('Shares retained at close', frozen.positionShares)}
+                {@render metric('Value at soft close', frozen.valuationPricePaise === null ? 'Unavailable' : cash(frozen.positionShares * frozen.valuationPricePaise))}
+                {@render metric('P&L after soft close, before fees', frozen.valuationPricePaise === null ? 'Unavailable' : cash(run.realizedPnlPaise + run.unrealizedPnlPaise - frozen.realizedPnlPaise - frozen.unrealizedPnlPaise))}
+              </dl>
+            {/if}
+          </section>
+          <section class="panel">
+            <header class="panel-heading"><h2>Effective settings</h2></header>
+            <dl class="body value-list">
+              {@render metric('Strategy version', strategies[run.strategy] ?? run.strategy)}
+              {@render metric('Entry', `Up to ${run.requestedShares} shares at ${cash(entryThresholds[run.strategy])} or lower on an entry frame`)}
+              {@render metric('Allocation', cash(run.allocationPaise))}
+              {@render metric('Strategy buying power', cash(run.availablePaise))}
+              {@render metric('Net cash movement', cash(run.netCashMovementPaise))}
+              {@render metric('Stock pool', run.instrument)}
+              {@render metric('Recording revision', run.feedRevision)}
+            </dl>
+            {#if run.status === 'running' || run.status === 'paused'}
+              <form class="body fields" id="run-allocation" onsubmit={(event) => {
+                event.preventDefault()
+                if (changedAllocation !== undefined) void runAction(run, 'setAllocation', Math.round(changedAllocation * 100))
+              }}>
+                <label>Strategy allocation (INR)<input type="number" min="0" max={overview.account.initialCashPaise / 100} step="0.01" required bind:value={changedAllocation}></label>
+                <button class="secondary" type="submit" disabled={!!busy || changedAllocation === run.allocationPaise / 100}>Update allocation</button>
+              </form>
+            {/if}
+          </section>
+        </div>
       </div>
-      <div class="body evidence">
-        <h3>Recorded activity</h3>
+      <section class="panel" id="paper-activity">
+        <header class="panel-heading"><h2>Recorded activity</h2></header>
         {#if run.events.length}
-          <ol class="activity">
+          <ol class="rows activity">
             {#each [...run.events].reverse() as event}
-              <li><span class="muted">{event.quoteTime == null ? readable(event.kind) : time(event.quoteTime)}</span> <span>{event.message}</span></li>
+              <li class="body"><span class="muted">{event.quoteTime == null ? readable(event.kind) : time(event.quoteTime)}</span> <span>{event.message}</span></li>
             {/each}
           </ol>
-        {:else}
-          <p class="muted">No recorded activity yet.</p>
-        {/if}
-      </div>
-      <div class="body evidence">
-        <h3>Run settings</h3>
-        <p>Buys up to {run.requestedShares} shares when the recorded offer is {cash(entryThresholds[run.strategy])} or lower on an entry frame.</p>
-        <p class="muted">Recording revision {run.feedRevision}</p>
-        {#if run.status === 'running' || run.status === 'paused'}
-          <form class="entry-form" onsubmit={(event) => {
-            event.preventDefault()
-            if (changedAllocation !== undefined) void runAction(run, 'setAllocation', Math.round(changedAllocation * 100))
-          }}>
-            <label>Strategy allocation (INR)<input type="number" min="0" max={overview.account.initialCashPaise / 100} step="0.01" required bind:value={changedAllocation}></label>
-            <button class="secondary" type="submit" disabled={!!busy || changedAllocation === run.allocationPaise / 100}>Update allocation</button>
-          </form>
-        {/if}
+        {:else}<p class="body muted">No recorded activity yet.</p>{/if}
+      </section>
+    </div>
+  {/if}
+{:else if !accountPage}
+  <header class="page-heading"><h1 tabindex="-1" bind:this={heading}>Paper page unavailable</h1></header>
+  <p>{selectedId ? `Run #${selectedId} could not be found.` : 'This page could not be found.'} <a href="/paper" onclick={follow}>Back to Paper</a></p>
+{:else}
+  <div class="paper-layout">
+    <section class="panel full">
+      <header class="panel-heading"><h2>Market feed</h2><strong class="status" class:positive={canStartRun} class:warning={!canStartRun}>{feedLabel}</strong></header>
+      <div class="row">
+        <div>
+          {#if recoveryRun}
+            <p class="warning">{recoveryRun.feedStatus === 'interrupted' ? 'A run has a feed gap to reconcile.' : 'A reconciled run is awaiting review.'} <a href={runPath(recoveryRun)} onclick={follow}>Open run #{recoveryRun.id}</a></p>
+          {:else if overview.playback.status === 'ready'}
+            <p>Start the shared recording before starting a paper run.</p>
+          {:else if overview.playback.status === 'exhausted'}
+            <p>{overview.playback.cursor < overview.playback.frameCount ? 'Entry playback ended. Square-off quotes remain available.' : 'The shared recording ended.'} {playbackInUse ? 'Close active runs before restarting playback.' : ''}</p>
+          {/if}
+          <p class="muted">Last usable tick · {time(overview.playback.latestQuoteTime)} · {overview.playback.cursor} of {overview.playback.frameCount} recorded frames processed</p>
+        </div>
+        <div class="actions">
+          {#if !playbackInUse}
+            <button type="button" class="secondary" disabled={!!busy} onclick={startPlayback}>{overview.playback.status === 'ready' ? 'Start playback' : 'Restart playback'}</button>
+          {/if}
+          <button class="secondary" type="button" disabled={!!busy || refreshing} onclick={refresh}>Refresh account</button>
+          <a class="button" href="/paper/start" onclick={follow}>Review paper start</a>
+        </div>
       </div>
     </section>
-  {/if}
-
-  <section class="panel" aria-labelledby="paper-start-heading">
-    <header class="panel-heading"><h2 id="paper-start-heading" tabindex="-1">Start review</h2></header>
-    <div class="body start-review">
-      <p>Runs join the next unprocessed frame of the shared synthetic recording. Simulated market orders share the displayed bid and offer quantities, and any unmatched shares are canceled. P&amp;L excludes fees.</p>
-      <p class="muted">INFY.NSE · Entry on selected quotes at {cash(entryThresholds[strategy])} or lower · Shared cash funds new orders</p>
-      <form class="entry-form" onsubmit={start}>
-        <label>Strategy
-          <select bind:value={strategy}>
-            {#each Object.entries(strategies) as [value, label]}<option {value}>{label}</option>{/each}
-          </select>
-        </label>
-        <label>Strategy allocation (INR)<input type="number" min="0" max={overview.account.initialCashPaise / 100} step="0.01" bind:value={allocation} required></label>
-        <label>Shares (default 20)<input type="number" min="1" max="100" step="1" bind:value={shares}></label>
-        <button type="submit" disabled={!!busy || !!activeStrategy || !canStartRun}>Start recorded run</button>
-      </form>
-      {#if activeStrategy}
-        <div class="actions">
-          <p class="warning">This strategy already has an active paper run.</p>
-          <button type="button" class="secondary" disabled={!!busy} onclick={() => activeStrategy && selectRun(activeStrategy)}>Inspect active run</button>
-        </div>
-      {:else if !canStartRun}
-        {#if overview.playback.status === 'exhausted'}
-          <p class="warning">The recording ended. {playbackInUse ? 'Close active runs, then restart playback.' : 'Restart playback before starting a run.'}</p>
-        {:else if overview.playback.status === 'interrupted'}
-          <p class="warning">Reconcile and resume an affected run to continue shared playback before starting another run.</p>
-        {:else}
-          <p class="warning">Start the shared recording before starting a run.</p>
-        {/if}
-        <a href="#paper-account-heading">Open shared playback controls</a>
-      {/if}
-    </div>
-  </section>
+    <section class="panel full">
+      <header class="panel-heading"><h2>Shared paper account</h2><span class="muted">Latest run valuation · {time(latestValuation)}</span></header>
+      <dl class="body balances account-balances">
+        {@render metric('Settled cash', cash(overview.account.cashPaise))}
+        {@render metric('Reserved for open buys', cash(overview.account.blockedPaise))}
+        {@render metric('Available to trade', cash(overview.account.availablePaise))}
+      </dl>
+    </section>
+    <section class="panel" id="active-runs">
+      <header class="panel-heading">
+        <h2>Active runs</h2>
+        {#if running}<button class="secondary" type="button" disabled={!!busy} onclick={() => {
+          if (!pauseDialog) return
+          pauseDialog.returnValue = 'cancel'
+          pauseDialog.showModal()
+        }}>Pause all</button>{/if}
+      </header>
+      {#if activeRuns.length}
+        <ul class="rows">{#each activeRuns as run (run.id)}{@render runRow(run)}{/each}</ul>
+      {:else}<p class="body muted">No active paper runs.</p>{/if}
+    </section>
+    <section class="panel">
+      <header class="panel-heading"><h2>Retained positions</h2></header>
+      {#if retainedRuns.length}
+        <ul class="rows">{#each retainedRuns as run (run.id)}{@render runRow(run)}{/each}</ul>
+      {:else}<p class="body muted">No retained positions.</p>{/if}
+    </section>
+    {#if completedRuns.length}
+      <section class="panel full">
+        <header class="panel-heading"><h2>Completed runs</h2></header>
+        <ul class="rows">{#each completedRuns as run (run.id)}{@render runRow(run)}{/each}</ul>
+      </section>
+    {/if}
+  </div>
+  <dialog class="panel pause-review" bind:this={pauseDialog} aria-labelledby="pause-title" onclose={() => {
+    if (pauseDialog?.returnValue === 'pause') void pauseAll()
+  }}>
+    <form method="dialog" class="body">
+      <h2 id="pause-title">Pause all paper runs?</h2>
+      <p>Pausing stops new strategy orders. Existing orders can still fill and retain their cash reservations.</p>
+      <div class="actions"><button class="secondary" value="cancel">Cancel</button><button value="pause">Pause all</button></div>
+    </form>
+  </dialog>
 {/if}
 
 <style>
-  .body, .account-actions, .balances { padding: 12px 16px; }
-  .balances {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-    gap: 10px 20px;
-    background: var(--shelf);
-    border-bottom: 1px solid var(--grid);
-  }
-  .playback { background: var(--active); }
-  dd { font-weight: 650; }
-  .account-actions, .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
-  .account-actions { justify-content: space-between; }
-  .start-link { display: inline-flex; align-items: center; min-height: 42px; }
-  .paper-feedback { display: grid; gap: 4px; }
-  .paper-feedback:empty, .actions:empty { display: none; }
-  .run-list, .order-list, .activity, .fills { list-style: none; margin: 0; padding: 0; }
-  .run-list li {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto auto;
+  .page-heading, .actions, .paper-feedback, .row, .review-actions {
+    display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 8px 16px;
-    padding: 10px 16px;
-    border-bottom: 1px solid var(--grid);
-    box-shadow: inset 3px 0 transparent;
+    gap: 6px 12px;
   }
-  .run-list li:last-child { border-bottom: 0; }
-  .run-list li.current { background: var(--active); box-shadow: inset 3px 0 var(--accent); }
-  .entry-form { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; }
-  .entry-form input, .entry-form select {
+
+  .page-heading, .row, .review-actions { justify-content: space-between; }
+  .page-heading { gap: 12px; }
+  .page-heading h1 { margin-block: 2px; }
+  .page-heading a, .row a { font-weight: 600; }
+  .positive { color: var(--positive, #286047); }
+  .status { font-size: 13px; font-weight: 650; }
+
+  .body, .row, .balances { padding: 9px 12px; }
+  .panel-heading { padding: 7px 12px; }
+  .rows { list-style: none; margin: 0; padding: 0; }
+  .rows > li + li, .soft-snapshot, #run-allocation { border-top: 1px solid var(--grid); }
+  .row { align-items: start; overflow-wrap: anywhere; }
+  .row > div:first-child { min-width: 0; }
+  h3 { margin: 0; font-size: 14px; }
+  dd { margin: 0; font-weight: 650; }
+  [id^='paper-order-']:target { background: var(--active); }
+  #paper-activity:target, #run-allocation:target { outline: 2px solid var(--accent); }
+
+  .paper-layout, .run-layout, .run-columns, .run-columns > div {
+    display: grid;
+    gap: 8px;
+    align-items: start;
+    min-width: 0;
+  }
+
+  .paper-layout { grid-template-columns: minmax(0, 1.65fr) minmax(230px, 1fr); }
+  .run-columns { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); }
+  .full { grid-column: 1 / -1; }
+
+  .balances { display: grid; gap: 8px 12px; }
+  .balances dd { font-size: 16px; }
+  .account-balances { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .account-balances dd { font-size: 18px; }
+  .run-balances { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .run-status > p { margin-block-start: 4px; }
+
+  .start-review { width: min(100%, 940px); }
+  .start-grid, .close-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .start-identity, .start-feed, .fill-rules, .close-type, .close-notice { grid-column: 1 / -1; }
+  .start-identity, .start-feed, .start-group, .close-group, .close-notice, .review-actions { padding: 8px 14px; }
+  .start-identity, .start-feed { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; }
+  .start-identity strong { font-size: 18px; }
+  .start-feed, .close-notice { background: var(--shelf); }
+  .start-feed { border-block: 1px solid var(--grid); }
+  .blocked { border-inline-start: 3px solid var(--warning); }
+  .fill-rules, .review-actions, .close-notice { border-top: 1px solid var(--grid); }
+  .close-type { border-bottom: 1px solid var(--grid); }
+  .start-allocation, .close-group + .close-group + .close-group { border-inline-start: 1px solid var(--grid); }
+  .start-group h2, .close-group h2 { margin-bottom: 4px; font-size: 15px; }
+  .value-list, .fields { display: grid; gap: 4px; }
+  .value-list div { display: grid; grid-template-columns: minmax(108px, .8fr) minmax(0, 1.2fr); gap: 8px; align-items: baseline; }
+  .value-list dd { font-size: 14px; overflow-wrap: anywhere; }
+  .fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr)); align-items: end; gap: 8px; }
+  .fields + .value-list { margin-top: 8px; }
+  .fields label { display: grid; gap: 4px; font-size: 13px; color: var(--quiet); }
+  .fields input, .fields select {
+    min-width: 0;
     min-height: 42px;
-    padding: 6px 10px;
     width: 100%;
+    padding: 6px 8px;
     border: 1px solid var(--line);
-    border-radius: 8px;
+    border-radius: 6px;
     background: var(--panel);
     color: var(--ink);
     font: inherit;
   }
-  .entry-form label { display: grid; gap: 4px; font-size: 13px; color: var(--quiet); }
-  .run-actions, .start-review, .evidence, .close-review { display: grid; gap: 8px; }
-  .evidence { border-top: 1px solid var(--grid); }
-  h3, h4 { margin: 0; font-size: 15px; }
-  .order-list > li, .activity li { padding-block: 6px; border-bottom: 1px solid var(--grid); }
-  .order-list > li:last-child, .activity li:last-child { border-bottom: 0; }
-  .fills { margin-block-start: 6px; padding-inline-start: 12px; border-inline-start: 2px solid var(--line); }
-  .fills li + li { margin-top: 6px; }
-  .activity li { display: flex; flex-wrap: wrap; gap: 2px 12px; align-items: baseline; }
-  .close-review { padding: 12px; background: var(--shelf); border: 1px solid var(--line); border-radius: 8px; }
-  .pending-list { margin: 0; padding-inline-start: 20px; }
-  .close-review dl { display: flex; flex-wrap: wrap; gap: 6px 24px; }
-  @media (max-width: 620px) {
-    .run-list li { grid-template-columns: minmax(0, 1fr) auto; }
-    .run-list li > .muted { grid-column: 1; grid-row: 2; }
-    .run-list li button { grid-column: 2; grid-row: 1 / span 2; }
+
+  .review-actions { align-items: center; }
+  .close-review .review-actions { justify-content: flex-end; }
+  .close-modes { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 0; padding: 0; border: 0; }
+  .close-modes legend { padding: 0; }
+  .close-modes label { display: flex; align-items: center; gap: 6px; min-height: 42px; cursor: pointer; }
+  .close-modes small { display: block; }
+  .pending-list { margin: 4px 0 0; padding-inline-start: 20px; }
+  .activity li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; }
+  .pause-review { width: min(420px, calc(100% - 24px)); padding: 0; color: var(--ink); }
+  .pause-review::backdrop { background: #16243a66; }
+  .pause-review form { display: grid; gap: 12px; padding: 14px; }
+  .pause-review .actions { justify-content: flex-end; }
+
+  @media (max-width: 740px) {
+    .paper-layout, .run-columns, .start-grid, .close-grid { grid-template-columns: minmax(0, 1fr); }
+    .run-balances { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .start-allocation, .close-group + .close-group + .close-group { border-inline-start: 0; border-top: 1px solid var(--grid); }
+  }
+
+  @media (max-width: 420px) {
+    .account-balances { grid-template-columns: minmax(0, 1fr); }
   }
 </style>
