@@ -3,7 +3,7 @@
   import CandleChart, { type CandleMarker } from './CandleChart.svelte'
   import EquityChart from './EquityChart.svelte'
   import ReplayPresets from './ReplayPresets.svelte'
-  import { exampleQuery, loadSnapshot, loadWorkspaceExample, replaySelectionIssue, marketDate, marketTime, SECONDS_PER_MINUTE, type Candle, type SnapshotState, type WorkspaceExample } from './market-data'
+  import { exampleQuery, loadSnapshot, loadWorkspaceExample, replaySelectionIssue, marketDate, marketDateRange, marketDateTime, marketTime, SECONDS_PER_MINUTE, type Candle, type Snapshot, type SnapshotState, type WorkspaceExample } from './market-data'
 
   import { summarizeReplay, type ReplayResult, type TradeCounts } from './replay-comparison'
   import { validateLookbacks } from './replay-settings'
@@ -22,6 +22,7 @@
     | { type: 'skipped'; requiredCandles: number; consecutiveCandles: number; reason: string }
     | { type: 'signal'; side: Side; fastPaise: number; slowPaise: number }
     | { type: 'intent'; orderId: string; side: Side; status: keyof typeof intentLabels }
+    | { type: 'openingMissed'; orderId: string; scheduledOpenTime: number }
     | { type: 'fill'; orderId: string; side: Side; shares: number; pricePaise: number; chargesPaise: number; slippagePaise: number; executionCandleTime: number; cutoff: boolean }
   type ReplayFrame = {
     time: number
@@ -89,6 +90,22 @@
 
   let frames = $derived(replay?.frames.slice(0, cursor) ?? [])
   let currentFrame = $derived(frames.at(-1))
+  let scheduledTimes = $derived(replay?.calendarId
+    ? [...new Set(frames.map(({ time }) => bucket(time - SECONDS_PER_MINUTE, timeframe, startTime)))]
+    : undefined)
+  let replayGaps = $derived.by(() => {
+    const gaps: Snapshot['gaps'] = []
+    for (const { time, candle } of frames) {
+      if (candle) continue
+      const missing = time - SECONDS_PER_MINUTE
+      const prior = gaps.at(-1)
+      if (prior && prior.last + SECONDS_PER_MINUTE === missing) {
+        prior.last = missing
+        prior.count++
+      } else gaps.push({ first: missing, last: missing, count: 1 })
+    }
+    return gaps
+  })
   let records = $derived(frames.flatMap((frame) => frame.events.map((event, index) => ({
     key: `${frame.time}-${index}`, time: frame.time, event,
   }))))
@@ -115,10 +132,10 @@
   let closingFrames = $derived(frames.filter(({ candle }) => candle !== null))
   let fills = $derived(records.filter(({ event }) => event.type === 'fill').length)
   let selectedFrame = $derived(frames.find((frame) => frame.time === selected?.time))
-  let selectedOrderId = $derived(selected?.event.type === 'intent' || selected?.event.type === 'fill'
+  let selectedOrderId = $derived(selected && 'orderId' in selected.event
     ? selected.event.orderId : undefined)
   let orderTrace = $derived(selectedOrderId ? records.filter(({ event }) =>
-    (event.type === 'intent' || event.type === 'fill') && event.orderId === selectedOrderId) : [])
+    'orderId' in event && event.orderId === selectedOrderId) : [])
   let originatingOrder = $derived(orderTrace.find(({ event }) =>
     event.type === 'intent' && event.status !== 'submitted' && event.status !== 'liquidatingAtCutoff'))
   let originatingSignal = $derived(originatingOrder && records.find(({ event, time }) =>
@@ -128,7 +145,18 @@
   let coverage = $state<SnapshotState>({ kind: 'loading' })
   let example = $state<WorkspaceExample>()
   let selectedSnapshot = $derived(coverage.kind === 'ready' ? coverage.snapshot : undefined)
-  let selectionIssue = $derived(selectedSnapshot ? replaySelectionIssue(selectedSnapshot) : '')
+  let sessionSnapshots = $state.raw<Snapshot[]>([])
+  let firstSession = $state('')
+  let lastSession = $state('')
+  let chosenSessions = $derived(sessionSnapshots.filter(({ sessionDate }) =>
+    sessionDate >= firstSession && sessionDate <= lastSession))
+  let observedCount = $derived(chosenSessions.reduce((total, session) => total + session.observedCount, 0))
+  let expectedCount = $derived(chosenSessions.reduce((total, session) => total + session.expectedCount, 0))
+  let selectionIssue = $derived(
+    !selectedSnapshot ? ''
+      : chosenSessions.length === 1 ? replaySelectionIssue(chosenSessions[0])
+      : observedCount === 0 ? 'This range has no candles. Choose another range or revision.' : ''
+  )
   let setupSelection = $derived.by(() => {
     if (hasDraftSelection) return { revision: draftRevision, sessionDate: draftDate, symbol: draftSymbol }
     if (exactRun) return replay && { revision: replay.revision, sessionDate: replay.sessionDate, symbol: replay.symbol }
@@ -184,11 +212,22 @@
     return side === 'buy' ? 'Buy' : 'Sell'
   }
 
+  function recordTime(time: number) {
+    return replay?.calendarId ? marketDateTime(time) : `${marketTime(time)} IST`
+  }
+
+  function eventTime(event: ReplayEvent, frameTime: number) {
+    if (event.type === 'openingMissed') return event.scheduledOpenTime
+    if (event.type === 'fill' && !event.cutoff) return event.executionCandleTime
+    return frameTime
+  }
+
   function eventLabel(event: ReplayEvent) {
     switch (event.type) {
       case 'hold': return 'Hold'
       case 'skipped': return 'Skipped evaluation'
       case 'signal': return sideLabel(event.side)
+      case 'openingMissed': return 'Opening candle missing'
       case 'intent': return `${sideLabel(event.side)} order`
       case 'fill': return event.cutoff ? 'End-of-replay square-off' : `${sideLabel(event.side)} fill`
     }
@@ -235,7 +274,7 @@
       const color = key === active ? '#2356bf' : event.type === 'skipped' ? '#80520c' : '#526176'
       const label = eventLabel(event)
       aligned.set(point, {
-        key, time: point, color, selected: key === active, label: `${marketTime(time)} IST · ${label}`,
+        key, time: point, color, selected: key === active, label: `${recordTime(eventTime(event, time))} · ${label}`,
         text: event.type === 'skipped' ? '!' : event.type === 'fill' ? 'F' : label[0],
       })
     }
@@ -326,8 +365,8 @@
 
   function start() {
     if (!validPeriods || !selectedSnapshot || selectionIssue) return
-    const { symbol, revision, sessionDate } = selectedSnapshot
-    const selection = { symbol, revision, sessionDate }
+    const { symbol, revision } = selectedSnapshot
+    const selection = { symbol, revision, sessionDate: firstSession, endSessionDate: lastSession }
     return query('start', '/api/replays', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -436,10 +475,33 @@
     try {
       const snapshot = await loadSnapshot(signal, revision, sessionDate)
       if (signal.aborted) return
-      if (snapshot.kind === 'signed-out') onSignedOut?.()
-      coverage = snapshot.kind === 'ready' && symbol && snapshot.snapshot.symbol !== symbol
-        ? { kind: 'unavailable', reason: 'The snapshot belongs to a different symbol. Choose its data in Market Data.' }
-        : snapshot
+      if (snapshot.kind !== 'ready') {
+        if (snapshot.kind === 'signed-out') onSignedOut?.()
+        coverage = snapshot
+        return
+      }
+      if (symbol && snapshot.snapshot.symbol !== symbol) {
+        coverage = { kind: 'unavailable', reason: 'The snapshot belongs to a different symbol. Choose its data in Market Data.' }
+        return
+      }
+      const selected = snapshot.snapshot
+      const dates = selected.range?.days.filter((day) => day.startsAt).map((day) => day.sessionDate)
+        ?? [selected.sessionDate]
+      const sessions = await Promise.all(dates.map((date) => date === selected.sessionDate
+        ? snapshot : loadSnapshot(signal, revision, date)))
+      if (signal.aborted) return
+      sessionSnapshots = []
+      for (const session of sessions) {
+        if (session.kind !== 'ready') {
+          if (session.kind === 'signed-out') onSignedOut?.()
+          coverage = session
+          return
+        }
+        sessionSnapshots = [...sessionSnapshots, session.snapshot]
+      }
+      firstSession = selected.sessionDate
+      lastSession = exactRun && !hasDraftSelection ? replay?.endSessionDate ?? firstSession : firstSession
+      coverage = snapshot
     } catch {
       if (!signal.aborted) coverage = { kind: 'error' }
     }
@@ -484,6 +546,17 @@
   })
 </script>
 
+{#snippet gapList(gaps: Snapshot['gaps'])}
+  <details>
+    <summary>{gaps.length} {gaps.length === 1 ? 'gap' : 'gaps'}</summary>
+    <ul>
+      {#each gaps as gap (gap.first)}
+        <li>{marketDateTime(gap.first)}{gap.first === gap.last ? '' : ` to ${marketTime(gap.last)} IST`} · {gap.count} {gap.count === 1 ? 'candle' : 'candles'}</li>
+      {/each}
+    </ul>
+  </details>
+{/snippet}
+
 {#snippet setupForm()}
   <div class="replay-setup">
     <ReplayPresets {fastPeriod} {slowPeriod} {onSignedOut} onSelect={(preset) => {
@@ -519,8 +592,28 @@
           <header class="panel-heading"><h2 id="replay-data-title">Market data and coverage</h2></header>
           <div class="setup-content">
             {#if coverage.kind === 'ready'}
-              {@const { expectedCount, observedCount } = coverage.snapshot}
-              <p class="muted" class:warning={observedCount < expectedCount}>{observedCount} of {expectedCount} candles{observedCount < expectedCount ? ` · ${expectedCount - observedCount} missing` : ''}</p>
+              {#if coverage.snapshot.range}
+                <div class="field-pair">
+                  <label>First session
+                    <select bind:value={firstSession} onchange={() => { if (lastSession < firstSession) lastSession = firstSession }}>
+                      {#each sessionSnapshots as session (session.sessionDate)}
+                        <option value={session.sessionDate}>{marketDate(session.sessionDate)}</option>
+                      {/each}
+                    </select>
+                  </label>
+                  <label>Last session
+                    <select bind:value={lastSession}>
+                      {#each sessionSnapshots.filter(({ sessionDate }) => sessionDate >= firstSession) as session (session.sessionDate)}
+                        <option value={session.sessionDate}>{marketDate(session.sessionDate)}</option>
+                      {/each}
+                    </select>
+                  </label>
+                </div>
+              {/if}
+              <p class="muted" class:warning={observedCount < expectedCount}>{observedCount} of {expectedCount} one-minute candles · {expectedCount - observedCount} missing</p>
+              {#if chosenSessions.length > 1 && observedCount < expectedCount}
+                {@render gapList(chosenSessions.flatMap(({ gaps }) => gaps))}
+              {/if}
               {#if selectionIssue}<p class="warning" role="status">{selectionIssue}</p>{/if}
             {:else}
               <p class="muted" role="status">{coverage.kind === 'unavailable' ? coverage.reason : coverage.kind === 'loading' ? 'Checking candle coverage…' : 'Candle coverage is unavailable. Open Market Data to choose a snapshot.'}</p>
@@ -540,7 +633,7 @@
               <div><dt>Charges per fill</dt><dd>{setupCharge}</dd></div>
               <div><dt>Slippage per fill</dt><dd>{setupSlippage}</dd></div>
             </dl>
-            <p class="muted">Eligible market orders fill at the next scheduled open when that candle is present. Open positions square off at the last available close.</p>
+            <p class="muted">Market orders fill at the next scheduled open. A missing open within a session expires the order. An overnight order waits for the first observed open. Open positions square off at the last available close at the selected cutoff.</p>
           </div>
         </section>
       </div>
@@ -550,7 +643,7 @@
           <dl class="settings-metrics" aria-live="polite">
             <div><dt>Moving averages</dt><dd>{fastPeriod ?? '—'} / {slowPeriod ?? '—'} candles</dd></div>
             <div><dt>Stock pool</dt><dd>{selectedSnapshot ? `${selectedSnapshot.symbol} · ${selectedSnapshot.venue}` : 'Unavailable'}</dd></div>
-            <div><dt>Market session</dt><dd>{selectedSnapshot ? marketDate(selectedSnapshot.sessionDate) : 'Unavailable'}</dd></div>
+            <div><dt>Market range</dt><dd>{selectedSnapshot ? marketDateRange(firstSession, lastSession) : 'Unavailable'}</dd></div>
             <div><dt>Candle series</dt><dd>{selectedSnapshot ? `${selectedSnapshot.interval} · ${selectedSnapshot.source} · ${selectedSnapshot.adjustmentPolicy}` : 'Unavailable'}</dd></div>
             <div><dt>Snapshot revision</dt><dd>{#if selectedSnapshot}<code title={selectedSnapshot.revision}>{selectedSnapshot.revision.slice(0, 12)}</code>{:else}Unavailable{/if}</dd></div>
             <div><dt>Starting cash</dt><dd>{setupCash}</dd></div>
@@ -605,7 +698,7 @@
           <div>
             <h1>{replayTitle}</h1>
             <p class="muted">{[replay.venue, replay.symbol, replay.strategy].filter(Boolean).join(' · ')}</p>
-            <p class="muted">{marketDate(replay.sessionDate)} · {marketTime(startTime)}–{marketTime(endTime)} IST</p>
+            <p class="muted">{marketDateRange(replay.sessionDate, replay.endSessionDate)} · {marketTime(startTime)}–{marketTime(endTime)} IST</p>
           </div>
           <label>Timeframe
             <select bind:value={timeframe}>
@@ -616,7 +709,7 @@
           </label>
           <p class="clock muted" role="status">
             <strong>{end ? 'Saved result' : playing ? 'Playing' : busy && pending === 'advance' ? 'Advancing…' : 'Paused'}</strong>
-            <span>{currentFrame ? `Through ${marketTime(currentFrame.time)} IST` : 'Before the first candle'}</span>
+            <span>{currentFrame ? `Through ${recordTime(currentFrame.time)}` : 'Before the first candle'}</span>
             <span>{quantity.format(cursor)} of {quantity.format(replay.totalSteps)} minutes</span>
           </p>
         </div>
@@ -639,7 +732,7 @@
           </div>
           {#if candles.length}
             {#key timeframe}
-              <CandleChart {candles} {markers} {fromTime} {throughTime} intervalSeconds={timeframe}
+              <CandleChart {candles} {markers} {scheduledTimes} {fromTime} {throughTime} intervalSeconds={timeframe}
                 showTime={timeframe < 86400} onMarkerClick={(key) => selectedKey = key} label={`${replayTitle} candlestick chart`}
                 fallback="Price chart unavailable. The last closing price is shown below." />
             {/key}
@@ -665,7 +758,7 @@
       <section class="panel replay-record" aria-labelledby="replay-record-title">
         <header class="panel-heading">
           <h2 id="replay-record-title">Event details</h2>
-          {#if selected}<time class="muted">{marketTime(selected.time)} IST</time>{/if}
+          {#if selected}<time class="muted">{recordTime(eventTime(selected.event, selected.time))}</time>{/if}
         </header>
         {#if selected}
           {@const event = selected.event}
@@ -678,6 +771,8 @@
                 <p>The fast average crossed {event.side === 'buy' ? 'above' : 'below'} the slow average.</p>
               {:else if event.type === 'intent'}
                 <p>{intentLabels[event.status]}</p>
+              {:else if event.type === 'openingMissed'}
+                <p>The order stayed open and waited for the first observed candle.</p>
               {:else}
                 <p>{quantity.format(event.shares)} {replay.symbol ?? ''} {event.shares === 1 ? 'share' : 'shares'} at {inr(event.pricePaise)}</p>
               {/if}
@@ -702,8 +797,8 @@
                 <dl class="evidence-metrics">
                   <div><dt>Charges</dt><dd>{inr(event.chargesPaise)}</dd></div>
                   <div><dt>Slippage</dt><dd>{inr(event.slippagePaise)}</dd></div>
-                  <div><dt>Execution candle</dt><dd>{marketTime(event.executionCandleTime)} IST</dd></div>
-                  <div><dt>Price basis</dt><dd>{event.cutoff ? 'Last available close' : 'Scheduled open'}</dd></div>
+                  <div><dt>Execution candle</dt><dd>{recordTime(event.executionCandleTime)}</dd></div>
+                  <div><dt>Price basis</dt><dd>{event.cutoff ? 'Last available close' : orderTrace.some(({ event }) => event.type === 'openingMissed') ? 'First observed open after the missing opening candle' : 'Scheduled open'}</dd></div>
                 </dl>
               {/if}
               <ul class="links" aria-label="Order trace">
@@ -715,7 +810,7 @@
                 {#each orderTrace as related (related.key)}
                   {#if related.key !== selected.key}
                     <li><button class="secondary" type="button" onclick={() => selectedKey = related.key}>
-                      {marketTime(related.time)} · {related.event.type === 'intent' ? intentLabels[related.event.status] : eventLabel(related.event)}
+                      {recordTime(eventTime(related.event, related.time))} · {related.event.type === 'intent' ? intentLabels[related.event.status] : eventLabel(related.event)}
                     </button></li>
                   {/if}
                 {/each}
@@ -766,11 +861,20 @@
           <div><dt>Slow average</dt><dd>{replay.config.slowPeriod} candles</dd></div>
           <div><dt>Candle series</dt><dd>{[replay.symbol, replay.interval, replay.source, replay.adjustmentPolicy].filter(Boolean).join(' · ') || 'Unavailable'}</dd></div>
           <div><dt>Snapshot revision</dt><dd><code>{replay.revision ?? 'Unavailable'}</code></dd></div>
+          {#if replay.calendarId}<div><dt>Trading calendar</dt><dd>{replay.calendarId}</dd></div>{/if}
         </dl>
       </details>
+      {#if replay.observedCount !== undefined || replay.status === 'completed'}
+        {@const observed = replay.observedCount ?? replay.frames.filter(({ candle }) => candle).length}
+        <details class="panel">
+          <summary>Market data coverage</summary>
+          <p>{observed} of {replay.totalSteps} one-minute candles · {replay.totalSteps - observed} missing</p>
+          {#if replayGaps.length}{@render gapList(replayGaps)}{/if}
+        </details>
+      {/if}
       <details class="panel">
         <summary>Execution assumptions</summary>
-        <p class="muted">An eligible market order fills at the next scheduled open when that candle is present. Open positions square off at the last available close.</p>
+        <p class="muted">Market orders fill at the next scheduled open. A missing open within a session expires the order. An overnight order waits for the first observed open. Open positions square off at the last available close at the selected cutoff.</p>
         <dl class="account-metrics">
           <div><dt>Charge per fill</dt><dd>{inr(replay.chargePaise)}</dd></div>
           <div><dt>Slippage</dt><dd>{inr(replay.slippagePaise)}</dd></div>

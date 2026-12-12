@@ -13,6 +13,9 @@ export type ReplaySummary = {
   endTime?: string
   resumeIssue?: string
   sessionDate: string
+  endSessionDate?: string
+  calendarId?: string
+  observedCount?: number
   status: 'ready' | 'running' | 'completed'
   cursor: number
   totalSteps: number
@@ -37,7 +40,7 @@ export type ReplayResult = ReplaySummary & {
   frames: {
     candle: ReplayCandle | null
     equityPaise: number
-    events: (Fill | { type: 'hold' | 'skipped' | 'signal' | 'intent' })[]
+    events: (Fill | { type: 'hold' | 'skipped' | 'signal' | 'intent' | 'openingMissed' })[]
   }[]
 }
 

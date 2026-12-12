@@ -290,6 +290,155 @@ async fn saved_backtest_rejects_changes_after_a_committed_prefix(
     Ok(())
 }
 
+#[sqlx::test]
+#[ignore = "requires DATABASE_URL for a disposable TimescaleDB instance"]
+async fn saved_replay_waits_for_the_first_observed_open_across_a_weekend(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let (app, client, base, _) = start_app(&pool).await?;
+    let candle = |iso: &str, open: i64, close: i64| {
+        let time = chrono::DateTime::parse_from_rfc3339(iso)
+            .unwrap()
+            .timestamp();
+        json!({"time": time, "open": open, "close": close, "high": open.max(close),
+               "low": open.min(close), "volume": 100})
+    };
+    let upload: Value = client
+        .post(format!(
+            "{}/market-data/snapshots",
+            base.trim_end_matches("/replays")
+        ))
+        .json(&json!({
+            "symbol": "INFY", "venue": "NSE", "interval": "1m", "source": "range-fixture",
+            "adjustmentPolicy": "raw", "sessionKind": "regular",
+            "instrument": {"tickSize": 0.05, "lotSize": 1},
+            "sessions": [
+                {"sessionDate": "2026-11-23", "candles": []},
+                {"sessionDate": "2026-11-25", "candles": []},
+                {"sessionDate": "2026-11-26", "candles": []},
+                {"sessionDate": "2026-11-27", "candles": [
+                    candle("2026-11-27T09:15:00+05:30", 100, 100),
+                    candle("2026-11-27T09:16:00+05:30", 100, 90),
+                    candle("2026-11-27T09:17:00+05:30", 100, 110),
+                    candle("2026-11-27T15:27:00+05:30", 100, 100),
+                    candle("2026-11-27T15:28:00+05:30", 100, 90),
+                    candle("2026-11-27T15:29:00+05:30", 100, 110)
+                ]},
+                {"sessionDate": "2026-11-30", "candles": [
+                    candle("2026-11-30T09:16:00+05:30", 150, 180)
+                ]}
+            ]
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let selection = json!({
+        "symbol": "INFY", "revision": upload["revision"],
+        "sessionDate": "2026-11-23", "endSessionDate": "2026-11-30"
+    });
+    let payload = json!({"fastPeriod": 1, "slowPeriod": 2, "selection": selection});
+    let response = client.post(&base).json(&payload).send().await?;
+    let status = response.status();
+    let started: Value = response.json().await?;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    assert_eq!(started["totalSteps"], 1875);
+    assert_eq!(started["endSessionDate"], "2026-11-30");
+    assert_eq!(started["calendarId"], "nse-cm-2026-11-23-to-30-v1");
+    assert_eq!(started["observedCount"], 7);
+    let id = started["id"].as_i64().context("missing run ID")?;
+    let first: Value = client
+        .post(format!("{base}/{id}/advance"))
+        .json(&json!({"action": "step", "expectedCursor": 0}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(first["cursor"], 1);
+    for (change, restore) in [
+        (
+            "UPDATE replay_runs SET calendar_id = 'different-calendar'",
+            "UPDATE replay_runs SET calendar_id = 'nse-cm-2026-11-23-to-30-v1'",
+        ),
+        (
+            "UPDATE replay_runs SET session_windows = jsonb_set(session_windows, '{0,end}', '1795427940')",
+            "UPDATE replay_runs SET session_windows = jsonb_set(session_windows, '{0,end}', '1795428000')",
+        ),
+    ] {
+        sqlx::query(change).execute(&pool).await?;
+        let rejected = client
+            .post(format!("{base}/{id}/advance"))
+            .json(&json!({"action": "finish", "expectedCursor": 1}))
+            .send()
+            .await?;
+        assert_eq!(rejected.status(), StatusCode::CONFLICT);
+        sqlx::query(restore).execute(&pool).await?;
+    }
+    drop(app);
+    let (_app, client, base, _) = start_app(&pool).await?;
+    let completed: Value = client
+        .post(format!("{base}/{id}/advance"))
+        .json(&json!({"action": "finish", "expectedCursor": 1}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let frames = completed["frames"]
+        .as_array()
+        .context("missing replay frames")?;
+    assert_eq!(frames.len(), 1875);
+    assert_eq!(frames[0], first["frames"][0]);
+    assert_eq!(frames[374]["time"], 1795428000); // Monday 23 Nov, 15:30 IST
+    assert_eq!(frames[375]["time"], 1795578360); // Wednesday 25 Nov, 09:16 IST
+    assert_eq!(frames[1127]["events"][1]["status"], "missingOpen");
+    assert_eq!(frames[1499]["time"], 1795773600); // Friday 15:30 IST
+    assert_eq!(frames[1499]["events"][1]["status"], "queued");
+    assert_eq!(frames[1499]["spendableCashPaise"], 989000);
+    assert_eq!(frames[1500]["time"], 1796010360); // Monday 09:16 IST
+    assert!(frames[1500]["candle"].is_null());
+    assert_eq!(frames[1500]["events"][1]["type"], "openingMissed");
+    assert_eq!(
+        frames[1501]["events"][1]["type"], "fill",
+        "{}",
+        frames[1501]
+    );
+    assert_eq!(frames[1501]["events"][1]["executionCandleTime"], 1796010360);
+    assert_eq!(frames[1501]["events"][1]["pricePaise"], 15000);
+    assert_eq!(frames[1501]["shares"], 1);
+    assert_eq!(frames[1874]["shares"], 0);
+    assert_eq!(frames[1874]["equityPaise"], 1003000);
+    let reopened: Value = client
+        .get(format!("{base}/{id}"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(reopened, completed);
+    let equivalent: Value = client
+        .post(&base)
+        .json(&payload)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let equivalent_id = equivalent["id"].as_i64().context("missing second run ID")?;
+    let equivalent: Value = client
+        .post(format!("{base}/{equivalent_id}/advance"))
+        .json(&json!({"action": "finish", "expectedCursor": 0}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(equivalent["frames"], completed["frames"]);
+    Ok(())
+}
+
 async fn start_app(
     pool: &PgPool,
 ) -> anyhow::Result<(tokio::process::Child, Client, String, Value)> {

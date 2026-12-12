@@ -30,6 +30,7 @@
     showTime = true,
     markers = [],
     onMarkerClick,
+    scheduledTimes,
     fromTime,
     throughTime,
   }: {
@@ -40,6 +41,7 @@
     showTime?: boolean
     markers?: CandleMarker[]
     onMarkerClick?: (key: string) => void
+    scheduledTimes?: number[]
     fromTime?: number
     throughTime?: number
   } = $props()
@@ -122,20 +124,27 @@
     if (!mounted) return
     const { chart, series } = mounted
     const points: (CandlestickData<UTCTimestamp> | WhitespaceData<UTCTimestamp>)[] = []
-    for (const [index, candle] of candles.entries()) {
-      const previous = candles[index - 1]
-      const firstWhitespace = previous ? previous.time + intervalSeconds : fromTime
-      if (firstWhitespace !== undefined) {
-        for (let time = firstWhitespace; time < candle.time; time += intervalSeconds) {
+    if (scheduledTimes) {
+      const observed = new Map(candles.map((candle) => [candle.time, candle]))
+      for (const time of scheduledTimes) {
+        points.push({ ...observed.get(time), time: time as UTCTimestamp })
+      }
+    } else {
+      for (const [index, candle] of candles.entries()) {
+        const previous = candles[index - 1]
+        const firstWhitespace = previous ? previous.time + intervalSeconds : fromTime
+        if (firstWhitespace !== undefined) {
+          for (let time = firstWhitespace; time < candle.time; time += intervalSeconds) {
+            points.push({ time: time as UTCTimestamp })
+          }
+        }
+        points.push({ ...candle, time: candle.time as UTCTimestamp })
+      }
+      const last = candles.at(-1)
+      if (last && throughTime !== undefined) {
+        for (let time = last.time + intervalSeconds; time <= throughTime; time += intervalSeconds) {
           points.push({ time: time as UTCTimestamp })
         }
-      }
-      points.push({ ...candle, time: candle.time as UTCTimestamp })
-    }
-    const last = candles.at(-1)
-    if (last && throughTime !== undefined) {
-      for (let time = last.time + intervalSeconds; time <= throughTime; time += intervalSeconds) {
-        points.push({ time: time as UTCTimestamp })
       }
     }
 

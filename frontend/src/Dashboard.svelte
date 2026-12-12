@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import CandleChart from './CandleChart.svelte'
-  import { exampleQuery, loadSnapshot, loadWorkspaceExample, marketDate, marketTime, replaySelectionIssue, type Snapshot, type WorkspaceExample } from './market-data'
+  import { exampleQuery, loadSnapshot, loadWorkspaceExample, marketDate, marketDateRange, marketTime, replaySelectionIssue, type Snapshot, type WorkspaceExample } from './market-data'
   import { isActive, needsFeedReview, type FeedStatus, type PlaybackStatus, type RunStatus } from './paper-runs'
   import { summarizeReplay, type ReplayResult, type ReplaySummary } from './replay-comparison'
 
@@ -264,13 +264,13 @@
       <!-- svelte-ignore a11y_no_noninteractive_tabindex (Allow keyboard scrolling in every browser.) -->
       <div class="table-scroll recent-runs" role="region" aria-label="Recent backtests" tabindex="0">
         <table>
-          <thead><tr><th scope="col">Backtest</th><th scope="col">Interval</th><th scope="col">Sample date</th><th scope="col">Status</th><th scope="col">Net P&amp;L</th><th scope="col">Result</th></tr></thead>
+          <thead><tr><th scope="col">Backtest</th><th scope="col">Interval</th><th scope="col">Market range</th><th scope="col">Status</th><th scope="col">Net P&amp;L</th><th scope="col">Result</th></tr></thead>
           <tbody>
             {#each runs.slice(0, 4) as run (run.id)}
               <tr>
                 <th scope="row">{run.symbol ?? 'Unknown stock'} moving-average crossover #{run.id}</th>
                 <td>1 min</td>
-                <td>{marketDate(run.sessionDate)}</td>
+                <td>{marketDateRange(run.sessionDate, run.endSessionDate)}</td>
                 <td>{run.status === 'completed' ? 'Completed' : run.status === 'running' ? 'In progress' : 'Ready'}</td>
                 <td>{run.id === completed?.[0]?.id && latestNet !== undefined ? currency.format(latestNet / 100) : '—'}</td>
                 <td><a href={`/replay?run=${run.id}`}>{run.status === 'completed' ? 'Open result' : 'Open replay'} <span class="visually-hidden">#{run.id}</span></a></td>

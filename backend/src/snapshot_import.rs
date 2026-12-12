@@ -108,10 +108,10 @@ impl Session {
 
 #[derive(FromRow, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct RangeDay {
-    session_date: NaiveDate,
-    starts_at: Option<DateTime<Utc>>,
-    ends_at: Option<DateTime<Utc>>,
+pub(crate) struct RangeDay {
+    pub(crate) session_date: NaiveDate,
+    pub(crate) starts_at: Option<DateTime<Utc>>,
+    pub(crate) ends_at: Option<DateTime<Utc>>,
 }
 
 impl RangeDay {
@@ -126,9 +126,9 @@ impl RangeDay {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct RangeCoverage {
-    calendar_id: String,
-    days: Vec<RangeDay>,
+pub(crate) struct RangeCoverage {
+    pub(crate) calendar_id: String,
+    pub(crate) days: Vec<RangeDay>,
 }
 
 #[derive(FromRow)]
@@ -500,7 +500,7 @@ pub(crate) struct StoredSnapshot {
     pub(crate) ends_at: DateTime<Utc>,
     calendar_id: Option<String>,
     #[sqlx(skip)]
-    range: Option<RangeCoverage>,
+    pub(crate) range: Option<RangeCoverage>,
 }
 
 #[derive(FromRow)]

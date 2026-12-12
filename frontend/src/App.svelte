@@ -362,7 +362,7 @@
           <header class="panel-heading">
             <h2 id="snapshot-title" tabindex="-1">{snapshot.symbol === 'INFY' ? 'Infosys' : snapshot.symbol} <span class="instrument-symbol">{snapshot.symbol === 'INFY' ? '· INFY' : ''}</span></h2>
             <span class="muted">{snapshot.venue} · {marketDate(snapshot.sessionDate)}</span>
-            {#if !replaySelectionIssue(snapshot)}
+            {#if snapshot.range || !replaySelectionIssue(snapshot)}
               <a class="button secondary" href={useForBacktest(snapshot)}>Use for backtest</a>
             {/if}
           </header>

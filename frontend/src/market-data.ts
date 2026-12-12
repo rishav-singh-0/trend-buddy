@@ -81,6 +81,14 @@ export function marketDate(sessionDate: string) {
   return marketCalendar.format(new Date(`${sessionDate}T00:00:00+05:30`))
 }
 
+export function marketDateRange(first: string, last = first) {
+  return first === last ? marketDate(first) : `${marketDate(first)} to ${marketDate(last)}`
+}
+
+export function marketDateTime(time: number) {
+  return `${marketCalendar.format(time * 1000)} · ${marketTime(time)} IST`
+}
+
 export function replaySelectionIssue(snapshot: Snapshot) {
   if (snapshot.expectedCount !== 375 || snapshot.currency !== 'INR') {
     return 'Choose a full regular NSE equity session priced in INR.'

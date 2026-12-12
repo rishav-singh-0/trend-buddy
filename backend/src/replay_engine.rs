@@ -4,6 +4,7 @@ use std::{
     cell::RefCell,
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, VecDeque},
+    ops::Range,
     rc::Rc,
 };
 
@@ -83,7 +84,7 @@ pub struct ReplayCandle {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplayFrame {
-    /// UTC Unix seconds at the close, also the time of every event in this frame.
+    /// UTC Unix seconds at the scheduled close. Fill events retain the execution candle time.
     pub time: i64,
     pub candle: Option<ReplayCandle>,
     pub events: Vec<ReplayEvent>,
@@ -120,6 +121,10 @@ pub enum ReplayEvent {
         order_id: String,
         side: ReplaySide,
         status: IntentStatus,
+    },
+    OpeningMissed {
+        order_id: String,
+        scheduled_open_time: i64,
     },
     Fill {
         order_id: String,
@@ -161,41 +166,47 @@ impl From<ReplaySide> for OrderSide {
     }
 }
 
-/// Produce one frame per scheduled minute for a single session of up to 375 minutes.
-/// Candles must be ordered and fall in the half-open interval [start_time, end_time).
-/// At a shared boundary the candle decision precedes the next open's execution. The next
-/// candle itself enters the trace at its close. The cutoff frame includes any liquidation.
-pub fn validate_input(
+pub fn validate_schedule(
     candles: &[ReplayCandle],
-    start_time: i64,
-    end_time: i64,
+    sessions: &[Range<i64>],
     config: ReplayConfig,
 ) -> anyhow::Result<()> {
     ensure!(
-        start_time >= 0 && start_time % MINUTE == 0 && end_time % MINUTE == 0,
-        "Replay bounds must be aligned to whole minutes"
+        !sessions.is_empty(),
+        "Replay must contain a scheduled session"
     );
-    timestamp(end_time)?;
+    let mut scheduled_minutes = 0;
+    let mut previous_end = None;
+    for session in sessions {
+        ensure!(
+            session.start >= 0 && session.start % MINUTE == 0 && session.end % MINUTE == 0,
+            "Replay bounds must be aligned to whole minutes"
+        );
+        timestamp(session.end)?;
+        ensure!(
+            session.end > session.start && previous_end.is_none_or(|end| session.start > end),
+            "Replay sessions must be nonempty and in ascending order"
+        );
+        let minutes = usize::try_from((session.end - session.start) / MINUTE)?;
+        ensure!(
+            minutes <= MAX_SESSION_MINUTES,
+            "Each session can contain at most 375 minutes"
+        );
+        scheduled_minutes += minutes;
+        previous_end = Some(session.end);
+    }
+    config.validate(scheduled_minutes)?;
     ensure!(
-        end_time > start_time,
-        "Replay must include at least one minute"
-    );
-    let session_minutes = usize::try_from((end_time - start_time) / MINUTE)?;
-    ensure!(
-        session_minutes <= MAX_SESSION_MINUTES,
-        "Replay must fit within one 375-minute session"
-    );
-    config.validate(session_minutes)?;
-    ensure!(
-        candles.len() <= session_minutes,
+        candles.len() <= scheduled_minutes,
         "Replay has more candles than scheduled minutes"
     );
 
     let mut previous_time = None;
     for candle in candles {
         ensure!(
-            candle.time >= start_time
-                && candle.time < end_time
+            sessions
+                .iter()
+                .any(|session| session.contains(&candle.time))
                 && candle.time % MINUTE == 0
                 && previous_time.is_none_or(|previous| candle.time > previous),
             "Candles must be in ascending minute order within the replay"
@@ -221,7 +232,27 @@ pub fn run_replay(
     end_time: i64,
     config: ReplayConfig,
 ) -> anyhow::Result<Vec<ReplayFrame>> {
-    validate_input(candles, start_time, end_time, config)?;
+    run_scheduled_replay(instrument_id, candles, &[start_time..end_time], config)
+}
+
+/// Produce a frame for each scheduled candle close. At a shared boundary the
+/// candle decision precedes the next open's execution. The cutoff frame includes liquidation.
+pub fn run_scheduled_replay(
+    instrument_id: InstrumentId,
+    candles: &[ReplayCandle],
+    sessions: &[Range<i64>],
+    config: ReplayConfig,
+) -> anyhow::Result<Vec<ReplayFrame>> {
+    validate_schedule(candles, sessions, config)?;
+    let end_time = sessions.last().expect("validated replay schedule").end;
+    let next_session: BTreeMap<_, _> = sessions
+        .windows(2)
+        .map(|pair| (pair[0].end, pair[1].start))
+        .collect();
+    let preceding_close = next_session
+        .iter()
+        .map(|(&end, &start)| (start + MINUTE, end))
+        .collect();
     let end_ns = timestamp(end_time)?;
     let bar_type = BarType::new(
         instrument_id,
@@ -250,7 +281,7 @@ pub fn run_replay(
         opens.insert(candle.time);
     }
     let Some(last_candle) = candles.last() else {
-        return frames(candles, start_time, end_time, config, BTreeMap::new());
+        return frames(candles, sessions, config, BTreeMap::new());
     };
     // The synthetic cutoff quote carries the last known close, even if the final minute is
     // missing. It arrives after all completed bars and can only execute the forced sale.
@@ -299,6 +330,8 @@ pub fn run_replay(
         config,
         end_time,
         opens,
+        next_session,
+        preceding_close,
         last_candle_time: last_candle.time,
         closes: VecDeque::with_capacity(config.slow_period),
         last_completed: None,
@@ -319,13 +352,7 @@ pub fn run_replay(
         "Replay ended with an unresolved market order"
     );
     ensure!(trace.shares == 0, "Replay ended with unsettled shares");
-    frames(
-        candles,
-        start_time,
-        end_time,
-        config,
-        std::mem::take(&mut trace.events),
-    )
+    frames(candles, sessions, config, std::mem::take(&mut trace.events))
 }
 
 fn timestamp(seconds: i64) -> anyhow::Result<u64> {
@@ -370,6 +397,7 @@ fn quote(instrument_id: InstrumentId, ns: u64, paise: u64) -> anyhow::Result<Dat
 #[derive(Debug)]
 struct Trace {
     cash_paise: u64,
+    reserved_paise: u64,
     shares: u64,
     in_flight: Option<Execution>,
     events: BTreeMap<i64, FrameTrace>,
@@ -381,6 +409,7 @@ impl Default for Trace {
     fn default() -> Self {
         Self {
             cash_paise: INITIAL_CASH_PAISE,
+            reserved_paise: 0,
             shares: 0,
             in_flight: None,
             events: BTreeMap::new(),
@@ -394,14 +423,14 @@ impl Trace {
     fn record(&mut self, time: i64, event: ReplayEvent) {
         let frame = self.events.entry(time).or_default();
         frame.events.push(event);
-        frame.balance = Some((self.cash_paise, self.shares));
+        frame.balance = Some((self.cash_paise, self.reserved_paise, self.shares));
     }
 }
 
 #[derive(Debug, Default)]
 struct FrameTrace {
     events: Vec<ReplayEvent>,
-    balance: Option<(u64, u64)>,
+    balance: Option<(u64, u64, u64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -409,6 +438,7 @@ struct Intent {
     id: String,
     side: ReplaySide,
     due_time: i64,
+    overnight: bool,
     reserved_paise: u64,
 }
 
@@ -426,6 +456,7 @@ impl Intent {
 struct Execution {
     intent: Intent,
     time: i64,
+    frame_time: i64,
     execution_candle_time: i64,
     price_paise: u64,
     cutoff: bool,
@@ -438,6 +469,8 @@ struct ReplayStrategy {
     config: ReplayConfig,
     end_time: i64,
     opens: BTreeSet<i64>,
+    next_session: BTreeMap<i64, i64>,
+    preceding_close: BTreeMap<i64, i64>,
     last_candle_time: i64,
     closes: VecDeque<u64>,
     last_completed: Option<i64>,
@@ -475,7 +508,12 @@ impl DataActor for ReplayStrategy {
 
     fn on_bar(&mut self, bar: &Bar) -> anyhow::Result<()> {
         let time = epoch_seconds(bar.ts_event.as_u64());
-        if self.last_completed != Some(time - MINUTE) {
+        let preceding_close = self
+            .preceding_close
+            .get(&time)
+            .copied()
+            .unwrap_or(time - MINUTE);
+        if self.last_completed != Some(preceding_close) {
             self.closes.clear();
             self.previous_relation = None;
         }
@@ -545,19 +583,31 @@ impl DataActor for ReplayStrategy {
                 slow_paise,
             },
         );
+        let overnight_open = self.next_session.get(&time).copied();
         let intent = Intent {
             id: format!("SMA-{time}"),
             side,
-            due_time: time,
+            due_time: overnight_open.unwrap_or(time),
+            overnight: overnight_open.is_some(),
             reserved_paise: if side == ReplaySide::Buy { close } else { 0 },
         };
         let status = if time == self.end_time {
             IntentStatus::CanceledAtCutoff
-        } else if !self.opens.contains(&time) {
+        } else if !intent.overnight && !self.opens.contains(&time) {
             IntentStatus::MissingOpen
         } else if intent.reserved_paise > trace.cash_paise {
             IntentStatus::InsufficientCash
         } else {
+            trace.reserved_paise = intent.reserved_paise;
+            if intent.overnight && !self.opens.contains(&intent.due_time) {
+                trace.record(
+                    intent.due_time + MINUTE,
+                    ReplayEvent::OpeningMissed {
+                        order_id: intent.id.clone(),
+                        scheduled_open_time: intent.due_time,
+                    },
+                );
+            }
             self.pending = Some(intent.clone());
             IntentStatus::Queued
         };
@@ -572,6 +622,7 @@ impl DataActor for ReplayStrategy {
             let mut trace = self.trace.borrow_mut();
             trace.cutoff_seen = true;
             if let Some(intent) = self.pending.take() {
+                trace.reserved_paise = 0;
                 trace.record(time, intent.event(IntentStatus::CanceledAtCutoff));
             }
             ensure!(
@@ -586,9 +637,11 @@ impl DataActor for ReplayStrategy {
                     id: format!("CUTOFF-{time}"),
                     side: ReplaySide::Sell,
                     due_time: time,
+                    overnight: false,
                     reserved_paise: 0,
                 },
                 time,
+                frame_time: time,
                 execution_candle_time: self.last_candle_time,
                 price_paise,
                 cutoff: true,
@@ -598,10 +651,17 @@ impl DataActor for ReplayStrategy {
                 return Ok(());
             };
             ensure!(
-                intent.due_time == time,
+                intent.due_time == time || (intent.overnight && intent.due_time < time),
                 "Missed the intent's scheduled opening quote"
             );
             Execution {
+                // A session's opening quote belongs to an observed trading frame.
+                // Its actual execution timestamp stays on the fill.
+                frame_time: if intent.overnight {
+                    time + MINUTE
+                } else {
+                    time
+                },
                 intent,
                 time,
                 execution_candle_time: time,
@@ -624,11 +684,12 @@ impl ReplayStrategy {
             trace.in_flight.is_none(),
             "Only one market order can be active"
         );
+        trace.reserved_paise = 0;
         if execution.intent.side == ReplaySide::Buy {
             ensure!(trace.shares == 0, "Strategy already owns a share");
             if execution.price_paise > trace.cash_paise {
                 trace.record(
-                    execution.time,
+                    execution.frame_time,
                     execution.intent.event(IntentStatus::InsufficientCash),
                 );
                 return Ok(());
@@ -657,7 +718,7 @@ impl ReplayStrategy {
         } else {
             IntentStatus::Submitted
         };
-        trace.record(execution.time, execution.intent.event(status));
+        trace.record(execution.frame_time, execution.intent.event(status));
         trace.in_flight = Some(execution);
         drop(trace);
         self.submit_order(order, None, None, None)
@@ -696,7 +757,7 @@ impl ReplayStrategy {
             }
         }
         trace.record(
-            time,
+            execution.frame_time,
             ReplayEvent::Fill {
                 order_id: execution.intent.id,
                 side: execution.intent.side,
@@ -722,17 +783,20 @@ fn skipped(required_candles: usize, consecutive_candles: usize, reason: &str) ->
 
 fn frames(
     candles: &[ReplayCandle],
-    start_time: i64,
-    end_time: i64,
+    sessions: &[Range<i64>],
     config: ReplayConfig,
     mut events: BTreeMap<i64, FrameTrace>,
 ) -> anyhow::Result<Vec<ReplayFrame>> {
     let mut cash_paise = INITIAL_CASH_PAISE;
+    let mut reserved_paise = 0;
     let mut shares = 0;
     let mut last_close = 0;
     let mut candles = candles.iter().copied().peekable();
     let mut frames = Vec::new();
-    for time in (start_time + MINUTE..=end_time).step_by(MINUTE as usize) {
+    let closes = sessions
+        .iter()
+        .flat_map(|session| (session.start + MINUTE..=session.end).step_by(MINUTE as usize));
+    for time in closes {
         let candle = candles.next_if(|candle| candle.time == time - MINUTE);
         let mut frame = events.remove(&time).unwrap_or_default();
         if let Some(candle) = candle {
@@ -744,16 +808,14 @@ fn frames(
             );
         }
         if let Some(balance) = frame.balance {
-            (cash_paise, shares) = balance;
+            (cash_paise, reserved_paise, shares) = balance;
         }
-        // Market buy reservations exist only between the shared boundary's close decision
-        // and the processing of its opening quote. No reservation survives a complete frame.
         frames.push(ReplayFrame {
             time,
             candle,
             events: frame.events,
             cash_paise,
-            spendable_cash_paise: cash_paise,
+            spendable_cash_paise: cash_paise - reserved_paise,
             shares,
             equity_paise: cash_paise + last_close * shares,
         });

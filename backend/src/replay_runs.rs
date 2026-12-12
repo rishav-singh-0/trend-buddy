@@ -1,5 +1,6 @@
 use std::convert::Infallible;
 use std::io::{self, Write};
+use std::ops::Range;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use futures_util::{Stream, StreamExt, stream};
 use nautilus_model::identifiers::{InstrumentId, Symbol, Venue};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{FromRow, PgConnection, PgPool};
+use sqlx::{FromRow, PgConnection, PgPool, types::Json as SqlJson};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
@@ -23,7 +24,7 @@ use crate::auth::SessionLease;
 use crate::market_data::{self, StoredCandle};
 use crate::replay_engine::{
     CHARGES_PAISE, INITIAL_CASH_PAISE, ReplayCandle, ReplayConfig, ReplayFrame, SLIPPAGE_PAISE,
-    run_replay, validate_input,
+    run_replay, run_scheduled_replay, validate_schedule,
 };
 
 use crate::snapshot_import::{self, ApiError, api_error};
@@ -31,7 +32,7 @@ use crate::snapshot_import::{self, ApiError, api_error};
 pub(crate) const STRATEGY: &str = "infosys-sma-cross-v1";
 // Bump when the runner, execution dependencies, or input decoding change replay behavior.
 const ENGINE_VERSION: i16 = 1;
-const LEGACY_ENGINE_VERSION: i16 = 1;
+const SCHEDULED_ENGINE_VERSION: i16 = 2;
 const WRITER_LOCK: i64 = 741692584;
 const INDIA_OFFSET: FixedOffset = FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap();
 const WORKER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -74,6 +75,9 @@ struct Run {
     cursor: i16,
     engine_version: Option<i16>,
     candle_fingerprint: Option<Vec<u8>>,
+    calendar_id: Option<String>,
+    session_windows: Option<SqlJson<Vec<Range<i64>>>>,
+    observed_count: Option<i16>,
     revision: Option<String>,
     symbol: Option<String>,
     venue: Option<String>,
@@ -101,6 +105,11 @@ struct RunSummary {
     adjustment_policy: Option<String>,
     series_id: i64,
     session_date: NaiveDate,
+    end_session_date: NaiveDate,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    calendar_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observed_count: Option<i16>,
     start_time: DateTime<Utc>,
     end_time: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -138,7 +147,12 @@ impl Run {
         if self.cursor == self.total_steps {
             return None;
         }
-        if self.engine_version.unwrap_or(LEGACY_ENGINE_VERSION) != ENGINE_VERSION
+        let expected_engine = if self.session_windows.is_some() {
+            SCHEDULED_ENGINE_VERSION
+        } else {
+            ENGINE_VERSION
+        };
+        if self.engine_version.unwrap_or(ENGINE_VERSION) != expected_engine
             || self.strategy != STRATEGY
             || u64::try_from(self.initial_cash_paise) != Ok(INITIAL_CASH_PAISE)
             || u64::try_from(self.charge_paise) != Ok(CHARGES_PAISE)
@@ -178,6 +192,9 @@ impl Run {
             adjustment_policy: self.adjustment_policy.clone(),
             series_id: self.series_id,
             session_date: self.start_time.with_timezone(&INDIA_OFFSET).date_naive(),
+            end_session_date: self.end_time.with_timezone(&INDIA_OFFSET).date_naive(),
+            calendar_id: self.calendar_id.clone(),
+            observed_count: self.observed_count,
             start_time: self.start_time,
             end_time: self.end_time,
             resume_issue: issue.map(ResumeIssue::message),
@@ -255,7 +272,7 @@ impl ResumeIssue {
                 "Use a compatible replay engine for this saved candle series and date range."
             }
             Self::ChangedCandles => {
-                "The saved candle inputs changed within this replay's bounds. Restore the original inputs to resume."
+                "The saved candles or trading calendar changed within this replay's bounds. Restore the original inputs to resume."
             }
             Self::ChangedPrefix => {
                 "The saved inputs or replay engine produce different results from the committed progress. Restore the original inputs and a compatible engine to resume."
@@ -277,6 +294,7 @@ struct StartReplay {
 struct Selection {
     symbol: String,
     session_date: String,
+    end_session_date: Option<String>,
     revision: String,
 }
 
@@ -287,6 +305,8 @@ struct ReplayInput {
     symbol: String,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
+    calendar_id: Option<String>,
+    windows: Vec<Range<i64>>,
 }
 
 async fn resolve_input(
@@ -306,10 +326,18 @@ async fn resolve_input(
             symbol: "INFY".into(),
             start,
             end,
+            calendar_id: None,
+            windows: vec![start.timestamp()..end.timestamp()],
         });
     };
 
     let date = snapshot_import::parse_session_date(&selection.session_date)?;
+    let end_date = selection
+        .end_session_date
+        .as_deref()
+        .map(snapshot_import::parse_session_date)
+        .transpose()?
+        .unwrap_or(date);
     let (stored, session) = snapshot_import::resolve(connection, &selection.revision, Some(date))
         .await
         .map_err(|error| {
@@ -328,24 +356,68 @@ async fn resolve_input(
             "Choose the symbol shown for this snapshot revision in Market Data",
         ));
     }
-    let regular = snapshot_import::Session::regular(date);
-    if session.starts_at != regular.starts_at
-        || session.ends_at != regular.ends_at
-        || stored.metadata.currency != "INR"
-        || equity_id(&stored.metadata.symbol).is_err()
-    {
+    if stored.metadata.currency != "INR" || equity_id(&stored.metadata.symbol).is_err() {
         return Err(api_error(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "Choose a snapshot with one full regular NSE equity session priced in INR",
+            "Choose an NSE equity snapshot priced in INR",
         ));
     }
+    let invalid_range = || {
+        api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Choose an ordered range from one verified revision with both dates on trading sessions",
+        )
+    };
+    let (end, calendar_id, windows) = if end_date == date {
+        let regular = snapshot_import::Session::regular(date);
+        if session.starts_at != regular.starts_at || session.ends_at != regular.ends_at {
+            return Err(api_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Choose a snapshot with a full regular NSE equity session priced in INR",
+            ));
+        }
+        (
+            session.ends_at,
+            None,
+            vec![session.starts_at.timestamp()..session.ends_at.timestamp()],
+        )
+    } else {
+        let coverage = stored.range.ok_or_else(invalid_range)?;
+        let days: Vec<_> = coverage
+            .days
+            .iter()
+            .filter(|day| day.session_date >= date && day.session_date <= end_date)
+            .collect();
+        let mut dates = date.iter_days().take_while(|day| *day <= end_date);
+        if days
+            .iter()
+            .any(|day| Some(day.session_date) != dates.next())
+            || dates.next().is_some()
+        {
+            return Err(invalid_range());
+        }
+        let end = days
+            .last()
+            .and_then(|day| day.ends_at)
+            .ok_or_else(invalid_range)?;
+        if end > stored.ends_at || session.starts_at < stored.starts_at {
+            return Err(invalid_range());
+        }
+        let windows = days
+            .into_iter()
+            .filter_map(|day| Some(day.starts_at?.timestamp()..day.ends_at?.timestamp()))
+            .collect();
+        (end, Some(coverage.calendar_id), windows)
+    };
     Ok(ReplayInput {
         revision_id: stored.revision_id,
         series_id: stored.series_id,
         price_scale: stored.metadata.price_scale,
         symbol: stored.metadata.symbol,
         start: session.starts_at,
-        end: session.ends_at,
+        end,
+        calendar_id,
+        windows,
     })
 }
 
@@ -433,12 +505,18 @@ async fn create(
         }
     }
     let input = resolve_input(&mut transaction, selection).await?;
-    let total_steps =
-        i16::try_from((input.end - input.start).num_minutes()).map_err(internal_error)?;
+    let total_steps = i16::try_from(
+        input
+            .windows
+            .iter()
+            .map(|window| (window.end - window.start) / 60)
+            .sum::<i64>(),
+    )
+    .map_err(internal_error)?;
     config.validate(total_steps as usize).map_err(|_| {
         api_error(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "Lookbacks must satisfy 0 < fast < slow <= the session length in minutes",
+            "Lookbacks must satisfy 0 < fast < slow <= the replay length in minutes",
         )
     })?;
 
@@ -449,6 +527,11 @@ async fn create(
             || input.series_id != run.series_id
             || input.start != run.start_time
             || input.end != run.end_time
+            || input.calendar_id != run.calendar_id
+            || run
+                .session_windows
+                .as_ref()
+                .is_some_and(|windows| windows.0 != input.windows)
         {
             return Err(active_mismatch());
         }
@@ -469,7 +552,7 @@ async fn create(
             } else {
                 api_error(
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    "This revision has no candles in the selected session. Choose another session or revision",
+                    "This revision has no candles in the selected range. Choose another range or revision",
                 )
             });
         }
@@ -479,16 +562,14 @@ async fn create(
             input.price_scale,
             input.start,
             input.end,
+            input
+                .calendar_id
+                .as_deref()
+                .map(|calendar| (calendar, input.windows.as_slice())),
         );
+        let observed_count = i16::try_from(rows.len()).map_err(internal_error)?;
         replay_candles(rows, input.price_scale)
-            .and_then(|candles| {
-                validate_input(
-                    &candles,
-                    input.start.timestamp(),
-                    input.end.timestamp(),
-                    config,
-                )
-            })
+            .and_then(|candles| validate_schedule(&candles, &input.windows, config))
             .map_err(|error| {
                 api_error(
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -499,8 +580,8 @@ async fn create(
             "INSERT INTO replay_runs (
                 snapshot_revision_id, series_id, start_time, end_time, strategy,
                 fast_period, slow_period, initial_cash_paise, charge_paise, slippage_paise, total_steps,
-                engine_version, candle_fingerprint
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                engine_version, candle_fingerprint, calendar_id, session_windows, observed_count
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
              RETURNING id",
         )
         .bind(input.revision_id)
@@ -514,8 +595,11 @@ async fn create(
         .bind(i64::try_from(CHARGES_PAISE).map_err(internal_error)?)
         .bind(i64::try_from(SLIPPAGE_PAISE).map_err(internal_error)?)
         .bind(total_steps)
-        .bind(ENGINE_VERSION)
+        .bind(if input.calendar_id.is_some() { SCHEDULED_ENGINE_VERSION } else { ENGINE_VERSION })
         .bind(fingerprint.as_slice())
+        .bind(input.calendar_id.as_deref())
+        .bind(input.calendar_id.as_ref().map(|_| SqlJson(&input.windows)))
+        .bind(input.calendar_id.as_ref().map(|_| observed_count))
         .fetch_one(&mut *transaction)
         .await
         .map_err(database_error)?
@@ -875,9 +959,25 @@ async fn verify_candles(
     if rows.is_empty() {
         return Ok(Err(ResumeIssue::UnavailableCandles));
     }
-    let fingerprint = candle_fingerprint(&rows, symbol, price_scale, run.start_time, run.end_time);
-    if let Some(saved) = run.candle_fingerprint.as_deref()
-        && saved != fingerprint
+    let fingerprint = candle_fingerprint(
+        &rows,
+        symbol,
+        price_scale,
+        run.start_time,
+        run.end_time,
+        run.calendar_id.as_deref().zip(
+            run.session_windows
+                .as_ref()
+                .map(|windows| windows.0.as_slice()),
+        ),
+    );
+    if run
+        .candle_fingerprint
+        .as_deref()
+        .is_some_and(|saved| saved != fingerprint)
+        || run
+            .observed_count
+            .is_some_and(|count| count as usize != rows.len())
     {
         return Ok(Err(ResumeIssue::ChangedCandles));
     }
@@ -890,9 +990,21 @@ fn candle_fingerprint(
     price_scale: i16,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
+    schedule: Option<(&str, &[Range<i64>])>,
 ) -> [u8; 32] {
     let mut hash = Sha256::new();
-    hash.update(b"trend-buddy/replay-candles/v1\0");
+    if let Some((calendar, windows)) = schedule {
+        hash.update(b"trend-buddy/replay-candles/v2\0");
+        hash.update((calendar.len() as u64).to_be_bytes());
+        hash.update(calendar.as_bytes());
+        hash.update((windows.len() as u64).to_be_bytes());
+        for window in windows {
+            hash.update(window.start.to_be_bytes());
+            hash.update(window.end.to_be_bytes());
+        }
+    } else {
+        hash.update(b"trend-buddy/replay-candles/v1\0");
+    }
     hash.update((symbol.len() as u64).to_be_bytes());
     hash.update(symbol.as_bytes());
     hash.update(price_scale.to_be_bytes());
@@ -923,13 +1035,18 @@ fn compute_frames(run: &Run, rows: Vec<StoredCandle>) -> anyhow::Result<Vec<Repl
         .symbol
         .as_deref()
         .context("Saved candle symbol unavailable")?;
-    let frames = run_replay(
-        equity_id(symbol)?,
-        &candles,
-        run.start_time.timestamp(),
-        run.end_time.timestamp(),
-        run.config(),
-    )?;
+    let instrument = equity_id(symbol)?;
+    let frames = if let Some(windows) = &run.session_windows {
+        run_scheduled_replay(instrument, &candles, &windows.0, run.config())?
+    } else {
+        run_replay(
+            instrument,
+            &candles,
+            run.start_time.timestamp(),
+            run.end_time.timestamp(),
+            run.config(),
+        )?
+    };
     ensure!(
         frames.len() == usize::try_from(run.total_steps)?,
         "Replay frame count mismatch"
