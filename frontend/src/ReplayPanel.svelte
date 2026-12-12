@@ -60,7 +60,11 @@
   const setupPath = '/backtests/setup'
   const draftRevision = params.get('revision')
   const draftDate = params.get('sessionDate')
+  const draftEndDate = params.get('endSessionDate') ?? undefined
   const draftSymbol = params.get('symbol')
+  const parsedProfileId = Number(params.get('costProfileId'))
+  const draftProfileId = params.has('costProfileId') && Number.isSafeInteger(parsedProfileId) && parsedProfileId >= 0
+    ? parsedProfileId : undefined
   const hasDraftSelection = draftRevision !== null || draftDate !== null || draftSymbol !== null
 
   function replayPath(id: number, from?: number) {
@@ -179,7 +183,12 @@
   )
   let catalog = $state.raw<SnapshotCatalogEntry[]>([])
   let catalogFailure = $state('')
-  let additional = $state.raw<StockSelection[]>([])
+  let additional = $state.raw<StockSelection[]>(params.getAll('stock').flatMap((entry) => {
+    const split = entry.lastIndexOf(':')
+    const symbol = entry.slice(0, split)
+    const revision = entry.slice(split + 1)
+    return split > 0 && /^[0-9a-f]{64}$/i.test(revision) ? [{ symbol, revision }] : []
+  }).filter(({ symbol }, index, stocks) => stocks.findIndex((stock) => stock.symbol === symbol) === index))
   let nextRevision = $state('')
   let additionalCoverage = $state.raw<{ stock: StockSelection; observedCount?: number; error?: string }[]>([])
   let poolReady = $derived(additional.length === additionalCoverage.length
@@ -203,19 +212,35 @@
     }
   }
 
-  async function checkStock(
-    signal: AbortSignal, stock: StockSelection, sessions: Snapshot[], calendarId?: string,
-  ) {
+  function selectedWindows(snapshot: Snapshot, firstDate: string, lastDate: string) {
+    return snapshot.range?.days.filter(({ sessionDate, startsAt }) =>
+      startsAt !== null && sessionDate >= firstDate && sessionDate <= lastDate)
+      ?? [{
+        sessionDate: snapshot.sessionDate,
+        startsAt: `${snapshot.sessionDate}T03:45:00Z`,
+        endsAt: `${snapshot.sessionDate}T10:00:00Z`,
+      }]
+  }
+
+  async function checkStock(signal: AbortSignal, stock: StockSelection, sessions: Snapshot[]) {
     try {
       const states = await Promise.all(sessions.map(({ sessionDate }) => loadSnapshot(signal, stock.revision, sessionDate)))
+      const firstDate = sessions[0].sessionDate
+      const lastDate = sessions[sessions.length - 1].sessionDate
+      const expectedWindows = selectedWindows(sessions[0], firstDate, lastDate)
+      const mismatch = { stock, error: 'Choose a revision with the same selected NSE session windows.' }
       let observedCount = 0
       for (const [index, state] of states.entries()) {
         if (state.kind === 'signed-out') onSignedOut?.()
         if (state.kind !== 'ready') return { stock, error: 'Choose a revision covering the selected sessions.' }
         const snapshot = state.snapshot
         if (snapshot.symbol !== stock.symbol || snapshot.currency !== 'INR'
-          || snapshot.range?.calendarId !== calendarId || snapshot.expectedCount !== sessions[index].expectedCount) {
-          return { stock, error: 'Choose a revision with the same NSE trading calendar.' }
+          || snapshot.expectedCount !== sessions[index].expectedCount) return mismatch
+        if (index === 0) {
+          const windows = selectedWindows(snapshot, firstDate, lastDate)
+          if (windows.length !== expectedWindows.length || windows.some(({ sessionDate, startsAt, endsAt }, i) =>
+            sessionDate !== expectedWindows[i].sessionDate || startsAt !== expectedWindows[i].startsAt
+            || endsAt !== expectedWindows[i].endsAt)) return mismatch
         }
         observedCount += snapshot.observedCount
       }
@@ -232,7 +257,7 @@
     additionalCoverage = []
     if (!primary || !sessions.length || !stocks.length) return
     const controller = new AbortController()
-    void Promise.all(stocks.map((stock) => checkStock(controller.signal, stock, sessions, primary.range?.calendarId)))
+    void Promise.all(stocks.map((stock) => checkStock(controller.signal, stock, sessions)))
       .then((checked) => { if (!controller.signal.aborted) additionalCoverage = checked })
     return () => controller.abort()
   })
@@ -245,14 +270,14 @@
   }
 
   let setupSelection = $derived.by(() => {
-    if (hasDraftSelection) return { revision: draftRevision, sessionDate: draftDate, symbol: draftSymbol }
-    if (exactRun) return replay && { revision: replay.revision, sessionDate: replay.sessionDate, symbol: replay.symbol }
+    if (hasDraftSelection) return { revision: draftRevision, sessionDate: draftDate, endSessionDate: draftEndDate, symbol: draftSymbol }
+    if (exactRun) return replay && { revision: replay.revision, sessionDate: replay.sessionDate, endSessionDate: replay.endSessionDate, symbol: replay.symbol }
     return example
   })
   let setupCash = $derived(inr(replay?.initialCashPaise ?? 1_000_000))
   const profilesEndpoint = '/api/replays/cost-profiles'
   let profiles = $state<CostProfile[]>([])
-  let profileId = $state(0)
+  let profileId = $state(draftProfileId ?? 0)
   let activeProfile = $derived(profiles.find(({ id }) => id === profileId)
     ?? (replay?.costProfile?.id === profileId ? replay.costProfile : undefined))
   let profileName = $state('')
@@ -261,23 +286,35 @@
   let profileIssue = $state('')
   let savingProfile = $state(false)
   let profileRequest: AbortController | undefined
-  let setupCharge = $derived(inr(activeProfile?.chargePaise ?? 0))
-  let setupSlippage = $derived(inr(activeProfile?.slippagePaise ?? 0))
+  let profileReady = $derived(profileId === 0 || Boolean(activeProfile))
+  let setupCostLabel = $derived(profileReady ? costProfileLabel(activeProfile) : `Unavailable profile (#${profileId})`)
+  let setupCharge = $derived(inr(profileId === 0 ? 0 : activeProfile?.chargePaise))
+  let setupSlippage = $derived(inr(profileId === 0 ? 0 : activeProfile?.slippagePaise))
 
   function setupDraft() {
     const draft = new URLSearchParams({
       fast: fastPeriod?.toString() ?? '',
       slow: slowPeriod?.toString() ?? '',
+      costProfileId: String(profileId),
     })
     if (exactRun) draft.set('run', String(requestedId))
     return draft
   }
 
   let coveragePath = $derived.by(() => {
-    const search = setupDraft()
-    search.set('return', 'backtest-setup')
-    if (setupSelection?.revision) search.set('revision', setupSelection.revision)
-    if (setupSelection?.sessionDate) search.set('sessionDate', setupSelection.sessionDate)
+    const draft = setupDraft()
+    const revision = setupSelection?.revision
+    const start = firstSession || setupSelection?.sessionDate
+    const end = lastSession || setupSelection?.endSessionDate
+    const symbol = selectedSnapshot?.symbol ?? setupSelection?.symbol
+    if (revision) draft.set('revision', revision)
+    if (symbol) draft.set('symbol', symbol)
+    if (start) draft.set('sessionDate', start)
+    if (end && end !== start) draft.set('endSessionDate', end)
+    for (const stock of additional) draft.append('stock', `${stock.symbol}:${stock.revision}`)
+    const search = new URLSearchParams({ return: 'backtest-setup', setupDraft: draft.toString() })
+    if (revision) search.set('revision', revision)
+    if (start) search.set('sessionDate', start)
     return `/market-data?${search}`
   })
 
@@ -392,8 +429,10 @@
       slowPeriod = next.config.slowPeriod
       chartStock = next.stockPool?.[0].symbol ?? ''
       if (mode === 'setup') {
-        additional = hasDraftSelection ? [] : next.stockPool?.slice(1).map(({ symbol, revision }) => ({ symbol, revision })) ?? []
-        profileId = next.costProfile?.id ?? 0
+        if (!hasDraftSelection) {
+          additional = next.stockPool?.slice(1).map(({ symbol, revision }) => ({ symbol, revision })) ?? []
+        }
+        profileId = draftProfileId ?? next.costProfile?.id ?? 0
       }
     }
     const followProgress = follow || cursor === replay?.cursor
@@ -520,7 +559,7 @@
   }
 
   function start() {
-    if (!validPeriods || !selectedSnapshot || selectionIssue || !poolReady || savingProfile) return
+    if (!validPeriods || !selectedSnapshot || selectionIssue || !poolReady || !profileReady || savingProfile) return
     const { symbol, revision } = selectedSnapshot
     const dates = { sessionDate: firstSession, endSessionDate: lastSession }
     const inputs = additional.length
@@ -630,7 +669,7 @@
     })
   }
 
-  async function readCoverage(signal: AbortSignal, revision: string, sessionDate: string, symbol?: string | null) {
+  async function readCoverage(signal: AbortSignal, revision: string, sessionDate: string, endSessionDate?: string, symbol?: string | null) {
     try {
       const snapshot = await loadSnapshot(signal, revision, sessionDate)
       if (signal.aborted) return
@@ -646,6 +685,10 @@
       const selected = snapshot.snapshot
       const dates = selected.range?.days.filter((day) => day.startsAt).map((day) => day.sessionDate)
         ?? [selected.sessionDate]
+      if (endSessionDate && (endSessionDate < sessionDate || !dates.includes(endSessionDate))) {
+        coverage = { kind: 'unavailable', reason: 'Choose an ordered range with both dates in this revision.' }
+        return
+      }
       const sessions = await Promise.all(dates.map((date) => date === selected.sessionDate
         ? snapshot : loadSnapshot(signal, revision, date)))
       if (signal.aborted) return
@@ -660,7 +703,7 @@
       }
       sessionSnapshots = available
       firstSession = selected.sessionDate
-      lastSession = exactRun && !hasDraftSelection ? replay?.endSessionDate ?? firstSession : firstSession
+      lastSession = endSessionDate ?? firstSession
       coverage = snapshot
     } catch {
       if (!signal.aborted) coverage = { kind: 'error' }
@@ -669,14 +712,14 @@
 
   $effect(() => {
     if (mode !== 'setup' || !setupSelection) return
-    const { revision, sessionDate, symbol } = setupSelection
+    const { revision, sessionDate, endSessionDate, symbol } = setupSelection
     if (!revision || !sessionDate) {
       coverage = { kind: 'unavailable', reason: 'Choose a snapshot revision and session in Market Data.' }
       return
     }
     coverage = { kind: 'loading' }
     const controller = new AbortController()
-    void readCoverage(controller.signal, revision, sessionDate, symbol)
+    void readCoverage(controller.signal, revision, sessionDate, endSessionDate, symbol)
     return () => controller.abort()
   })
 
@@ -815,7 +858,7 @@
               <p class="muted" role="status">{coverage.kind === 'unavailable' ? coverage.reason : coverage.kind === 'loading' ? 'Checking candle coverage…' : 'Candle coverage is unavailable. Open Market Data to choose a snapshot.'}</p>
             {/if}
             <a class="button secondary" href={coveragePath}>Choose market data</a>
-            {#if examplePath && (setupSelection?.revision !== example?.revision || setupSelection?.sessionDate !== example?.sessionDate)}
+            {#if examplePath && (setupSelection?.revision !== example?.revision || firstSession !== example?.sessionDate || (lastSession || firstSession) !== (example?.endSessionDate ?? example?.sessionDate))}
               <a href={examplePath}>Use workspace example</a>
             {/if}
           </div>
@@ -831,6 +874,9 @@
             <label>Simulation cost profile
               <select bind:value={profileId} disabled={savingProfile || busy}>
                 <option value={0}>Zero simulated costs</option>
+                {#if !profileReady}
+                  <option value={profileId} disabled>{setupCostLabel}</option>
+                {/if}
                 {#if activeProfile && !profiles.some(({ id }) => id === activeProfile?.id)}
                   <option value={activeProfile.id}>{costProfileLabel(activeProfile)}</option>
                 {/if}
@@ -875,7 +921,7 @@
             <div><dt>{additional.length ? 'First stock series' : 'Candle series'}</dt><dd>{selectedSnapshot ? `${selectedSnapshot.interval} · ${selectedSnapshot.source} · ${selectedSnapshot.adjustmentPolicy}` : 'Unavailable'}</dd></div>
             <div><dt>{additional.length ? 'First stock revision' : 'Snapshot revision'}</dt><dd>{#if selectedSnapshot}<code title={selectedSnapshot.revision}>{selectedSnapshot.revision.slice(0, 12)}</code>{:else}Unavailable{/if}</dd></div>
             <div><dt>Starting cash</dt><dd>{setupCash}</dd></div>
-            <div><dt>Simulation cost profile</dt><dd>{costProfileLabel(activeProfile)}</dd></div>
+            <div><dt>Simulation cost profile</dt><dd>{setupCostLabel}</dd></div>
             <div><dt>Fixed charge per order</dt><dd>{setupCharge}</dd></div>
             <div><dt>Adverse slippage per share</dt><dd>{setupSlippage}</dd></div>
           </dl>
@@ -889,7 +935,7 @@
           {:else if busy}
             <p role="status">{pending === 'start' ? 'Starting replay…' : 'Loading saved settings…'}</p>
           {/if}
-          <button type="submit" form="backtest-settings" disabled={!validPeriods || !selectedSnapshot || Boolean(selectionIssue) || !poolReady || busy || savingProfile || (exactRun && !replay)}>Start backtest</button>
+          <button type="submit" form="backtest-settings" disabled={!validPeriods || !selectedSnapshot || Boolean(selectionIssue) || !poolReady || !profileReady || busy || savingProfile || (exactRun && !replay)}>Start backtest</button>
         </div>
       </section>
     </div>

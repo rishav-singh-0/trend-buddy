@@ -10,7 +10,7 @@
   import ReplayPanel from './ReplayPanel.svelte'
   import SnapshotImport from './SnapshotImport.svelte'
   import SnapshotCatalog from './SnapshotCatalog.svelte'
-  import { loadSnapshot, loadWorkspaceExample, workspaceExamplePath, replaySelectionIssue, marketDate, marketTime, type Snapshot, type SnapshotState, type WorkspaceExample } from './market-data'
+  import { loadSnapshot, loadWorkspaceExample, workspaceExamplePath, replaySelectionIssue, marketDate, marketDateRange, marketTime, type Snapshot, type SnapshotState, type WorkspaceExample } from './market-data'
 
   let state = $state<SnapshotState>({ kind: 'loading' })
   type Session = { mode: 'local' | 'github'; user: { login: string } | null }
@@ -44,10 +44,10 @@
     { href: '/market-data', label: 'Market Data', active: marketDataPage },
     { href: '/paper', label: 'Paper', active: paperPage },
   ]
-  const setupDraft = new URLSearchParams()
+  const setupDraft = new URLSearchParams(query.get('setupDraft') ?? '')
   for (const key of ['fast', 'slow', 'run']) {
     const value = query.get(key)
-    if (value !== null) setupDraft.set(key, value)
+    if (value !== null && !setupDraft.has(key)) setupDraft.set(key, value)
   }
   const setupReturn = query.get('return') === 'backtest-setup'
     ? `/backtests/setup${setupDraft.size ? `?${setupDraft}` : ''}`
@@ -153,6 +153,8 @@
     search.set('symbol', snapshot.symbol)
     search.set('sessionDate', snapshot.sessionDate)
     search.set('revision', snapshot.revision)
+    search.delete('endSessionDate')
+    search.delete('stock')
     return `/backtests/setup?${search}`
   }
 
@@ -186,9 +188,11 @@
 
   async function saveExample(event: SubmitEvent, snapshot: Snapshot) {
     event.preventDefault()
-    if (savingExample || replaySelectionIssue(snapshot)) return
-    const strategy = new FormData(event.currentTarget as HTMLFormElement).get('strategy')
+    if (savingExample || (!snapshot.range && replaySelectionIssue(snapshot))) return
+    const form = new FormData(event.currentTarget as HTMLFormElement)
+    const strategy = form.get('strategy')
     const { symbol, revision, sessionDate } = snapshot
+    const endSessionDate = form.get('endSessionDate') || undefined
     exampleError = ''
     exampleSaved = ''
     savingExample = true
@@ -198,7 +202,7 @@
       const response = await fetch(workspaceExamplePath, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ strategy, symbol, revision, sessionDate }),
+        body: JSON.stringify({ strategy, symbol, revision, sessionDate, endSessionDate }),
         signal,
       })
       if (response.status === 401) {
@@ -209,7 +213,7 @@
       if (signal.aborted) return
       if (!response.ok) throw new Error(result.error)
       example = result
-      exampleSaved = `${symbol} · ${marketDate(sessionDate)} is now the workspace example.`
+      exampleSaved = `${symbol} · ${marketDateRange(result.sessionDate, result.endSessionDate)} is now the workspace example.`
     } catch (error) {
       if (!signal.aborted) exampleError = error instanceof Error ? error.message : 'The example could not be saved.'
     } finally {
@@ -330,9 +334,7 @@
         <summary>Open a snapshot by revision</summary>
         <form action="/market-data">
           {#if setupReturn}<input type="hidden" name="return" value="backtest-setup" />{/if}
-          {#each Array.from(setupDraft) as [name, value] (name)}
-            <input type="hidden" {name} {value} />
-          {/each}
+          {#if setupDraft.size}<input type="hidden" name="setupDraft" value={setupDraft.toString()} />{/if}
           <label>Snapshot revision <input name="revision" required pattern="[0-9a-fA-F]{64}" value={activeRevision ?? ''} /></label>
           <label>Market session <input name="sessionDate" type="date" value={activeSessionDate ?? ''} /></label>
           <button type="submit" class="secondary">Open snapshot</button>
@@ -411,20 +413,35 @@
               <p class:warning={missing > 0}>{quantity.format(missing)} missing candles</p>
             {/if}
           </div>
-          {#if !replaySelectionIssue(snapshot)}
-            {#if example?.symbol === snapshot.symbol && example.revision === snapshot.revision && example.sessionDate === snapshot.sessionDate}
-              <p class="coverage" role="status">{exampleSaved || 'This session is the workspace example.'}</p>
-            {:else}
+          {#if snapshot.range || !replaySelectionIssue(snapshot)}
+            {@const matchingStart = example?.symbol === snapshot.symbol && example.revision === snapshot.revision && example.sessionDate === snapshot.sessionDate}
+            {#if snapshot.range || !matchingStart}
               <form class="coverage example-confirmation" onsubmit={(event) => saveExample(event, snapshot)}>
                 <label>Strategy version
                   <select name="strategy">
                     <option value="infosys-sma-cross-v1">Moving-average crossover · infosys-sma-cross-v1</option>
                   </select>
                 </label>
+                {#if snapshot.range}
+                  <p>First session · {marketDate(snapshot.sessionDate)}</p>
+                  {#key `${snapshot.revision}:${snapshot.sessionDate}`}
+                    <label>Last session
+                      <select name="endSessionDate" value={matchingStart ? example?.endSessionDate ?? '' : ''}>
+                        <option value="">{marketDate(snapshot.sessionDate)}</option>
+                        {#each snapshot.range.days.filter((day) => day.startsAt && day.sessionDate > snapshot.sessionDate) as day (day.sessionDate)}
+                          <option value={day.sessionDate}>{marketDate(day.sessionDate)}</option>
+                        {/each}
+                      </select>
+                    </label>
+                  {/key}
+                {/if}
                 <button type="submit" disabled={savingExample}>
                   {savingExample ? 'Saving example…' : 'Save as workspace example'}
                 </button>
               </form>
+            {/if}
+            {#if exampleSaved || (matchingStart && !snapshot.range)}
+              <p class="coverage" role="status">{exampleSaved || 'This session is the workspace example.'}</p>
             {/if}
             {#if exampleError}<p class="coverage warning" role="alert">{exampleError}</p>{/if}
           {/if}

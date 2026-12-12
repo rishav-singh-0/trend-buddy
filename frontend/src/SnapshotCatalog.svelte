@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { marketDate, type SnapshotCatalogEntry, type WorkspaceExample } from './market-data'
+  import { marketDate, marketDateRange, type SnapshotCatalogEntry, type WorkspaceExample } from './market-data'
 
   let { example, importedRevision, onOpen, onSignedOut }: {
     example?: WorkspaceExample
@@ -65,7 +65,7 @@
 <section class="panel notice" id="workspace-example" aria-labelledby="snapshot-catalog-title">
   <h2 id="snapshot-catalog-title">Workspace example</h2>
   {#if example}
-    <p>Preferred selection · {example.symbol} · {marketDate(example.sessionDate)} · {example.strategy}</p>
+    <p>Preferred selection · {example.symbol} · {marketDateRange(example.sessionDate, example.endSessionDate)} · {example.strategy}</p>
   {/if}
   {#if failed}
     <p role="alert">The snapshot catalog could not load.</p>
@@ -97,7 +97,7 @@
         </label>
       {/if}
       {#if selected}
-        <label>Session date
+        <label>Session to review
           {#if selected.sessionDates}
             <select required bind:value={date}>
               {#each selected.sessionDates as sessionDate (sessionDate)}
