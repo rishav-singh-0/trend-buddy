@@ -4,7 +4,7 @@ This spec describes how to build and host private historical replay and live pap
 
 ## Current implementation
 
-- The local Svelte app reads one pinned Infosys revision through Axum and charts the one-minute candles from 31 December 2025 with source and coverage. The approved layouts are available as static HTML previews. [Design board](../designs/index.html#approved)
+- The local Svelte app reads one pinned Infosys revision through Axum and charts the one-minute candles from 31 December 2025 with source and coverage. The Svelte workspace uses the approved layouts. [Screen inventory](DESIGN.md#screen-inventory)
 - Local Compose runs PostgreSQL 17 with TimescaleDB Community Edition. The retained migration defines the candle-series catalog, snapshot revisions and historical candles, and the live candle hypertable. App startup applies the migration to fresh databases and retains existing revision IDs. [Candle migration](../backend/migrations/0001_candle_storage.sql)
 - The local NSE sample loader reads cached one-minute candles and instrument metadata. It writes snapshot revisions directly to PostgreSQL and reuses identical revisions on reruns. [Local NSE candle sample](../README.md#local-nse-candle-sample)
 - The private workspace supports GitHub sign-in with one configured numeric account ID. Local Compose can run on loopback without GitHub configuration for development. Session expiry or logout also ends authenticated streams.

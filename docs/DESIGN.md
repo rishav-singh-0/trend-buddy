@@ -1,6 +1,6 @@
 # Trend Buddy design
 
-Open any of the 13 approved screens, or start with the Infosys example, backtest setup, or paper workflow. The previews simulate sign-in, imports, backtests, and paper actions. Presets last for the browser session. [Design board](../designs/index.html#approved)
+Open the workspace from the [local app](../README.md#local-app). The screen inventory links to the Svelte views.
 
 The approved screens cover the replay and paper workflows in the [product specification](SPEC.md#end-product-scope). The [technical specification](TECHNICAL-SPEC.md#implementation-layers) describes how those workflows are integrated and verified.
 
@@ -17,19 +17,19 @@ Open Dashboard to see issues and recent work. In Strategies, open a strategy to 
 
 | Screen | Approved layout and primary content | States to cover |
 | --- | --- | --- |
-| [Sign-in](../designs/final/sign-in.html) | GitHub sign-in for the private workspace. | Signed out, signing in, access denied |
-| [Dashboard](../designs/final/dashboard.html) | Put navigation on the left and a compact summary above the chart. Put issues and actions to the right of the wide chart, with recent work below. Label backtest results and paper status. | First visit, returning with or without issues, loading, status unavailable |
-| [Strategies](../designs/strategies/index.html) | Responsive cards under **My strategies** and a separate **Built-in examples** section. Show version, key parameters, paper run status, and relevant preset and backtest actions. The preview includes five examples and three sample custom presets. | Examples only, registered strategies, missing build, loading, load error |
-| [Strategy detail](../designs/strategies/a-configuration-first.html) | Group the compiled version, preset controls, and **Configure backtest**. Keep rules, required inputs, paper status, and run history visible. | Missing version, invalid preset, preset saved, active paper run |
-| [Backtest history](../designs/final/backtests.html) | Show version, stock pool, dates, status, and net result. Opening a result is the primary action. Start and compare are secondary. | Empty, populated, loading, load error |
-| [Market Data](../designs/final/market-data.html) | Show instrument, source, revision, interval, range, expected and missing candles, and gap details. | Empty, validating, invalid data, duplicate revision, saved |
-| [Backtest setup](../designs/backtest-setup/a.html) | Put the settings that will apply beside editable inputs for strategy, data, cash, allocation, charges, and slippage. | Defaults, prefilled rerun, invalid or missing input, starting, start error |
-| [Replay inspector](../designs/final/replay.html) | Keep the compact event record beside the chart. Link decisions to orders and fills, and show account and performance details. | Loading, unavailable or empty chart, running, reconnecting, paused, hold, skipped, unfilled, end of sample, saved result |
-| [Backtest comparison](../designs/backtest-comparison/a.html) | In one table, show settings and revisions before trades, charges, net P&L, and drawdown. Link to the underlying runs. | Two saved runs, differing dates or capital, loading, load error |
-| [Paper account](../designs/paper-account/a.html) | Put feed status and shared balances above active runs and retained positions. Lead with the run that needs attention. Keep **Pause all** secondary. | Feed unavailable, empty, healthy, stale, reconnecting, partial pause |
-| [Paper start review](../designs/paper-start/a.html) | Use one compact panel for the strategy, feed status, settings, stock pool, allocation, and fill assumptions. | Ready, unavailable feed, existing run, starting, start error |
-| [Paper run detail](../designs/paper-run/a.html) | Put status and balances above orders, fills, positions, and the settings used for the run. Lead with pause or resume when available. | Running, paused, reconciling, closing, soft-closed with shares, flat, stale data |
-| [Close review](../designs/close-review/a.html) | Keep close type, affected orders, reserved cash, and shares together. Confirm the selected close and show its progress. | Ready, changed quantities, pending cancellation, partial square-off, complete |
+| [Sign-in](../frontend/src/App.svelte) | GitHub sign-in for the private workspace. | Signed out, signing in, access denied |
+| [Dashboard](../frontend/src/Dashboard.svelte) | Put navigation on the left and a compact summary above the chart. Put issues and actions to the right of the wide chart, with recent work below. Label backtest results and paper status. | First visit, returning with or without issues, loading, status unavailable |
+| [Strategies](../frontend/src/Strategies.svelte) | Responsive cards under **My strategies** and a separate **Built-in examples** section. Show version, key parameters, paper run status, and relevant preset and backtest actions. | Examples only, registered strategies, missing build, loading, load error |
+| [Strategy detail](../frontend/src/Strategies.svelte) | Group the compiled version, preset controls, and **Configure backtest**. Keep rules, required inputs, paper status, and run history visible. | Missing version, invalid preset, preset saved, active paper run |
+| [Backtest history](../frontend/src/BacktestHistory.svelte) | Show version, stock pool, dates, status, and net result. Opening a result is the primary action. Start and compare are secondary. | Empty, populated, loading, load error |
+| [Market Data](../frontend/src/App.svelte) | Show instrument, source, revision, interval, range, expected and missing candles, and gap details. | Empty, validating, invalid data, duplicate revision, saved |
+| [Backtest setup](../frontend/src/ReplayPanel.svelte) | Put the settings that will apply beside editable inputs for strategy, data, cash, allocation, charges, and slippage. | Defaults, prefilled rerun, invalid or missing input, starting, start error |
+| [Replay inspector](../frontend/src/ReplayPanel.svelte) | Keep the compact event record beside the chart. Link decisions to orders and fills, and show account and performance details. | Loading, unavailable or empty chart, running, reconnecting, paused, hold, skipped, unfilled, end of sample, saved result |
+| [Backtest comparison](../frontend/src/ReplayComparison.svelte) | In one table, show settings and revisions before trades, charges, net P&L, and drawdown. Link to the underlying runs. | Two saved runs, differing dates or capital, loading, load error |
+| [Paper account](../frontend/src/PaperPanel.svelte) | Put feed status and shared balances above active runs and retained positions. Lead with the run that needs attention. Keep **Pause all** secondary. | Feed unavailable, empty, healthy, stale, reconnecting, partial pause |
+| [Paper start review](../frontend/src/PaperPanel.svelte) | Use one compact panel for the strategy, feed status, settings, stock pool, allocation, and fill assumptions. | Ready, unavailable feed, existing run, starting, start error |
+| [Paper run detail](../frontend/src/PaperPanel.svelte) | Put status and balances above orders, fills, positions, and the settings used for the run. Lead with pause or resume when available. | Running, paused, reconciling, closing, soft-closed with shares, flat, stale data |
+| [Close review](../frontend/src/PaperPanel.svelte) | Keep close type, affected orders, reserved cash, and shares together. Confirm the selected close and show its progress. | Ready, changed quantities, pending cancellation, partial square-off, complete |
 
 ## Replay inspector
 
@@ -37,11 +37,11 @@ On desktop, put the compact decision record on the left and give the chart most 
 
 Align event markers to the chart's time axis and give each an accessible name and time. Selecting an event updates both the marker and the decision record. The keyboard-accessible picker reaches events outside the visible chart. The inspector opens strategy and execution events only.
 
-Use TradingView Lightweight Charts with a white plot and quiet grid lines. Keep the required attribution and link in chart credits outside the plot. Show loading, unavailable, and no-price messages in the chart area and label partial candles. Distinguish the end of the illustrative sample from a saved result.
+Use TradingView Lightweight Charts with a white plot and quiet grid lines. Keep the required attribution and link in chart credits outside the plot. Show loading, unavailable, and no-price messages in the chart area and label partial candles.
 
 ## Visual system
 
-Use the [CSS tokens](../designs/replay-tokens.css). Keep the workspace light and neutral with flat panels. Reserve shadows for floating controls.
+Use the [workspace CSS tokens](../frontend/src/app.css). Keep the workspace light and neutral with flat panels. Reserve shadows for floating controls.
 
 | Role | Value | Use |
 | --- | --- | --- |

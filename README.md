@@ -14,16 +14,6 @@
 
 Saved backtests pin snapshot revisions so live candle corrections preserve earlier run inputs. Axum launches the replay worker as a child process. The proposed NautilusTrader paper node shares one NSE feed connection across paper strategies, simulated execution, and live candles. Production hosting and the NSE feed provider remain open. [NautilusTrader integration proposal](docs/TECHNICAL-SPEC.md#nautilustrader-integration-proposal) · [Database decision](docs/adr/0004-local-timescaledb.md)
 
-## Approved design previews
-
-Run this from the repo root to serve the HTML prototypes.
-
-```sh
-python3 -m http.server 8765 --bind 127.0.0.1 --directory designs
-```
-
-Open the [design board](http://127.0.0.1:8765/index.html#approved).
-
 ## Local app
 
 Start the app and PostgreSQL 17 with TimescaleDB Community Edition from the repo root.
