@@ -18,6 +18,7 @@ export interface Snapshot {
   sessionDate: string
   range?: {
     calendarId: string
+    calendarSource?: string
     days: { sessionDate: string; startsAt: string | null; endsAt: string | null }[]
   }
   expectedCount: number

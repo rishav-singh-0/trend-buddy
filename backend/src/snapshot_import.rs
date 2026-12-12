@@ -38,6 +38,7 @@ pub struct Upload {
     instrument: Option<InstrumentDeclaration>,
     candles: Option<Vec<UploadCandle>>,
     sessions: Option<Vec<DailyUpload>>,
+    calendar: Option<CalendarDeclaration>,
 }
 
 #[derive(Deserialize)]
@@ -45,6 +46,27 @@ pub struct Upload {
 struct DailyUpload {
     session_date: String,
     candles: Vec<UploadCandle>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CalendarDeclaration {
+    source: String,
+    days: Vec<CalendarDayDeclaration>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CalendarDayDeclaration {
+    session_date: String,
+    kind: DayKind,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum DayKind {
+    Regular,
+    Closed,
 }
 
 #[derive(Deserialize)]
@@ -115,6 +137,14 @@ pub(crate) struct RangeDay {
 }
 
 impl RangeDay {
+    fn closed(date: NaiveDate) -> Self {
+        Self {
+            session_date: date,
+            starts_at: None,
+            ends_at: None,
+        }
+    }
+
     fn regular(session: &Session) -> Self {
         Self {
             session_date: session.date,
@@ -128,6 +158,8 @@ impl RangeDay {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RangeCoverage {
     pub(crate) calendar_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    calendar_source: Option<String>,
     pub(crate) days: Vec<RangeDay>,
 }
 
@@ -422,32 +454,35 @@ async fn publish_revision(
 
         if let Some(coverage) = &range {
             sqlx::query(
-                "INSERT INTO snapshot_ranges (snapshot_revision_id, series_id, calendar_id)
-                 VALUES ($1, $2, $3)",
+                "INSERT INTO snapshot_ranges (snapshot_revision_id, series_id, calendar_id, calendar_source)
+                 VALUES ($1, $2, $3, $4)",
             )
             .bind(revision_id)
             .bind(series_id)
             .bind(&coverage.calendar_id)
+            .bind(&coverage.calendar_source)
             .execute(&mut *transaction)
             .await
             .map_err(database_error)?;
 
-            let mut insert = QueryBuilder::<Postgres>::new(
-                "INSERT INTO snapshot_range_days
-                 (snapshot_revision_id, session_date, starts_at, ends_at) ",
-            );
-            insert.push_values(&coverage.days, |mut row, day| {
-                row.push_bind(revision_id)
-                    .push_bind(day.session_date)
-                    .push_bind(day.starts_at)
-                    .push_bind(day.ends_at);
-            });
-            insert
-                .build()
-                .persistent(false)
-                .execute(&mut *transaction)
-                .await
-                .map_err(database_error)?;
+            for days in coverage.days.chunks(1000) {
+                let mut insert = QueryBuilder::<Postgres>::new(
+                    "INSERT INTO snapshot_range_days
+                     (snapshot_revision_id, session_date, starts_at, ends_at) ",
+                );
+                insert.push_values(days, |mut row, day| {
+                    row.push_bind(revision_id)
+                        .push_bind(day.session_date)
+                        .push_bind(day.starts_at)
+                        .push_bind(day.ends_at);
+                });
+                insert
+                    .build()
+                    .persistent(false)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(database_error)?;
+            }
         }
 
         let mut insert = QueryBuilder::<Postgres>::new(
@@ -499,6 +534,7 @@ pub(crate) struct StoredSnapshot {
     pub(crate) starts_at: DateTime<Utc>,
     pub(crate) ends_at: DateTime<Utc>,
     calendar_id: Option<String>,
+    calendar_source: Option<String>,
     #[sqlx(skip)]
     pub(crate) range: Option<RangeCoverage>,
 }
@@ -631,7 +667,8 @@ pub(crate) async fn resolve(
     }
     let mut stored: StoredSnapshot = sqlx::query_as(
         "SELECT revision.id AS revision_id, series.id AS series_id, coverage.starts_at,
-                coverage.ends_at, ranges.calendar_id, instrument.symbol, instrument.currency, source.code AS source,
+                coverage.ends_at, ranges.calendar_id, ranges.calendar_source, instrument.symbol,
+                instrument.currency, source.code AS source,
                 series.adjustment_policy, series.price_scale
          FROM snapshot_revisions revision
          JOIN snapshot_series coverage ON coverage.snapshot_revision_id = revision.id
@@ -678,10 +715,16 @@ pub(crate) async fn resolve(
         let (Some(starts_at), Some(ends_at)) = (day.starts_at, day.ends_at) else {
             return Err(api_error(
                 StatusCode::NOT_FOUND,
-                format!("NSE was closed on {date}. Choose a regular session in this revision"),
+                format!(
+                    "The pinned calendar marks {date} as closed. Choose a regular session in this revision"
+                ),
             ));
         };
-        stored.range = Some(RangeCoverage { calendar_id, days });
+        stored.range = Some(RangeCoverage {
+            calendar_id,
+            calendar_source: stored.calendar_source.take(),
+            days,
+        });
         Session {
             date,
             starts_at,
@@ -736,8 +779,13 @@ fn validate_upload(
             "Provide a source and symbol using 1 to 128 bytes without surrounding whitespace or control characters",
         ));
     }
-    match (&upload.session_date, &upload.candles, &upload.sessions) {
-        (Some(date), Some(candles), None) => {
+    match (
+        &upload.session_date,
+        &upload.candles,
+        &upload.sessions,
+        &upload.calendar,
+    ) {
+        (Some(date), Some(candles), None, None) => {
             if candles.is_empty() {
                 return Err(invalid("Provide at least one candle row"));
             }
@@ -748,16 +796,18 @@ fn validate_upload(
             validate_row_count(candles.len())?;
             Ok((vec![(session, candles)], None))
         }
-        (None, None, Some(days)) => validate_range(days),
+        (None, None, Some(days), calendar) => validate_range(days, calendar.as_ref()),
+        (Some(_), Some(_), None, Some(_)) => Err(invalid("Use calendar with a sessions array")),
         _ => Err(invalid(
             "Provide sessionDate and candles for one session, or sessions for a range",
         )),
     }
 }
 
-fn validate_range(
-    days: &[DailyUpload],
-) -> Result<(Vec<DailyInput<'_>>, Option<RangeCoverage>), ApiError> {
+fn validate_range<'a>(
+    days: &'a [DailyUpload],
+    declaration: Option<&CalendarDeclaration>,
+) -> Result<(Vec<DailyInput<'a>>, Option<RangeCoverage>), ApiError> {
     if !(2..=5).contains(&days.len()) {
         return Err(invalid(
             "Provide two to five daily sessions for a range import",
@@ -766,17 +816,9 @@ fn validate_range(
     let mut inputs = Vec::with_capacity(days.len());
     for day in days {
         let date = upload_date(&day.session_date)?;
-        if date.year() != 2026
-            || date.month() != 11
-            || !(FIRST_VERIFIED_DAY..=LAST_VERIFIED_DAY).contains(&date.day())
-        {
+        if declaration.is_none() && !is_verified_date(date) {
             return Err(invalid(format!(
-                "NSE session {date} is unverified for range imports. Use verified dates from {RANGE_CALENDAR_MONTH}-23 through {RANGE_CALENDAR_MONTH}-30",
-            )));
-        }
-        if is_closed(date) {
-            return Err(invalid(format!(
-                "NSE was closed on {date}. Omit this date from sessions"
+                "NSE session {date} is unverified for range imports. Supply a source-backed calendar, or use verified dates from {RANGE_CALENDAR_MONTH}-23 through {RANGE_CALENDAR_MONTH}-30",
             )));
         }
         if inputs
@@ -790,37 +832,130 @@ fn validate_range(
         validate_row_count(day.candles.len())?;
         inputs.push((completed_session(date)?, day.candles.as_slice()));
     }
+
+    let first = inputs.first().expect("validated range length").0.date;
+    let last = inputs.last().expect("validated range length").0.date;
+    let schedule = match declaration {
+        Some(calendar) => declared_schedule(calendar, first, last)?,
+        None => first
+            .iter_days()
+            .take_while(|date| *date <= last)
+            .map(|date| {
+                let kind = if is_closed(date) {
+                    DayKind::Closed
+                } else {
+                    DayKind::Regular
+                };
+                (date, kind)
+            })
+            .collect(),
+    };
+    let mut included = inputs.iter().peekable();
+    let mut coverage = Vec::with_capacity(schedule.len());
+    for (date, kind) in schedule {
+        let has_session = included
+            .peek()
+            .is_some_and(|(session, _)| session.date == date);
+        let day = match (kind, has_session) {
+            (DayKind::Closed, false) => RangeDay::closed(date),
+            (DayKind::Closed, true) => {
+                return Err(invalid(format!(
+                    "The calendar marks {date} as closed. Omit this date from sessions"
+                )));
+            }
+            (DayKind::Regular, true) => {
+                let (session, _) = included.next().expect("session matches the schedule");
+                RangeDay::regular(session)
+            }
+            (DayKind::Regular, false) => {
+                return Err(invalid(format!(
+                    "Declare the regular session {date}. Use an empty candles array if the source has no candles for this date",
+                )));
+            }
+        };
+        coverage.push(day);
+    }
     if inputs.iter().all(|(_, candles)| candles.is_empty()) {
         return Err(invalid("Provide at least one candle row across the range"));
     }
 
-    let first = inputs.first().expect("validated range length").0.date;
-    let last = inputs.last().expect("validated range length").0.date;
-    let mut coverage = Vec::new();
-    let mut included = inputs.iter();
-    for date in first.iter_days().take_while(|date| *date <= last) {
-        let day = if is_closed(date) {
-            RangeDay {
-                session_date: date,
-                starts_at: None,
-                ends_at: None,
-            }
-        } else {
-            let (session, _) = included.next().filter(|(session, _)| session.date == date)
-                .ok_or_else(|| invalid(format!(
-                    "Declare the regular session {date}. Use an empty candles array if the source has no candles for this date",
-                )))?;
-            RangeDay::regular(session)
-        };
-        coverage.push(day);
-    }
+    let (calendar_id, calendar_source) = match declaration {
+        Some(calendar) => (
+            declared_calendar_id(&calendar.source, &coverage),
+            Some(calendar.source.clone()),
+        ),
+        None => (RANGE_CALENDAR_ID.into(), None),
+    };
     Ok((
         inputs,
         Some(RangeCoverage {
-            calendar_id: RANGE_CALENDAR_ID.into(),
+            calendar_id,
+            calendar_source,
             days: coverage,
         }),
     ))
+}
+
+fn declared_schedule(
+    calendar: &CalendarDeclaration,
+    first: NaiveDate,
+    last: NaiveDate,
+) -> Result<BTreeMap<NaiveDate, DayKind>, ApiError> {
+    if calendar.source.is_empty()
+        || calendar.source.len() > 512
+        || calendar.source.trim() != calendar.source
+        || calendar.source.chars().any(char::is_control)
+    {
+        return Err(invalid(
+            "Provide a calendar.source reference using 1 to 512 bytes without surrounding whitespace or control characters",
+        ));
+    }
+    let mut schedule = BTreeMap::new();
+    for day in &calendar.days {
+        let date = upload_date(&day.session_date)?;
+        if date < first || date > last {
+            return Err(invalid(format!(
+                "Calendar date {date} falls outside the first and last selected sessions ({first} to {last})",
+            )));
+        }
+        if schedule.insert(date, day.kind).is_some() {
+            return Err(invalid(format!("Declare calendar date {date} only once")));
+        }
+    }
+    if let Some(missing) = first
+        .iter_days()
+        .take_while(|date| *date <= last)
+        .find(|date| !schedule.contains_key(date))
+    {
+        return Err(invalid(format!(
+            "Declare calendar date {missing} as regular or closed"
+        )));
+    }
+    Ok(schedule)
+}
+
+fn declared_calendar_id(source: &str, days: &[RangeDay]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"trend-buddy/nse-cm-declared-calendar/v1\0");
+    hash.update((source.len() as u32).to_be_bytes());
+    hash.update(source.as_bytes());
+    for day in days {
+        hash.update(day.session_date.num_days_from_ce().to_be_bytes());
+        if let (Some(start), Some(end)) = (day.starts_at, day.ends_at) {
+            hash.update([1]);
+            hash.update(start.timestamp().to_be_bytes());
+            hash.update(end.timestamp().to_be_bytes());
+        } else {
+            hash.update([0]);
+        }
+    }
+    format!("nse-cm-declared-{:x}", hash.finalize())
+}
+
+fn is_verified_date(date: NaiveDate) -> bool {
+    date.year() == 2026
+        && date.month() == 11
+        && (FIRST_VERIFIED_DAY..=LAST_VERIFIED_DAY).contains(&date.day())
 }
 
 fn upload_date(value: &str) -> Result<NaiveDate, ApiError> {
@@ -1256,6 +1391,10 @@ mod tests {
         assert_eq!(published["sessionDate"], "2026-11-26");
         assert_eq!(published["observedCount"], 1);
         let revision = published["revision"].as_str().unwrap();
+        assert_eq!(
+            revision,
+            "438acb89ffdca80b0fe9483199f773113cbca2bffe719ed833d045833c1e8c23"
+        );
         let read = |date: &str| format!("{SNAPSHOTS}/{revision}?sessionDate={date}");
 
         let (status, empty) =
@@ -1319,6 +1458,145 @@ mod tests {
         assert_eq!(run["revision"], revision);
         assert_eq!(run["sessionDate"], "2026-11-30");
         assert_eq!(run["totalSteps"], 375);
+        Ok(())
+    }
+
+    fn calendar_range_upload() -> Value {
+        json!({
+            "symbol": "INFY", "venue": "NSE", "interval": "1m",
+            "source": "Test archive", "adjustmentPolicy": "raw", "sessionKind": "regular",
+            "instrument": {"tickSize": "0.05", "lotSize": 1},
+            "calendar": {
+                "source": "Test exchange calendar",
+                "days": [
+                    {"sessionDate": "2025-12-24", "kind": "regular"},
+                    {"sessionDate": "2025-12-25", "kind": "closed"},
+                    {"sessionDate": "2025-12-26", "kind": "regular"}
+                ]
+            },
+            "sessions": [
+                {"sessionDate": "2025-12-24", "candles": [
+                    {"time": 1766547900, "open": 100, "high": 100, "low": 100,
+                     "close": 100, "volume": 10}
+                ]},
+                {"sessionDate": "2025-12-26", "candles": []}
+            ]
+        })
+    }
+
+    #[sqlx::test]
+    #[ignore = "requires a TimescaleDB DATABASE_URL with permission to create test databases"]
+    async fn range_revision_reopens_with_the_pinned_declared_calendar(
+        pool: PgPool,
+    ) -> anyhow::Result<()> {
+        let router = crate::app(pool, crate::auth::Auth::Local);
+        let mut file = calendar_range_upload();
+        let (status, published) = upload(&router, &file).await?;
+        assert_eq!(status, StatusCode::CREATED, "{published}");
+        let revision = published["revision"].as_str().unwrap();
+        let (_, catalog) = request(&router, Method::GET, SNAPSHOTS, Body::empty()).await?;
+        assert_eq!(catalog[0]["revision"], revision);
+        assert_eq!(
+            catalog[0]["sessionDates"],
+            json!(["2025-12-24", "2025-12-26"])
+        );
+
+        let read = |date| format!("{SNAPSHOTS}/{revision}?sessionDate={date}");
+        let (status, opened) =
+            request(&router, Method::GET, &read("2025-12-26"), Body::empty()).await?;
+        assert_eq!(status, StatusCode::OK, "{opened}");
+        assert_eq!(opened["range"]["calendarSource"], "Test exchange calendar");
+        assert_eq!(opened["range"], published["range"]);
+        assert_eq!(opened["observedCount"], 0);
+        assert_eq!(
+            opened["range"]["days"][1],
+            json!({
+                "sessionDate": "2025-12-25", "startsAt": null, "endsAt": null
+            })
+        );
+        let (status, _) = request(&router, Method::GET, &read("2025-12-25"), Body::empty()).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        file["calendar"]["days"].as_array_mut().unwrap().reverse();
+        let (status, retry) = upload(&router, &file).await?;
+        assert_eq!(status, StatusCode::OK, "{retry}");
+        assert_eq!(retry["revision"], revision);
+
+        let mut updated_schedule = file.clone();
+        updated_schedule["calendar"]["days"][1]["kind"] = json!("regular");
+        updated_schedule["sessions"]
+            .as_array_mut()
+            .unwrap()
+            .insert(1, json!({"sessionDate": "2025-12-25", "candles": []}));
+        let (status, corrected) = upload(&router, &updated_schedule).await?;
+        assert_eq!(status, StatusCode::CREATED, "{corrected}");
+        assert_ne!(
+            corrected["range"]["calendarId"],
+            opened["range"]["calendarId"]
+        );
+
+        file["calendar"]["source"] = json!("Reissued test exchange calendar");
+        let (status, corrected) = upload(&router, &file).await?;
+        assert_eq!(status, StatusCode::CREATED, "{corrected}");
+        assert_ne!(corrected["revision"], revision);
+        assert_ne!(
+            corrected["range"]["calendarId"],
+            opened["range"]["calendarId"]
+        );
+        let (_, original) =
+            request(&router, Method::GET, &read("2025-12-24"), Body::empty()).await?;
+        assert_eq!(original["range"], opened["range"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn range_upload_rejects_inconsistent_declared_calendars() -> anyhow::Result<()> {
+        let pool = PgPoolOptions::new().connect_lazy("postgres://unused@localhost/unused")?;
+        pool.close().await;
+        let router = crate::app(pool, crate::auth::Auth::Local);
+        let file = calendar_range_upload();
+
+        let mut missing = file.clone();
+        missing["calendar"]["days"]
+            .as_array_mut()
+            .unwrap()
+            .remove(1);
+        let mut duplicate = file.clone();
+        duplicate["calendar"]["days"][1] = file["calendar"]["days"][0].clone();
+        let mut outside = file.clone();
+        outside["calendar"]["days"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"sessionDate": "2025-12-27", "kind": "closed"}));
+        let mut missing_source = file.clone();
+        missing_source["calendar"]["source"] = json!(" ");
+        let mut unsupported = file.clone();
+        unsupported["calendar"]["days"][1]["kind"] = json!("special");
+        let mut malformed = file.clone();
+        malformed["calendar"]["days"][1]["sessionDate"] = json!("2025-12-32");
+        let mut closed = file.clone();
+        closed["sessions"][0]["sessionDate"] = json!("2025-12-25");
+        closed["calendar"]["days"].as_array_mut().unwrap().remove(0);
+        let mut missing_session = file.clone();
+        missing_session["calendar"]["days"][1]["kind"] = json!("regular");
+
+        for (body, message) in [
+            (missing, "2025-12-25"),
+            (duplicate, "once"),
+            (outside, "first and last"),
+            (missing_source, "calendar.source"),
+            (unsupported, "special"),
+            (malformed, "YYYY-MM-DD"),
+            (closed, "closed"),
+            (missing_session, "Declare the regular session 2025-12-25"),
+        ] {
+            let (status, rejected) = upload(&router, &body).await?;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rejected}");
+            assert!(
+                rejected["error"].as_str().unwrap().contains(message),
+                "{rejected}"
+            );
+        }
         Ok(())
     }
 
