@@ -1,6 +1,6 @@
 # Trend Buddy production-readiness audit
 
-Research checked 12 December 2026 against the repository and local checkout. The release target is the specified private, single-user workspace for historical NSE replay, live charts, and paper trading. The repository delivers a local demonstration of those workflows. Historical data selection, reproducible execution across deployments, live data operation, and a verified production deployment remain open. [Product scope](../SPEC.md#end-product-scope) · [Current implementation](../TECHNICAL-SPEC.md#current-implementation)
+This audit records the 12 December 2026 state at `752ab29`, before the production-readiness implementation began. At that point the local app demonstrated historical NSE replay, charts, and paper trading, with gaps in historical data selection, execution reproducibility, live data, and deployment. The technical specification describes the implementation as it changes. [Product scope](../SPEC.md#end-product-scope) · [Current implementation](../TECHNICAL-SPEC.md#current-implementation)
 
 ## Why Infosys has its own route
 
