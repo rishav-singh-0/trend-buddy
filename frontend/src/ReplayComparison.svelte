@@ -112,9 +112,10 @@
     return load('history', async (signal) => {
       const history = await read<ReplaySummary[]>('/api/replays/history', signal)
       if (signal.aborted) return
-      runs = history.filter((run) => run.status === 'completed')
-      if (!runs.some((run) => run.id === firstId)) firstId = undefined
-      if (!runs.some((run) => run.id === secondId)) secondId = undefined
+      const recent = history.filter((run) => run.status === 'completed')
+      const selectedOlder = runs.filter((run) => (run.id === firstId || run.id === secondId) &&
+        !recent.some((entry) => entry.id === run.id))
+      runs = [...recent, ...selectedOlder]
     })
   }
 
@@ -126,6 +127,7 @@
         read<ReplayResult>(`/api/replays/${id}`, signal)))
       if (signal.aborted) return
       results = pair.map((run) => ({ run, metrics: summarizeReplay(run) }))
+      runs = [...runs, ...pair.filter((run) => !runs.some((entry) => entry.id === run.id))]
     })
   }
 
