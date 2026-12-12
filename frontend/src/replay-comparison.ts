@@ -83,18 +83,36 @@ function validPrice(paise: number) {
   return Number.isSafeInteger(paise) && paise > 0
 }
 
-function buyAndHold(startingCash: number, candles: ReplayCandle[]) {
+type BenchmarkCosts = { charge: bigint; slippage: bigint }
+
+const zeroBenchmarkCosts: BenchmarkCosts = { charge: 0n, slippage: 0n }
+
+function buyAtFirstOpen(budget: bigint, openPaise: number, { charge, slippage }: BenchmarkCosts) {
+  const price = BigInt(openPaise) + slippage
+  const shares = budget > charge ? (budget - charge) / price : 0n
+  return { shares, residual: shares ? budget - shares * price - charge : budget }
+}
+
+function cutoffProceeds(shares: bigint, close: bigint, { charge, slippage }: BenchmarkCosts) {
+  if (!shares) return 0n
+  const price = close - slippage
+  if (price <= 0n || price < charge) return undefined
+  return shares * price - charge
+}
+
+function buyAndHold(startingCash: number, candles: ReplayCandle[], costs: BenchmarkCosts) {
   const first = candles[0]
   if (!first || !validPrice(first.openPaise)) return undefined
   // Integer division and equity multiplication stay exact, even for an unexpectedly large close.
   const cash = BigInt(startingCash)
-  const open = BigInt(first.openPaise)
-  const shares = cash / open
-  const residual = cash % open
+  const { residual, shares } = buyAtFirstOpen(cash, first.openPaise, costs)
   const closingEquities: number[] = []
-  for (const candle of candles) {
+  for (const [index, candle] of candles.entries()) {
     if (!validPrice(candle.closePaise)) return undefined
-    const equity = residual + shares * BigInt(candle.closePaise)
+    const close = BigInt(candle.closePaise)
+    const proceeds = index === candles.length - 1 ? cutoffProceeds(shares, close, costs) : shares * close
+    if (proceeds === undefined) return undefined
+    const equity = residual + proceeds
     if (equity > Number.MAX_SAFE_INTEGER) return undefined
     closingEquities.push(Number(equity))
   }
@@ -106,27 +124,34 @@ function buyAndHold(startingCash: number, candles: ReplayCandle[]) {
   }
 }
 
-function buyAndHoldPool(run: ReplayResult, pool: NonNullable<ReplaySummary['stockPool']>) {
+function buyAndHoldPool(run: ReplayResult, pool: NonNullable<ReplaySummary['stockPool']>, costs: BenchmarkCosts) {
+  const symbols = new Set(pool.map(({ symbol }) => symbol))
+  if (!pool.length || symbols.size !== pool.length) return undefined
   const startingCash = BigInt(run.initialCashPaise)
   const budget = startingCash / BigInt(pool.length)
   const holdings = new Map<string, { residual: bigint; shares: bigint; lastClose: bigint }>()
   const closingEquities: number[] = []
-  for (const frame of run.frames) {
+  const lastObservedFrame = run.frames.findLastIndex(
+    (frame) => frame.stockPool?.stocks.some(({ candle }) => candle),
+  )
+  for (const [index, frame] of run.frames.entries()) {
     let observed = false
     for (const { symbol, candle } of frame.stockPool?.stocks ?? []) {
       if (!candle) continue
-      if (!validPrice(candle.openPaise) || !validPrice(candle.closePaise)) return undefined
+      if (!symbols.has(symbol) || !validPrice(candle.openPaise) || !validPrice(candle.closePaise)) return undefined
       observed = true
+      const lastClose = BigInt(candle.closePaise)
       const holding = holdings.get(symbol)
-      if (holding) holding.lastClose = BigInt(candle.closePaise)
-      else {
-        const open = BigInt(candle.openPaise)
-        holdings.set(symbol, { residual: budget % open, shares: budget / open, lastClose: BigInt(candle.closePaise) })
-      }
+      if (holding) holding.lastClose = lastClose
+      else holdings.set(symbol, { ...buyAtFirstOpen(budget, candle.openPaise, costs), lastClose })
     }
     if (observed) {
       let equity = startingCash - BigInt(holdings.size) * budget
-      for (const { residual, shares, lastClose } of holdings.values()) equity += residual + shares * lastClose
+      for (const { residual, shares, lastClose } of holdings.values()) {
+        const proceeds = index === lastObservedFrame ? cutoffProceeds(shares, lastClose, costs) : shares * lastClose
+        if (proceeds === undefined) return undefined
+        equity += residual + proceeds
+      }
       if (equity > Number.MAX_SAFE_INTEGER) return undefined
       closingEquities.push(Number(equity))
     }
@@ -226,6 +251,14 @@ export function summarizeReplay(run: ReplayResult) {
     && fills.every((fill) => fill.chargesPaise === run.chargePaise && fill.slippagePaise === run.slippagePaise)
   const supported = (zeroCosts || fixedCosts) && run.strategy === 'infosys-sma-cross-v1'
     && run.initialCashPaise === 1_000_000
+  let benchmarkCosts: BenchmarkCosts | undefined
+  if (zeroCosts && !run.costProfile) {
+    benchmarkCosts = zeroBenchmarkCosts
+  } else if (fixedCosts && !zeroCosts && [run.chargePaise, run.slippagePaise].every(
+    (cost) => Number.isSafeInteger(cost) && cost >= 0 && cost <= run.initialCashPaise,
+  )) {
+    benchmarkCosts = { charge: BigInt(run.chargePaise), slippage: BigInt(run.slippagePaise) }
+  }
   const closingEquityPaise = run.frames.at(-1)?.equityPaise ?? run.initialCashPaise
   const netPnlPaise = closingEquityPaise - run.initialCashPaise
   return {
@@ -238,7 +271,11 @@ export function summarizeReplay(run: ReplayResult) {
     netPnlPaise,
     netReturn: run.initialCashPaise > 0 ? netPnlPaise / run.initialCashPaise : undefined,
     ...drawdownAtCloses(run.initialCashPaise, closingEquities),
-    benchmark: supported && zeroCosts ? (run.stockPool ? buyAndHoldPool(run, run.stockPool) : buyAndHold(run.initialCashPaise, candles)) : undefined,
+    benchmark: supported && benchmarkCosts
+      ? run.stockPool
+        ? buyAndHoldPool(run, run.stockPool, benchmarkCosts)
+        : buyAndHold(run.initialCashPaise, candles, benchmarkCosts)
+      : undefined,
     trades: supported ? (run.stockPool ? closedPoolTrades(run.stockPool, stockFills) : closedTrades(fills)) : undefined,
   }
 }
