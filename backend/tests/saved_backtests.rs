@@ -292,6 +292,94 @@ async fn saved_backtest_rejects_changes_after_a_committed_prefix(
 
 #[sqlx::test]
 #[ignore = "requires DATABASE_URL for a disposable TimescaleDB instance"]
+async fn preferred_example_reopens_the_saved_bounds_in_its_pinned_revision(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let (mut app, client, base, _) = start_app(&pool).await?;
+    let api = base.trim_end_matches("/replays");
+    let path = format!("{api}/workspace/example");
+    let default: Value = client
+        .get(&path)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(default["symbol"], "INFY");
+    assert!(default.get("endSessionDate").is_none());
+
+    let snapshot: Value = client
+        .post(format!("{api}/market-data/snapshots"))
+        .json(&json!({
+            "symbol": "INFY", "venue": "NSE", "interval": "1m", "source": "example fixture",
+            "adjustmentPolicy": "raw", "sessionKind": "regular",
+            "instrument": {"tickSize": 0.05, "lotSize": 1},
+            "sessions": [
+                {"sessionDate": "2026-11-27", "candles": []},
+                {"sessionDate": "2026-11-30", "candles": [
+                    {"time": 1796010300_i64, "open": 100, "high": 100, "low": 100, "close": 100, "volume": 10}
+                ]}
+            ]
+        }))
+        .send().await?.error_for_status()?.json().await?;
+    let example = json!({
+        "strategy": "infosys-sma-cross-v1", "symbol": "INFY", "revision": snapshot["revision"],
+        "sessionDate": "2026-11-27", "endSessionDate": "2026-11-30"
+    });
+    let saved: Value = client
+        .put(&path)
+        .json(&example)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(saved, example);
+
+    for end in ["2026-11-26", "2026-11-27", "2026-11-28", "2026-12-01"] {
+        let mut invalid = example.clone();
+        invalid["endSessionDate"] = json!(end);
+        let rejected = client.put(&path).json(&invalid).send().await?;
+        assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY, "{end}");
+    }
+
+    app.kill().await?;
+    let (_app, client, base, _) = start_app(&pool).await?;
+    let path = format!("{}/workspace/example", base.trim_end_matches("/replays"));
+    let restored: Value = client
+        .get(&path)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(restored, example);
+
+    let mut single = example;
+    single["sessionDate"] = json!("2026-11-30");
+    single.as_object_mut().unwrap().remove("endSessionDate");
+    let saved: Value = client
+        .put(&path)
+        .json(&single)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(saved, single);
+    let restored: Value = client
+        .get(&path)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(restored, single);
+    Ok(())
+}
+
+#[sqlx::test]
+#[ignore = "requires DATABASE_URL for a disposable TimescaleDB instance"]
 async fn saved_replay_waits_for_the_first_observed_open_across_a_weekend(
     pool: PgPool,
 ) -> anyhow::Result<()> {
