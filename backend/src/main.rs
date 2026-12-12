@@ -2,17 +2,18 @@ use std::env;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use axum::Router;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::middleware::from_fn_with_state;
 use axum::routing::get;
+use axum::{Extension, Router};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
 use tower_http::services::{ServeDir, ServeFile};
 
 mod auth;
+mod compiled_replay;
 mod live_data;
 mod market_data;
 mod paper_matcher;
@@ -63,7 +64,10 @@ fn app(pool: PgPool, auth: auth::Auth) -> Router {
         .route_service("/paper", ServeFile::new("public/index.html"))
         .route_service("/paper/start", ServeFile::new("public/index.html"))
         .route_service("/paper/runs/{id}", ServeFile::new("public/index.html"))
-        .route_service("/paper/runs/{id}/close", ServeFile::new("public/index.html"))
+        .route_service(
+            "/paper/runs/{id}/close",
+            ServeFile::new("public/index.html"),
+        )
         .fallback_service(ServeDir::new("public"))
 }
 
@@ -97,13 +101,14 @@ async fn main() -> Result<()> {
         .run(&pool)
         .await
         .context("Could not migrate the market data database")?;
+    let compiled_build = compiled_replay::register(&pool).await?;
     paper_runs::start_worker(pool.clone()).await?;
 
     let listener = TcpListener::bind((bind_host.as_str(), port))
         .await
         .context("Could not bind the HTTP listener")?;
     eprintln!("Listening on {}", listener.local_addr()?);
-    axum::serve(listener, app(pool, auth)).await?;
+    axum::serve(listener, app(pool, auth).layer(Extension(compiled_build))).await?;
     Ok(())
 }
 

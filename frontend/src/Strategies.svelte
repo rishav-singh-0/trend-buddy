@@ -2,7 +2,7 @@
   import { onMount } from 'svelte'
   import BacktestHistory from './BacktestHistory.svelte'
   import ReplayPresets from './ReplayPresets.svelte'
-  import { validateLookbacks } from './replay-settings'
+  import { compiledBuildLabel, fetchCompiledBuilds, validateLookbacks, type CompiledBuild } from './replay-settings'
 
   type Preset = { name: string; fastPeriod: number; slowPeriod: number }
   type Presets = { strategy: string; presets: Preset[] }
@@ -11,11 +11,17 @@
 
   const lifecycle = new AbortController()
   const slug = location.pathname.replace(/^\/strategies\/?|\/$/g, '')
-  const presetName = new URLSearchParams(location.search).get('preset') ?? 'Defaults'
+  const params = new URLSearchParams(location.search)
+  const presetName = params.get('preset') ?? 'Defaults'
+  const requestedBuild = params.get('workerChecksum')
   const title = 'Infosys SMA crossover'
   const knownStrategy = 'infosys-sma-cross-v1'
 
   let catalog = $state.raw<Presets>()
+  let builds = $state.raw<CompiledBuild[]>([])
+  let workerChecksum = $state(requestedBuild ?? '')
+  let selectedBuild = $derived(builds.find((build) => build.workerChecksum === workerChecksum))
+  let missingBuild = $derived(Boolean(workerChecksum && !selectedBuild))
   let loading = $state(true)
   let error = $state('')
   let fastPeriod = $state<number>()
@@ -28,12 +34,17 @@
     loading = true
     error = ''
     try {
-      const response = await fetch('/api/strategies/sma/presets', { cache: 'no-store', signal: lifecycle.signal })
-      if (response.status === 401 && !lifecycle.signal.aborted) onSignedOut?.()
-      if (!response.ok) throw new Error('Strategy versions and presets could not load.')
-      const result: Presets = await response.json()
+      const [response, compiled] = await Promise.all([
+        fetch('/api/strategies/sma/presets', { cache: 'no-store', signal: lifecycle.signal }),
+        fetchCompiledBuilds(lifecycle.signal),
+      ])
+      if ([response, compiled].some(({ status }) => status === 401) && !lifecycle.signal.aborted) onSignedOut?.()
+      if (!response.ok || !compiled.ok) throw new Error('Strategy versions and presets could not load.')
+      const [result, available]: [Presets, CompiledBuild[]] = await Promise.all([response.json(), compiled.json()])
       if (lifecycle.signal.aborted) return
       catalog = result
+      builds = available.filter(({ strategyVersion }) => strategyVersion === result.strategy)
+      if (!workerChecksum) workerChecksum = builds[0]?.workerChecksum ?? ''
       const selected = result.presets.find(({ name }) => name === presetName)
         ?? result.presets.find(({ name }) => name === 'Defaults')
       fastPeriod = selected?.fastPeriod
@@ -50,7 +61,9 @@
   }
 
   function setupLink(fast: number, slow: number) {
-    return '/backtests/setup?' + new URLSearchParams({ fast: String(fast), slow: String(slow) })
+    const query = new URLSearchParams({ fast: String(fast), slow: String(slow) })
+    if (selectedBuild) query.set('workerChecksum', selectedBuild.workerChecksum)
+    return '/backtests/setup?' + query
   }
 
   onMount(() => {
@@ -85,7 +98,7 @@
     <p class="muted">Backtest strategy · INFY</p>
     <div class="actions">
       <a class="button secondary-link" href={detailLink(strategy, preset?.name)}>Open strategy</a>
-      {#if preset}
+      {#if preset && selectedBuild}
         <a class="text-action" href={setupLink(preset.fastPeriod, preset.slowPeriod)}>Configure backtest</a>
       {/if}
     </div>
@@ -100,6 +113,17 @@
 {#if loading || error}
   <div class="panel">{@render status()}</div>
 {:else if !slug && catalog}
+  <section class="group" aria-labelledby="compiled-versions">
+    <h2 id="compiled-versions">Compiled versions</h2>
+    <div class="panel body">
+      {#each builds as build (build.workerChecksum)}
+        <p><a href={detailLink(build.strategyVersion)}>{compiledBuildLabel(build)}</a> · {build.runtime}</p>
+      {:else}
+        <p role="status">No compiled versions are available on this deployment.</p>
+      {/each}
+      {#if missingBuild}<p class="warning" role="status">The selected compiled build is unavailable.</p>{/if}
+    </div>
+  </section>
   <section class="group" aria-labelledby="my-strategies">
     <h2 id="my-strategies">My strategies</h2>
     {#if customPresets.length}
@@ -122,8 +146,25 @@
       <section class="panel" aria-labelledby="compiled-version">
         <header class="panel-heading"><h2 id="compiled-version">Compiled version</h2></header>
         <div class="body">
-          <strong>{catalog.strategy}</strong>
-          <p class="muted">Simple moving-average crossover</p>
+          {#if builds.length}
+            <label>Compiled build
+              <select bind:value={workerChecksum}>
+                {#if missingBuild}
+                  <option value={workerChecksum} disabled>Unavailable build · {workerChecksum.slice(0, 12)}</option>
+                {/if}
+                {#each builds as build (build.workerChecksum)}
+                  <option value={build.workerChecksum}>{compiledBuildLabel(build)}</option>
+                {/each}
+              </select>
+            </label>
+          {/if}
+          {#if missingBuild}
+            <p class="warning" role="status">The selected compiled build is unavailable.</p>
+          {:else if !selectedBuild}
+            <p role="status">No compiled build is available on this deployment.</p>
+          {:else}
+            <p class="muted">{selectedBuild.runtime} · {selectedBuild.target}</p>
+          {/if}
         </div>
       </section>
       <section class="panel" aria-labelledby="preset-backtest">
@@ -134,7 +175,7 @@
             onSelect={(preset) => { fastPeriod = preset.fastPeriod; slowPeriod = preset.slowPeriod }} />
           <form onsubmit={(event) => {
             event.preventDefault()
-            if (validLookbacks) location.assign(setupLink(validLookbacks.fastPeriod, validLookbacks.slowPeriod))
+            if (validLookbacks && selectedBuild) location.assign(setupLink(validLookbacks.fastPeriod, validLookbacks.slowPeriod))
           }}>
             <div class="lookbacks">
               <label>Fast average
@@ -149,7 +190,7 @@
             {#if !validLookbacks}
               <p class="warning" role="status">Enter two whole numbers with a fast lookback below the slow lookback and a slow lookback of at most 375.</p>
             {/if}
-            <button type="submit" disabled={!validLookbacks}>Configure backtest</button>
+            <button type="submit" disabled={!validLookbacks || !selectedBuild}>Configure backtest</button>
           </form>
         </div>
       </section>

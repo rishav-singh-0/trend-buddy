@@ -6,7 +6,7 @@
   import { exampleQuery, loadSnapshot, loadWorkspaceExample, replaySelectionIssue, marketDate, marketDateRange, marketDateTime, marketTime, SECONDS_PER_MINUTE, type Candle, type Snapshot, type SnapshotCatalogEntry, type SnapshotState, type WorkspaceExample } from './market-data'
 
   import { costProfileLabel, summarizeReplay, type CostProfile, type ReplayResult, type TradeCounts } from './replay-comparison'
-  import { validateLookbacks } from './replay-settings'
+  import { compiledBuildLabel, fetchCompiledBuilds, validateLookbacks, type CompiledBuild } from './replay-settings'
 
   type Side = 'buy' | 'sell'
   const intentLabels = {
@@ -62,6 +62,7 @@
   const draftDate = params.get('sessionDate')
   const draftEndDate = params.get('endSessionDate') ?? undefined
   const draftSymbol = params.get('symbol')
+  const draftWorkerChecksum = params.get('workerChecksum')
   const parsedProfileId = Number(params.get('costProfileId'))
   const draftProfileId = params.has('costProfileId') && Number.isSafeInteger(parsedProfileId) && parsedProfileId >= 0
     ? parsedProfileId : undefined
@@ -274,6 +275,13 @@
     if (exactRun) return replay && { revision: replay.revision, sessionDate: replay.sessionDate, endSessionDate: replay.endSessionDate, symbol: replay.symbol }
     return example
   })
+  let compiledBuilds = $state.raw<CompiledBuild[]>()
+  let buildIssue = $state('')
+  let selectedWorkerChecksum = $state(draftWorkerChecksum ?? '')
+  let activeBuild = $derived(compiledBuilds?.find(({ workerChecksum }) => workerChecksum === selectedWorkerChecksum)
+    ?? (!selectedWorkerChecksum ? compiledBuilds?.[0] : undefined))
+  let missingBuild = $derived(Boolean(compiledBuilds && selectedWorkerChecksum && !activeBuild))
+
   let setupCash = $derived(inr(replay?.initialCashPaise ?? 1_000_000))
   const profilesEndpoint = '/api/replays/cost-profiles'
   let profiles = $state<CostProfile[]>([])
@@ -297,6 +305,7 @@
       slow: slowPeriod?.toString() ?? '',
       costProfileId: String(profileId),
     })
+    if (activeBuild || selectedWorkerChecksum) draft.set('workerChecksum', activeBuild?.workerChecksum ?? selectedWorkerChecksum)
     if (exactRun) draft.set('run', String(requestedId))
     return draft
   }
@@ -432,6 +441,7 @@
         if (!hasDraftSelection) {
           additional = next.stockPool?.slice(1).map(({ symbol, revision }) => ({ symbol, revision })) ?? []
         }
+        selectedWorkerChecksum = draftWorkerChecksum ?? next.compiledBuild?.workerChecksum ?? ''
         profileId = draftProfileId ?? next.costProfile?.id ?? 0
       }
     }
@@ -505,6 +515,19 @@
     return query('load', `/api/replays/${replay.id}`, undefined, false)
   }
 
+  async function readCompiledBuilds(signal: AbortSignal) {
+    buildIssue = ''
+    try {
+      const response = await fetchCompiledBuilds(signal)
+      if (response.status === 401) onSignedOut?.()
+      if (!response.ok) throw new Error()
+      const builds: CompiledBuild[] = await response.json()
+      if (!signal.aborted) compiledBuilds = builds
+    } catch {
+      if (!signal.aborted) buildIssue = 'Could not load compiled strategy builds.'
+    }
+  }
+
   async function readCostProfiles(signal: AbortSignal) {
     profileIssue = ''
     try {
@@ -559,16 +582,17 @@
   }
 
   function start() {
-    if (!validPeriods || !selectedSnapshot || selectionIssue || !poolReady || !profileReady || savingProfile) return
+    if (!validPeriods || !selectedSnapshot || selectionIssue || !poolReady || !profileReady || !activeBuild || savingProfile) return
     const { symbol, revision } = selectedSnapshot
     const dates = { sessionDate: firstSession, endSessionDate: lastSession }
     const inputs = additional.length
       ? { pool: { ...dates, stocks: [{ symbol, revision }, ...additional] } }
       : { selection: { ...dates, symbol, revision } }
+    const { strategyVersion, workerChecksum } = activeBuild
     return query('start', '/api/replays', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...validPeriods, ...inputs, costProfileId: profileId || undefined }),
+      body: JSON.stringify({ ...validPeriods, ...inputs, strategyVersion, workerChecksum, costProfileId: profileId || undefined }),
     })
   }
 
@@ -738,6 +762,7 @@
       void readExample(controller.signal)
       void loadCatalog(controller.signal)
       loadCostProfiles()
+      void readCompiledBuilds(controller.signal)
     }
     if (mode === 'inspector' || exactRun) void load()
     else {
@@ -767,6 +792,25 @@
 
 {#snippet setupForm()}
   <div class="replay-setup">
+    <label>Compiled build
+      <select value={activeBuild?.workerChecksum ?? selectedWorkerChecksum} onchange={(event) => selectedWorkerChecksum = event.currentTarget.value}>
+        {#if missingBuild}
+          <option value={selectedWorkerChecksum} disabled>Unavailable build · {selectedWorkerChecksum.slice(0, 12)}</option>
+        {:else if !activeBuild}
+          <option value="" disabled>{compiledBuilds || buildIssue ? 'Unavailable' : 'Loading…'}</option>
+        {/if}
+        {#each compiledBuilds ?? [] as build (build.workerChecksum)}
+          <option value={build.workerChecksum}>{compiledBuildLabel(build)}</option>
+        {/each}
+      </select>
+    </label>
+    {#if buildIssue}
+      <p class="warning" role="alert">{buildIssue}</p>
+    {:else if missingBuild}
+      <p class="warning" role="status">The selected compiled build is unavailable. Choose an available build to start a new backtest.</p>
+    {:else if compiledBuilds && !compiledBuilds.length}
+      <p class="warning" role="status">No compiled build is available on this deployment.</p>
+    {/if}
     <ReplayPresets {fastPeriod} {slowPeriod} {onSignedOut} onSelect={(preset) => {
       fastPeriod = preset.fastPeriod
       slowPeriod = preset.slowPeriod
@@ -935,7 +979,7 @@
           {:else if busy}
             <p role="status">{pending === 'start' ? 'Starting replay…' : 'Loading saved settings…'}</p>
           {/if}
-          <button type="submit" form="backtest-settings" disabled={!validPeriods || !selectedSnapshot || Boolean(selectionIssue) || !poolReady || !profileReady || busy || savingProfile || (exactRun && !replay)}>Start backtest</button>
+          <button type="submit" form="backtest-settings" disabled={!validPeriods || !selectedSnapshot || Boolean(selectionIssue) || !poolReady || !profileReady || !activeBuild || busy || savingProfile || (exactRun && !replay)}>Start backtest</button>
         </div>
       </section>
     </div>
@@ -1128,6 +1172,9 @@
           <div><dt>Net return</dt><dd>{rate(savedPerformance.netReturn)}</dd></div>
           <div><dt>Fills</dt><dd>{quantity.format(savedPerformance.buyFills + savedPerformance.sellFills)}</dd></div>
           <div><dt>Simulation cost profile</dt><dd>{costProfileLabel(replay.costProfile)}</dd></div>
+          {#if replay.compiledBuild}
+            <div><dt>Compiled build</dt><dd>{compiledBuildLabel(replay.compiledBuild)}</dd></div>
+          {/if}
           {#if replay.costProfile}
             <div><dt>Fixed charge per executed order</dt><dd>{inr(replay.chargePaise)}</dd></div>
             <div><dt>Adverse slippage per share</dt><dd>{inr(replay.slippagePaise)}</dd></div>

@@ -1058,13 +1058,190 @@ async fn saved_replay_pins_the_selected_cost_profile_and_commits_costed_fills(
     Ok(())
 }
 
+#[sqlx::test]
+#[ignore = "requires DATABASE_URL for a disposable TimescaleDB instance"]
+async fn replay_preserves_committed_frames_when_its_selected_worker_is_unavailable(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    sqlx::raw_sql(
+        "INSERT INTO venues (code) VALUES ('NSE');
+         INSERT INTO instruments (venue_id, symbol, asset_class, currency, tick_size, lot_size)
+            VALUES (1, 'INFY', 'equity', 'INR', 0.05, 1);
+         INSERT INTO data_sources (code) VALUES ('saved-fixture');
+         INSERT INTO candle_series (instrument_id, data_source_id, interval_code, adjustment_policy, price_scale, quantity_scale)
+            VALUES (1, 1, '1m', 'unadjusted', 6, 0);
+         INSERT INTO snapshot_revisions (content_hash) VALUES (decode(repeat('a1', 32), 'hex'));
+         INSERT INTO snapshot_series
+            VALUES (1, 1, '2025-09-15T03:45:00Z', '2025-09-15T10:00:00Z');
+         INSERT INTO historical_candles
+            VALUES (1, 1, '2025-09-15T03:45:00Z', 125000000, 125000000, 125000000, 125000000, 100),
+                   (1, 1, '2025-09-15T03:47:00Z', 125000000, 125000000, 125000000, 125000000, 100);",
+    )
+    .execute(&pool)
+    .await?;
+
+    let (mut app, client, base, _) = start_app(&pool).await?;
+    let builds: Vec<Value> = client
+        .get(format!("{base}/compiled-builds"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let build = &builds[0];
+    assert_eq!(build["strategyVersion"], "infosys-sma-cross-v1");
+    assert_eq!(build["runtime"], "nautilus-0.69.0");
+    assert_eq!(build["protocol"], 1);
+    assert!(build["target"].is_string());
+    assert!(
+        build["toolchain"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("rustc "))
+    );
+    let checksum = build["workerChecksum"]
+        .as_str()
+        .context("worker checksum")?;
+    assert_eq!(checksum.len(), 64);
+    let mut draft = json!({
+        "fastPeriod": 1, "slowPeriod": 2, "strategyVersion": build["strategyVersion"],
+        "workerChecksum": "0".repeat(64),
+        "selection": { "symbol": "INFY", "sessionDate": "2025-09-15", "revision": "a1".repeat(32) }
+    });
+    assert_eq!(
+        client.post(&base).json(&draft).send().await?.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    draft["workerChecksum"] = json!(checksum);
+    let ready: Value = client
+        .post(&base)
+        .json(&draft)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(&ready["compiledBuild"], build);
+    let detail = format!("{base}/{}", ready["id"]);
+    let advance = |cursor| {
+        client.post(format!("{detail}/advance")).json(&json!({
+            "action": "step", "expectedCursor": cursor,
+        }))
+    };
+    let committed: Value = advance(0).send().await?.error_for_status()?.json().await?;
+    assert_eq!(committed["cursor"], 1);
+    app.kill().await?;
+    let directory =
+        std::env::temp_dir().join(format!("trend-buddy-worker-fixture-{}", std::process::id()));
+    std::fs::create_dir(&directory)?;
+    struct Fixture(std::path::PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let fixture = Fixture(directory);
+    let replacement = fixture.0.join("trend-buddy");
+    std::fs::copy(env!("CARGO_BIN_EXE_trend-buddy"), &replacement)?;
+    {
+        use std::io::Write;
+        // A deployment with a distinguishable checksum and identical replay behavior.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&replacement)?
+            .write_all(b"ticket 19 replacement deployment")?;
+    }
+    let (_app, client, base, history) = start_app_from(&pool, &replacement).await?;
+    let builds: Vec<Value> = client
+        .get(format!("{base}/compiled-builds"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_ne!(builds[0]["workerChecksum"], checksum);
+    assert_eq!(history[0]["compiledBuild"], *build);
+    let detail = format!("{base}/{}", ready["id"]);
+    let advance = |cursor| {
+        client.post(format!("{detail}/advance")).json(&json!({
+            "action": "step", "expectedCursor": cursor,
+        }))
+    };
+    let recovered: Value = advance(1).send().await?.error_for_status()?.json().await?;
+    assert_eq!(recovered["cursor"], 2);
+    assert_eq!(recovered["frames"][0], committed["frames"][0]);
+    assert_eq!(recovered["compiledBuild"], *build);
+    sqlx::query(
+        "UPDATE replay_runs SET compiled_build = jsonb_set(compiled_build, '{protocol}', '9')",
+    )
+    .execute(&pool)
+    .await?;
+    let blocked = advance(2).send().await?;
+    assert_eq!(blocked.status(), StatusCode::CONFLICT);
+    assert!(
+        blocked.json::<Value>().await?["error"]
+            .as_str()
+            .context("compatibility issue")?
+            .contains("incompatible")
+    );
+    sqlx::query(
+        "UPDATE replay_runs SET compiled_build = jsonb_set(compiled_build, '{protocol}', '1')",
+    )
+    .execute(&pool)
+    .await?;
+    for (mutation, message) in [
+        (
+            "UPDATE replay_worker_artifacts SET executable = set_byte(executable, 0, 0) WHERE checksum = $1",
+            "checksum",
+        ),
+        (
+            "DELETE FROM replay_worker_artifacts WHERE checksum = $1",
+            "missing",
+        ),
+    ] {
+        sqlx::query(mutation).bind(checksum).execute(&pool).await?;
+        let saved: Value = client
+            .get(&detail)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(saved["frames"], recovered["frames"]);
+        assert_eq!(saved["compiledBuild"], ready["compiledBuild"]);
+        assert!(
+            saved["resumeIssue"]
+                .as_str()
+                .context("resume issue")?
+                .contains(message)
+        );
+        let blocked = advance(2).send().await?;
+        assert_eq!(blocked.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            blocked.json::<Value>().await?["error"],
+            saved["resumeIssue"]
+        );
+    }
+    Ok(())
+}
+
 async fn start_app(
     pool: &PgPool,
+) -> anyhow::Result<(tokio::process::Child, Client, String, Value)> {
+    start_app_from(
+        pool,
+        std::path::Path::new(env!("CARGO_BIN_EXE_trend-buddy")),
+    )
+    .await
+}
+
+async fn start_app_from(
+    pool: &PgPool,
+    executable: &std::path::Path,
 ) -> anyhow::Result<(tokio::process::Child, Client, String, Value)> {
     let reservation = std::net::TcpListener::bind("127.0.0.1:0")?;
     let port = reservation.local_addr()?.port();
     drop(reservation);
-    let mut app = Command::new(env!("CARGO_BIN_EXE_trend-buddy"))
+    let mut app = Command::new(executable)
         .env(
             "DATABASE_URL",
             pool.connect_options().to_url_lossy().as_str(),

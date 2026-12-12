@@ -22,6 +22,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 use crate::auth::SessionLease;
+use crate::compiled_replay::{self, ArtifactIssue, CompiledBuild, WORKER_CHECKSUM_ENV};
 use crate::market_data::{self, StoredCandle};
 use crate::replay_engine::{
     INITIAL_CASH_PAISE, OpeningFramePlacement, ReplayCandle, ReplayConfig, ReplayCosts,
@@ -136,6 +137,7 @@ struct Run {
     observed_count: Option<i16>,
     stock_pool: Option<SqlJson<Vec<PinnedStock>>>,
     cost_profile: Option<SqlJson<CostProfileIdentity>>,
+    compiled_build: Option<SqlJson<CompiledBuild>>,
     revision: Option<String>,
     symbol: Option<String>,
     venue: Option<String>,
@@ -172,6 +174,8 @@ struct RunSummary {
     stock_pool: Option<Vec<StockCoverage>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cost_profile: Option<CostProfile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compiled_build: Option<CompiledBuild>,
     start_time: DateTime<Utc>,
     end_time: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -291,6 +295,7 @@ impl Run {
                 identity: profile.0.clone(),
                 costs: self.costs(),
             }),
+            compiled_build: self.compiled_build.as_ref().map(|build| build.0.clone()),
             start_time: self.start_time,
             end_time: self.end_time,
             resume_issue: issue.map(ResumeIssue::message),
@@ -353,11 +358,13 @@ enum ResumeIssue {
     IncompatibleCandles,
     ChangedCandles,
     ChangedPrefix,
+    Artifact(ArtifactIssue),
 }
 
 impl ResumeIssue {
     fn message(self) -> &'static str {
         match self {
+            Self::Artifact(issue) => issue.message(),
             Self::IncompatibleEngine => {
                 "Use an application version with a compatible replay engine, strategy, and execution settings to resume."
             }
@@ -380,6 +387,8 @@ impl ResumeIssue {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StartReplay {
+    strategy_version: Option<String>,
+    worker_checksum: Option<String>,
     fast_period: usize,
     slow_period: usize,
     selection: Option<Selection>,
@@ -627,6 +636,7 @@ pub fn routes(pool: PgPool) -> Router {
     Router::new()
         .route("/replays", get(latest).post(create))
         .route("/replays/history", get(history))
+        .route("/replays/compiled-builds", get(compiled_builds))
         .route(
             "/replays/cost-profiles",
             get(cost_profiles).post(create_cost_profile),
@@ -660,6 +670,25 @@ async fn history(State(pool): State<PgPool>) -> Result<Json<Vec<RunSummary>>, Ap
         summaries.push(run.summary(issue));
     }
     Ok(Json(summaries))
+}
+
+async fn compiled_builds(
+    State(pool): State<PgPool>,
+    current: Option<Extension<CompiledBuild>>,
+) -> Result<Json<Vec<CompiledBuild>>, ApiError> {
+    let Some(Extension(build)) = current else {
+        return Ok(Json(Vec::new()));
+    };
+    let mut connection = pool.acquire().await.map_err(database_error)?;
+    let issue = build
+        .issue(&mut connection, STRATEGY)
+        .await
+        .map_err(database_error)?;
+    Ok(Json(if issue.is_none() {
+        vec![build]
+    } else {
+        Vec::new()
+    }))
 }
 
 async fn cost_profiles(State(pool): State<PgPool>) -> Result<Json<Vec<CostProfile>>, ApiError> {
@@ -719,6 +748,7 @@ async fn create_cost_profile(
 
 async fn create(
     State(pool): State<PgPool>,
+    current: Option<Extension<CompiledBuild>>,
     payload: Result<Option<Json<StartReplay>>, JsonRejection>,
 ) -> Result<Json<RunView>, ApiError> {
     let request = payload.map_err(|error| api_error(error.status(), error.body_text()))?;
@@ -740,6 +770,27 @@ async fn create(
     {
         transaction.commit().await.map_err(database_error)?;
         return view(&pool, run).await;
+    }
+
+    let selected = request
+        .as_ref()
+        .and_then(|Json(request)| request.worker_checksum.as_deref());
+    let requested_version = request
+        .as_ref()
+        .and_then(|Json(request)| request.strategy_version.as_deref());
+    let build = current.as_ref().map(|Extension(build)| build);
+    let selected_build = existing
+        .as_ref()
+        .map_or(build, |run| run.compiled_build.as_deref());
+    if requested_version.is_some_and(|version| version != STRATEGY)
+        || selected.is_some_and(|checksum| {
+            selected_build.is_none_or(|build| build.worker_checksum != checksum)
+        })
+    {
+        return Err(api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "The selected compiled build is unavailable. Choose an available build in Backtest setup.",
+        ));
     }
 
     let (config, selection, pool_selection, profile_id) = request.map_or_else(
@@ -866,6 +917,14 @@ async fn create(
         }
         run.id
     } else {
+        if let Some(build) = build
+            && let Some(issue) = build
+                .issue(&mut transaction, STRATEGY)
+                .await
+                .map_err(database_error)?
+        {
+            return Err(api_error(StatusCode::CONFLICT, issue.message()));
+        }
         let (fingerprint, observed_count, engine_version) = if let Some(primary) = pins.first() {
             (
                 pool_fingerprint(&pins).map_err(internal_error)?,
@@ -909,8 +968,8 @@ async fn create(
             "INSERT INTO replay_runs (
                 snapshot_revision_id, series_id, start_time, end_time, strategy,
                 fast_period, slow_period, initial_cash_paise, charge_paise, slippage_paise, total_steps,
-                engine_version, candle_fingerprint, calendar_id, session_windows, observed_count, stock_pool, cost_profile
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+                engine_version, candle_fingerprint, calendar_id, session_windows, observed_count, stock_pool, cost_profile, compiled_build
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
              RETURNING id",
         )
         .bind(input.revision_id)
@@ -931,6 +990,7 @@ async fn create(
         .bind(calendar_id.map(|_| observed_count))
         .bind((!pins.is_empty()).then_some(SqlJson(&pins)))
         .bind(profile.as_ref().map(|profile| SqlJson(&profile.identity)))
+        .bind(build.map(SqlJson))
         .fetch_one(&mut *transaction)
         .await
         .map_err(database_error)?
@@ -1046,7 +1106,7 @@ async fn advance(
         action: request.action,
         expected_cursor,
     };
-    match tokio::time::timeout(WORKER_TIMEOUT, invoke_worker(command)).await {
+    match tokio::time::timeout(WORKER_TIMEOUT, invoke_worker(&pool, &run, command)).await {
         Ok(Ok(WorkerResult::Committed { cursor })) => {
             let run = load_run(&pool, id).await?;
             if run.cursor < cursor {
@@ -1153,14 +1213,54 @@ async fn committed_frames(
         .collect()
 }
 
-async fn invoke_worker(command: WorkerCommand) -> anyhow::Result<WorkerResult> {
-    let mut child = Command::new(std::env::current_exe()?)
+async fn invoke_worker(
+    pool: &PgPool,
+    run: &Run,
+    command: WorkerCommand,
+) -> anyhow::Result<WorkerResult> {
+    if let Some(issue) = run.metadata_issue() {
+        return Ok(WorkerResult::Blocked { issue });
+    }
+    let build = run.compiled_build.as_deref();
+    let retained = if let Some(build) = build {
+        match build.executable(pool, &run.strategy).await? {
+            Ok(executable) => Some(executable),
+            Err(issue) => {
+                return Ok(WorkerResult::Blocked {
+                    issue: ResumeIssue::Artifact(issue),
+                });
+            }
+        }
+    } else {
+        None
+    };
+    let mut process = Command::new(match &retained {
+        Some(worker) => worker.path().to_path_buf(),
+        None => std::env::current_exe()?,
+    });
+    process
         .arg("--replay-worker")
+        .env_clear()
+        .env(
+            "DATABASE_URL",
+            std::env::var_os("DATABASE_URL").context("DATABASE_URL is required")?,
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .context("Could not start replay worker")?;
+        .kill_on_drop(true);
+    if let Some(build) = build {
+        process.env(WORKER_CHECKSUM_ENV, &build.worker_checksum);
+    }
+    let mut child = match process.spawn() {
+        Ok(child) => child,
+        Err(error) if retained.is_some() => {
+            eprintln!("Could not start retained replay worker: {error:#}");
+            return Ok(WorkerResult::Blocked {
+                issue: ResumeIssue::Artifact(ArtifactIssue::Launch),
+            });
+        }
+        Err(error) => return Err(error).context("Could not start replay worker"),
+    };
     let mut request = serde_json::to_vec(&command)?;
     request.push(b'\n');
     let mut stdin = child.stdin.take().context("Worker stdin unavailable")?;
@@ -1191,7 +1291,12 @@ pub async fn run_worker() -> anyhow::Result<()> {
         "Missing worker command"
     );
     let command = serde_json::from_str(&line).context("Invalid worker command")?;
-    let result = match execute_command(command).await {
+    let launched_checksum = if std::env::var_os(WORKER_CHECKSUM_ENV).is_some() {
+        Some(compiled_replay::running_checksum().await?)
+    } else {
+        None
+    };
+    let result = match execute_command(command, launched_checksum.as_deref()).await {
         Ok(result) => result,
         Err(error) => {
             eprintln!("Could not advance replay: {error:#}");
@@ -1205,7 +1310,10 @@ pub async fn run_worker() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn execute_command(command: WorkerCommand) -> anyhow::Result<WorkerResult> {
+async fn execute_command(
+    command: WorkerCommand,
+    launched_checksum: Option<&str>,
+) -> anyhow::Result<WorkerResult> {
     use sqlx::Connection;
 
     let database_url = std::env::var("DATABASE_URL").context("DATABASE_URL is required")?;
@@ -1226,6 +1334,14 @@ async fn execute_command(command: WorkerCommand) -> anyhow::Result<WorkerResult>
     }
     if run.cursor == run.total_steps {
         return Ok(WorkerResult::Committed { cursor: run.cursor });
+    }
+
+    if let Some(build) = run.compiled_build.as_deref()
+        && launched_checksum != Some(build.worker_checksum.as_str())
+    {
+        return Ok(WorkerResult::Blocked {
+            issue: ResumeIssue::Artifact(ArtifactIssue::Incompatible),
+        });
     }
 
     let cursor = match command.action {
@@ -1289,8 +1405,19 @@ async fn resume_issue(
     connection: &mut PgConnection,
     run: &Run,
 ) -> sqlx::Result<Option<ResumeIssue>> {
-    if run.cursor == run.total_steps || run.candle_fingerprint.is_none() {
-        return Ok(run.metadata_issue());
+    if run.cursor == run.total_steps {
+        return Ok(None);
+    }
+    if let Some(issue) = run.metadata_issue() {
+        return Ok(Some(issue));
+    }
+    if let Some(build) = run.compiled_build.as_deref()
+        && let Some(issue) = build.issue(connection, &run.strategy).await?
+    {
+        return Ok(Some(ResumeIssue::Artifact(issue)));
+    }
+    if run.candle_fingerprint.is_none() {
+        return Ok(None);
     }
     Ok(verify_candles(connection, run).await?.err())
 }

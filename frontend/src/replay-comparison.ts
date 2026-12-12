@@ -1,3 +1,5 @@
+import type { CompiledBuild } from './replay-settings'
+
 export type CostProfile = {
   id: number
   name: string
@@ -13,6 +15,7 @@ export function costProfileLabel(profile?: CostProfile) {
 export type ReplaySummary = {
   id: number
   costProfile?: CostProfile
+  compiledBuild?: CompiledBuild
   strategy: string
   revision: string | null
   symbol?: string | null

@@ -29,12 +29,14 @@
         results[0].run.sessionDate !== results[1].run.sessionDate ||
         results[0].run.endSessionDate !== results[1].run.endSessionDate ? 'market ranges' : '',
         results[0].run.calendarId !== results[1].run.calendarId ? 'market calendars' : '',
+        results[0].run.compiledBuild?.workerChecksum !== results[1].run.compiledBuild?.workerChecksum ? 'compiled worker builds' : '',
         results[0].run.interval !== results[1].run.interval ? 'candle intervals' : '',
         results[0].run.initialCashPaise !== results[1].run.initialCashPaise ? 'starting cash' : '',
       ].filter(Boolean).join(', ')
     : '')
   let settings = $derived([
     { label: 'Strategy version', values: results.map(({ run }) => run.strategy) },
+    { label: 'Worker checksum', values: results.map(({ run }) => run.compiledBuild?.workerChecksum.slice(0, 12) ?? 'Unrecorded') },
     { label: 'Stock pool', values: results.map(({ run }) => stockPoolLabel(run)) },
     { label: 'Snapshot revision', values: results.map(({ run }) => revisionLabel(run)) },
     { label: 'Market range', values: results.map(({ run }) => marketDateRange(run.sessionDate, run.endSessionDate)) },
