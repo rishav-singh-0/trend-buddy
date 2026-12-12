@@ -22,7 +22,7 @@ Start the app and PostgreSQL 17 with TimescaleDB Community Edition from the repo
 docker compose up -d --build
 ```
 
-Open [Dashboard](http://127.0.0.1:8080/) for workspace status and the stored one-minute Infosys candles for 31 December 2025. Open [Market Data](http://127.0.0.1:8080/market-data) to inspect or import a snapshot. The app listens on the local machine. In a fresh workspace, use [Import candles](#upload-a-candle-snapshot) to open your first snapshot.
+The local app opens on [Dashboard](http://127.0.0.1:8080/) with workspace status and the preferred example. The initial example is the one-minute Infosys session from 31 December 2025 when its archive is available. Open [Market Data](http://127.0.0.1:8080/market-data) to inspect or import a snapshot. In a fresh workspace, use [Import candles](#upload-a-candle-snapshot) to open your first snapshot.
 
 ### GitHub sign-in
 
@@ -51,9 +51,11 @@ After the recording finishes, save its closed candles as an immutable snapshot. 
 
 An identical import opens the existing revision. A corrected upload is stored as a distinct revision. The page URL retains the selected hash so it can be reopened.
 
-### Replay Infosys
+### Run a historical backtest
 
-From **Dashboard**, choose **Run Infosys example** to run the compiled Infosys SMA crossover against the pinned 31 December 2025 archive session. Choose lookbacks or save a named preset, then step through committed candles or finish the replay. Open a saved run from **Backtests** or choose **Compare backtests** to select two completed runs. Replay uses one share, ₹10,000 starting cash, and zero charges and slippage for this workflow.
+In **Market Data**, open a regular session and choose **Use for backtest**. To use it from Dashboard in future, confirm **Save as workspace example**. The example preference survives a restart.
+
+Choose lookbacks or save a named preset, then step through committed candles or finish the replay. Open a saved run from **Backtests** or choose **Compare backtests** to select two completed runs. Each saved run keeps its original snapshot and session. The current replay accepts one NSE equity and one regular session. The compiled SMA strategy uses one share, ₹10,000 starting cash, and zero charges and slippage.
 
 ### Recorded paper trading
 
