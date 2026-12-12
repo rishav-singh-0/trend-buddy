@@ -21,7 +21,7 @@ Historical replay, live candlestick streaming, and paper operation are required 
 3. Build Dashboard and the Compact record replay in Svelte using the approved design. Verify cursor, event, and account behavior together, including independent chart timeframe changes.
 4. Complete the private backtest workspace with compiled strategy and preset selection, snapshot import and coverage, backtest setup, saved results, comparison, and GitHub access. Test access control, overlapping imports, failed writes, and saved-run reproducibility.
 5. Select the live feed in parallel with replay development. Add live candle streaming and paper workflows once the feed and recovery contracts are ready. Test run state and cash reservations through order rejections, partial fills, reconnects, and failed writes.
-6. Verify the integrated product in the selected operating environment, including private access, replay, live charts, paper operation, and service and database recovery.
+6. Verify the integrated product on a private, single-instance deployment with GitHub sign-in. Run the app, paper worker, and TimescaleDB on one continuously available host independent of the trader's laptop. Exercise a fresh workspace with an empty data catalog, then import data and run a backtest. Verify live charts, paper operation, and paper-worker recovery. Restore an off-host backup onto a replacement host and verify saved backtests and paper account state. Use local Compose for development and integration checks. [Production deployment decision](adr/0006-single-host-production-with-off-host-backups.md)
 
 ## Tools and ownership
 
