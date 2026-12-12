@@ -1,24 +1,27 @@
 pub mod infosys_gap;
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
 use nautilus_backtest::{
     config::{BacktestEngineConfig, SimulatedVenueConfig},
     engine::BacktestEngine,
 };
-use nautilus_common::actor::DataActor;
+use nautilus_common::{actor::DataActor, clock::Clock, timer::TimeEvent};
 use nautilus_execution::models::{
     fee::{FeeModelHandle, MakerTakerFeeModel},
-    fill::{DefaultFillModel, FillModelHandle},
+    fill::{DefaultFillModel, FillModel, FillModelHandle},
 };
+use nautilus_model::data::HasTsInit;
 use nautilus_model::{
-    data::{Bar, BarSpecification, BarType, Data},
+    data::{Bar, BarSpecification, BarType, BookOrder, Data, QuoteTick},
     enums::{
         AccountType, AggregationSource, BarAggregation, BookType, OmsType, OrderSide, PriceType,
     },
     events::order::any::OrderEventAny,
     identifiers::{ClientOrderId, InstrumentId, StrategyId},
-    instruments::{Equity, Instrument},
+    instruments::{Equity, Instrument, InstrumentAny},
+    orderbook::OrderBook,
+    orders::{Order, OrderAny},
     types::{Currency, Money, Price, Quantity},
 };
 use nautilus_trading::{
@@ -27,6 +30,7 @@ use nautilus_trading::{
 };
 
 const PROBE_ORDER_ID: &str = "PROBE-ORDER";
+const REQUIRED_CANDLE_WINDOW: &str = "Five consecutive one-minute candles";
 
 pub const MINUTE_NS: u64 = 60_000_000_000;
 const SESSION_OPEN_NS: u64 = 1_795_751_100_000_000_000;
@@ -66,6 +70,21 @@ impl Candle {
             close_ns,
         ))
     }
+
+    fn quote(self, bar_type: BarType, time_ns: u64, paise: u64) -> Data {
+        let ts = time_ns.into();
+        let price = price(paise);
+        let size = Quantity::from(self.volume);
+        Data::Quote(QuoteTick::new(
+            bar_type.instrument_id(),
+            price,
+            price,
+            size,
+            size,
+            ts,
+            ts,
+        ))
+    }
 }
 
 pub fn minute_start(minute: u64) -> u64 {
@@ -81,6 +100,8 @@ pub enum OrderRequest {
     MarketOnCloseCross,
     MarketAt { close_ns: u64 },
     RestingLimit { side: OrderSide },
+    MovingAverageHold,
+    FiveConsecutiveCandles,
 }
 
 #[derive(Debug)]
@@ -94,12 +115,57 @@ pub enum Record {
         close_ns: u64,
         previous_close: Option<Price>,
         close: Price,
-        submitted: bool,
+        signal: bool,
+    },
+    MarketIntent {
+        due_open_ns: u64,
+        outcome: MarketIntentOutcome,
+    },
+    Hold {
+        close_ns: u64,
+        fast: Price,
+        slow: Price,
+        reason: &'static str,
+    },
+    Skipped {
+        close_ns: u64,
+        required_input: &'static str,
     },
     Order(OrderEventAny),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarketIntentOutcome {
+    SubmittedAtOpen,
+    MissingOpen,
+    ReplayCutoff,
+}
+
 impl Trace {
+    pub fn expect_market_intent(
+        &self,
+        expected_open_ns: u64,
+        expected_outcome: MarketIntentOutcome,
+    ) {
+        let intents: Vec<_> = self
+            .records
+            .iter()
+            .filter_map(|record| match record {
+                Record::MarketIntent {
+                    due_open_ns,
+                    outcome,
+                } => Some((*due_open_ns, *outcome)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            intents,
+            [(expected_open_ns, expected_outcome)],
+            "{}",
+            self.describe()
+        );
+    }
+
     pub fn expect_signal(&self, expected_close_ns: u64) {
         let signals: Vec<_> = self
             .records
@@ -107,7 +173,7 @@ impl Trace {
             .filter_map(|record| match record {
                 Record::Decision {
                     close_ns,
-                    submitted: true,
+                    signal: true,
                     ..
                 } => Some(*close_ns),
                 _ => None,
@@ -116,15 +182,16 @@ impl Trace {
         assert_eq!(signals, [expected_close_ns], "{}", self.describe());
     }
 
-    pub fn probe_order_events(&self) -> impl Iterator<Item = &OrderEventAny> {
+    pub fn order_events(&self) -> impl Iterator<Item = &OrderEventAny> {
         self.records.iter().filter_map(|record| match record {
-            Record::Order(event)
-                if event.client_order_id() == ClientOrderId::from(PROBE_ORDER_ID) =>
-            {
-                Some(event)
-            }
+            Record::Order(event) => Some(event),
             _ => None,
         })
+    }
+
+    pub fn probe_order_events(&self) -> impl Iterator<Item = &OrderEventAny> {
+        self.order_events()
+            .filter(|event| event.client_order_id() == ClientOrderId::from(PROBE_ORDER_ID))
     }
 
     pub fn expect_fill(&self, expected: Option<(u64, u64)>) {
@@ -164,11 +231,11 @@ impl Trace {
                     close_ns,
                     previous_close,
                     close,
-                    submitted,
+                    signal,
                 } => {
                     let _ = writeln!(
                         output,
-                        "decision at {close_ns}: previous={previous_close:?} close={close} submit={submitted}"
+                        "decision at {close_ns}: previous={previous_close:?} close={close} signal={signal}"
                     );
                 }
                 Record::Order(event) => {
@@ -196,6 +263,29 @@ impl Trace {
                         _ => {}
                     }
                 }
+                Record::MarketIntent {
+                    due_open_ns,
+                    outcome,
+                } => {
+                    let _ = writeln!(output, "market intent due at {due_open_ns}: {outcome:?}");
+                }
+                Record::Hold {
+                    close_ns,
+                    fast,
+                    slow,
+                    reason,
+                } => {
+                    let _ = writeln!(
+                        output,
+                        "hold at {close_ns}: fast={fast} slow={slow}: {reason}"
+                    );
+                }
+                Record::Skipped {
+                    close_ns,
+                    required_input,
+                } => {
+                    let _ = writeln!(output, "skipped evaluation at {close_ns}: {required_input}");
+                }
             }
         }
         output
@@ -209,6 +299,63 @@ struct ReplayStrategy {
     request: OrderRequest,
     previous_close: Option<Price>,
     events: Rc<RefCell<Vec<Record>>>,
+    schedule: Option<MarketSchedule>,
+    consecutive_candles: usize,
+}
+
+#[derive(Debug)]
+struct MarketSchedule {
+    present_opens: BTreeSet<u64>,
+    first_open_ns: u64,
+    cutoff_ns: u64,
+    pending_open_ns: Option<u64>,
+}
+
+struct QuoteFillModel {
+    clock: Rc<RefCell<dyn Clock>>,
+    present_opens: BTreeSet<u64>,
+}
+
+impl FillModel for QuoteFillModel {
+    fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    fn is_slipped(&mut self) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    fn get_orderbook_for_fill_simulation(
+        &mut self,
+        instrument: &InstrumentAny,
+        order: &OrderAny,
+        best_bid: Option<Price>,
+        best_ask: Option<Price>,
+    ) -> anyhow::Result<Option<OrderBook>> {
+        let Some(limit) = order.price() else {
+            return Ok(None);
+        };
+        let ts = self.clock.borrow().timestamp_ns();
+        let (liquidity_side, crossed_price) = match order.order_side() {
+            OrderSide::Buy => (OrderSide::Sell, best_ask.filter(|ask| *ask < limit)),
+            OrderSide::Sell => (OrderSide::Buy, best_bid.filter(|bid| *bid > limit)),
+        };
+        let mut book = OrderBook::new(instrument.id(), BookType::L2_MBP);
+        if let Some(crossed_price) = crossed_price {
+            let fill_price = if self.present_opens.contains(&ts.as_u64()) {
+                crossed_price
+            } else {
+                limit
+            };
+            book.add(
+                BookOrder::new(liquidity_side, fill_price, order.leaves_qty(), 1),
+                0,
+                0,
+                ts,
+            );
+        }
+        Ok(Some(book))
+    }
 }
 
 nautilus_strategy!(ReplayStrategy, {
@@ -220,6 +367,45 @@ nautilus_strategy!(ReplayStrategy, {
 impl DataActor for ReplayStrategy {
     fn on_start(&mut self) -> anyhow::Result<()> {
         self.subscribe_bars(self.bar_type, None, None);
+        if let Some(schedule) = &self.schedule {
+            if matches!(self.request, OrderRequest::FiveConsecutiveCandles) {
+                for open_ns in
+                    (schedule.first_open_ns..schedule.cutoff_ns).step_by(MINUTE_NS as usize)
+                {
+                    if !schedule.present_opens.contains(&open_ns) {
+                        self.clock().set_time_alert_ns(
+                            &format!("missing-candle-{open_ns}"),
+                            (open_ns + MINUTE_NS).into(),
+                            None,
+                            Some(false),
+                        )?;
+                    }
+                }
+            }
+            self.subscribe_quotes(self.bar_type.instrument_id(), None, None);
+        }
+        Ok(())
+    }
+
+    fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
+        self.consecutive_candles = 0;
+        self.skip_evaluation(event.ts_event.as_u64());
+        Ok(())
+    }
+
+    fn on_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
+        let Some(schedule) = &mut self.schedule else {
+            return Ok(());
+        };
+        if schedule.pending_open_ns == Some(quote.ts_event.as_u64()) {
+            schedule.pending_open_ns = None;
+            self.events.borrow_mut().push(Record::MarketIntent {
+                due_open_ns: quote.ts_event.as_u64(),
+                outcome: MarketIntentOutcome::SubmittedAtOpen,
+            });
+            let order = self.market_order(quote.instrument_id, PROBE_ORDER_ID);
+            self.submit_order(order, None, None, None)?;
+        }
         Ok(())
     }
 
@@ -234,13 +420,38 @@ impl DataActor for ReplayStrategy {
             }
             OrderRequest::MarketAt { close_ns: target } => close_ns == target,
             OrderRequest::RestingLimit { .. } => close_ns == minute_start(2),
+            OrderRequest::MovingAverageHold => {
+                let Some(previous) = previous_close else {
+                    return Ok(());
+                };
+                let fast = bar.close;
+                let slow = Price::from_raw((previous.raw() + fast.raw()) / 2, 2);
+                if fast <= slow {
+                    self.events.borrow_mut().push(Record::Hold {
+                        close_ns,
+                        fast,
+                        slow,
+                        reason: "Fast average did not exceed the slow average",
+                    });
+                    return Ok(());
+                }
+                true
+            }
+            OrderRequest::FiveConsecutiveCandles => {
+                self.consecutive_candles += 1;
+                if self.consecutive_candles < 5 {
+                    self.skip_evaluation(close_ns);
+                    return Ok(());
+                }
+                false
+            }
         };
         if !matches!(self.request, OrderRequest::MarketAt { .. }) || submit {
             self.events.borrow_mut().push(Record::Decision {
                 close_ns,
                 previous_close,
                 close: bar.close,
-                submitted: submit,
+                signal: submit,
             });
         }
 
@@ -252,21 +463,27 @@ impl DataActor for ReplayStrategy {
             }
         ) && close_ns == minute_start(1)
         {
-            let seed = self.order().market(
-                bar.instrument_id(),
-                OrderSide::Buy,
-                Quantity::from(1),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(ClientOrderId::from("SEED-HOLDING")),
-            );
+            let seed = self.market_order(bar.instrument_id(), "SEED-HOLDING");
             self.submit_order(seed, None, None, None)?;
         }
         if submit {
+            if let Some(schedule) = &mut self.schedule
+                && !matches!(self.request, OrderRequest::RestingLimit { .. })
+            {
+                let outcome = if close_ns >= schedule.cutoff_ns {
+                    MarketIntentOutcome::ReplayCutoff
+                } else if !schedule.present_opens.contains(&close_ns) {
+                    MarketIntentOutcome::MissingOpen
+                } else {
+                    schedule.pending_open_ns = Some(close_ns);
+                    return Ok(());
+                };
+                self.events.borrow_mut().push(Record::MarketIntent {
+                    due_open_ns: close_ns,
+                    outcome,
+                });
+                return Ok(());
+            }
             let order_id = Some(ClientOrderId::from(PROBE_ORDER_ID));
             let order = match self.request {
                 OrderRequest::RestingLimit { side } => self.order().limit(
@@ -287,18 +504,7 @@ impl DataActor for ReplayStrategy {
                     None,
                     order_id,
                 ),
-                _ => self.order().market(
-                    bar.instrument_id(),
-                    OrderSide::Buy,
-                    Quantity::from(1),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    order_id,
-                ),
+                _ => self.market_order(bar.instrument_id(), PROBE_ORDER_ID),
             };
             self.submit_order(order, None, None, None)?;
         }
@@ -306,7 +512,44 @@ impl DataActor for ReplayStrategy {
     }
 }
 
+impl ReplayStrategy {
+    fn skip_evaluation(&self, close_ns: u64) {
+        self.events.borrow_mut().push(Record::Skipped {
+            close_ns,
+            required_input: REQUIRED_CANDLE_WINDOW,
+        });
+    }
+
+    fn market_order(
+        &mut self,
+        instrument_id: InstrumentId,
+        id: &str,
+    ) -> nautilus_model::orders::OrderAny {
+        self.order().market(
+            instrument_id,
+            OrderSide::Buy,
+            Quantity::from(1),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(ClientOrderId::from(id)),
+        )
+    }
+}
+
 pub fn run(candles: &[Candle], request: OrderRequest) -> anyhow::Result<Trace> {
+    run_probe(candles, request, None, false)
+}
+
+fn run_probe(
+    candles: &[Candle],
+    request: OrderRequest,
+    cutoff_ns: Option<u64>,
+    step: bool,
+) -> anyhow::Result<Trace> {
     let instrument_id = InstrumentId::from("INFY.NSE");
     let bar_type = BarType::new(
         instrument_id,
@@ -327,18 +570,28 @@ pub fn run(candles: &[Candle], request: OrderRequest) -> anyhow::Result<Trace> {
         bypass_logging: true,
         ..Default::default()
     })?;
+    let present_opens: BTreeSet<_> = candles.iter().map(|candle| candle.start_ns).collect();
+    let first_open_ns = candles
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("expected candles"))?
+        .start_ns;
+    let fill_model = if cutoff_ns.is_some() {
+        FillModelHandle::new(QuoteFillModel {
+            clock: Rc::clone(&engine.kernel().clock),
+            present_opens: present_opens.clone(),
+        })
+    } else {
+        FillModelHandle::new(DefaultFillModel::new(0.0, 0.0, Some(0))?)
+    };
     engine.add_venue(
         SimulatedVenueConfig::builder()
             .venue(instrument_id.venue)
             .oms_type(OmsType::Netting)
             .account_type(AccountType::Cash)
             .book_type(BookType::L1_MBP)
+            .bar_execution(cutoff_ns.is_none())
             .starting_balances(vec![Money::from("2000 INR")])
-            .fill_model(FillModelHandle::new(DefaultFillModel::new(
-                0.0,
-                0.0,
-                Some(0),
-            )?))
+            .fill_model(fill_model)
             .fee_model(FeeModelHandle::new(MakerTakerFeeModel::zero()))
             .build()?,
     )?;
@@ -354,15 +607,60 @@ pub fn run(candles: &[Candle], request: OrderRequest) -> anyhow::Result<Trace> {
         request,
         previous_close: None,
         events: Rc::clone(&events),
+        schedule: cutoff_ns.map(|cutoff_ns| MarketSchedule {
+            present_opens,
+            first_open_ns,
+            cutoff_ns,
+            pending_open_ns: None,
+        }),
+        consecutive_candles: 0,
     })?;
-    engine.add_data(
-        candles.iter().map(|candle| candle.bar(bar_type)).collect(),
-        None,
-        true,
-        true,
-    )?;
-    engine.run(None, None, None, false)?;
+    let mut data = Vec::new();
+    for candle in candles {
+        if cutoff_ns.is_some() {
+            let close_ns = candle.start_ns + MINUTE_NS;
+            data.push(candle.quote(bar_type, candle.start_ns, candle.open_paise));
+            data.push(candle.quote(bar_type, close_ns - 2, candle.low_paise));
+            data.push(candle.quote(bar_type, close_ns - 1, candle.high_paise));
+            data.push(candle.quote(bar_type, close_ns, candle.close_paise));
+        }
+        data.push(candle.bar(bar_type));
+    }
+    if step {
+        // A completed bar and the following open can share a replay timestamp.
+        // Submit them together so the engine can finalize that timestamp once.
+        let mut remaining = data.as_slice();
+        for candle in candles {
+            let close_ns = candle.start_ns + MINUTE_NS;
+            let boundary = remaining.partition_point(|row| row.ts_init().as_u64() <= close_ns);
+            let (batch, rest) = remaining.split_at(boundary);
+            engine.add_data(batch.to_vec(), None, true, true)?;
+            engine.run(None, None, None, true)?;
+            engine.clear_data();
+            remaining = rest;
+        }
+        engine.end()?;
+    } else {
+        engine.add_data(data, None, true, true)?;
+        engine.run(None, None, None, false)?;
+    }
 
     let records = events.take();
     Ok(Trace { records })
+}
+
+pub fn run_with_execution_quotes(
+    candles: &[Candle],
+    request: OrderRequest,
+    cutoff_ns: u64,
+) -> anyhow::Result<Trace> {
+    run_probe(candles, request, Some(cutoff_ns), false)
+}
+
+pub fn step_with_execution_quotes(
+    candles: &[Candle],
+    request: OrderRequest,
+    cutoff_ns: u64,
+) -> anyhow::Result<Trace> {
+    run_probe(candles, request, Some(cutoff_ns), true)
 }

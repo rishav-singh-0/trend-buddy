@@ -5,10 +5,31 @@ edition = "2024"
 rust-version = "1.100"
 publish = false
 
-[dev-dependencies]
+[[bin]]
+name = "trend-buddy"
+path = "src/main.rs"
+
+[dependencies]
 anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
+futures-util = "0.3"
+getrandom = "0.3"
 nautilus-backtest = "=0.69.0"
-nautilus-common = "=0.69.0"
+nautilus-common = { version = "=0.69.0", features = ["live"] }
+nautilus-core = "=0.69.0"
 nautilus-execution = "=0.69.0"
 nautilus-model = "=0.69.0"
+nautilus-sandbox = "=0.69.0"
 nautilus-trading = "=0.69.0"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+sqlx = { version = "0.8.6", default-features = false, features = ["chrono", "macros", "migrate", "postgres", "runtime-tokio"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tower-http = { version = "0.6", features = ["fs"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

@@ -1,0 +1,137 @@
+<script module lang="ts">
+  import type { Snapshot } from './market-data'
+
+  export interface SnapshotWithGaps extends Snapshot {
+    gaps: { first: number; last: number; count: number }[]
+  }
+
+  export interface ImportedSnapshot extends SnapshotWithGaps {
+    created: boolean
+  }
+</script>
+
+<script lang="ts">
+  import { onDestroy } from 'svelte'
+
+  let { onImported, onSessionExpired }: {
+    onImported: (snapshot: ImportedSnapshot) => void
+    onSessionExpired: () => void
+  } = $props()
+
+  const maxUploadBytes = 256 * 1024
+  let files = $state<FileList>()
+  let submitting = $state(false)
+  let error = $state('')
+  let result = $state('')
+  let request: AbortController | undefined
+  const example = JSON.stringify({
+    symbol: 'INFY',
+    venue: 'NSE',
+    interval: '1m',
+    source: 'My candle archive',
+    adjustmentPolicy: 'unknown',
+    sessionDate: '2025-12-31',
+    sessionKind: 'regular',
+    candles: [
+      { time: 1767152700, open: '1605.50', high: '1606.15', low: '1604.95', close: '1605.10', volume: 1250 },
+    ],
+  }, null, 2)
+
+  function clearFeedback() {
+    error = ''
+    result = ''
+  }
+
+  async function upload(event: SubmitEvent) {
+    event.preventDefault()
+    if (submitting) return
+    clearFeedback()
+
+    const file = files?.[0]
+    if (!file) {
+      error = 'Choose a snapshot JSON file.'
+      return
+    }
+    if (file.size > maxUploadBytes) {
+      error = 'Choose a JSON file no larger than 256 KiB.'
+      return
+    }
+
+    request = new AbortController()
+    const { signal } = request
+    submitting = true
+    try {
+      // Send the original JSON bytes so price decimals never go through JavaScript numbers.
+      const response = await fetch('/api/market-data/snapshots', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: file,
+        signal,
+      })
+      if (signal.aborted) return
+      if (response.status === 401) {
+        onSessionExpired()
+        return
+      }
+      if (!response.ok) {
+        const body = await response.json().catch(() => null) as { error?: string } | null
+        if (!signal.aborted) {
+          error = body?.error ?? (response.status === 413
+            ? 'Choose a JSON file no larger than 256 KiB.'
+            : 'The snapshot could not be imported. Try again.')
+        }
+        return
+      }
+
+      const snapshot: ImportedSnapshot = await response.json()
+      if (signal.aborted) return
+      result = snapshot.created ? 'Snapshot imported and opened.' : 'Existing snapshot opened.'
+      onImported(snapshot)
+    } catch {
+      if (!signal.aborted) error = 'The snapshot could not be imported. Try again.'
+    } finally {
+      if (!signal.aborted) submitting = false
+    }
+  }
+
+  onDestroy(() => request?.abort())
+</script>
+
+<section class="panel" aria-labelledby="snapshot-import-title">
+  <header class="panel-heading">
+    <h2 id="snapshot-import-title">Import a candle snapshot</h2>
+    <span class="muted">NSE · 1 minute</span>
+  </header>
+  <div class="import-body">
+    <p class="muted" id="snapshot-import-help">Upload JSON for an existing NSE equity and one declared regular session, from 09:15 to 15:30 IST. Use raw or unknown adjustment policy.</p>
+    <form onsubmit={upload}>
+      <label for="snapshot-file">Snapshot JSON</label>
+      <div class="upload-controls">
+        <input id="snapshot-file" type="file" accept=".json,application/json"
+          bind:files onchange={clearFeedback} disabled={submitting}
+          aria-describedby="snapshot-import-help" required />
+        <button type="submit" disabled={submitting}>
+          {submitting ? 'Importing…' : 'Import and open'}
+        </button>
+      </div>
+    </form>
+    {#if error}<p role="alert" class="warning">{error}</p>{/if}
+    {#if result}<p role="status">{result}</p>{/if}
+    <details>
+      <summary>JSON format</summary>
+      <p>Use UTC epoch seconds at the start of each minute, positive decimal prices, and integer volume. Plain decimal numbers and quoted decimal prices are accepted.</p>
+      <pre><code>{example}</code></pre>
+    </details>
+  </div>
+</section>
+
+<style>
+  .import-body { display: grid; gap: 12px; padding: 12px 16px; }
+  form { display: grid; gap: 4px; }
+  label { font-weight: 650; }
+  .upload-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+  input { font: inherit; max-width: 100%; min-height: 42px; }
+  input::file-selector-button { margin: 4px 6px 4px 0; padding: 6px; font: inherit; }
+  button:disabled { opacity: .6; cursor: wait; }
+  pre { overflow: auto; padding: 12px; background: var(--shelf); border-radius: 8px; }
+</style>

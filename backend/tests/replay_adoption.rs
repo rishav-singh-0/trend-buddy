@@ -1,6 +1,9 @@
 mod native_replay;
 
-use native_replay::{Candle, OrderRequest, Trace, infosys_gap, minute_start, run};
+use native_replay::{
+    Candle, MarketIntentOutcome, OrderRequest, Record, Trace, infosys_gap, minute_start, price,
+    run, run_with_execution_quotes, step_with_execution_quotes,
+};
 
 use nautilus_model::{enums::OrderSide, events::order::any::OrderEventAny};
 
@@ -34,6 +37,81 @@ fn native_market_order_fills_at_signal_close() -> anyhow::Result<()> {
 }
 
 #[test]
+fn scheduled_market_order_fills_at_next_open() -> anyhow::Result<()> {
+    let trace = run_with_execution_quotes(
+        &[
+            Candle::new(0, 99, 99, 99, 99),
+            Candle::new(1, 99, 101, 99, 100),
+            Candle::new(2, 103, 106, 102, 105),
+        ],
+        OrderRequest::MarketOnCloseCross,
+        minute_start(3),
+    )?;
+    trace.expect_signal(minute_start(2));
+    trace.expect_market_intent(minute_start(2), MarketIntentOutcome::SubmittedAtOpen);
+    trace.expect_fill(Some((minute_start(2), 10_300)));
+    Ok(())
+}
+
+#[test]
+fn stepping_preserves_decision_and_execution_sequence() -> anyhow::Result<()> {
+    let candles = [
+        Candle::new(0, 99, 99, 99, 99),
+        Candle::new(1, 99, 101, 99, 100),
+        Candle::new(2, 103, 106, 102, 105),
+    ];
+    let continuous =
+        run_with_execution_quotes(&candles, OrderRequest::MarketOnCloseCross, minute_start(3))?;
+    let stepped =
+        step_with_execution_quotes(&candles, OrderRequest::MarketOnCloseCross, minute_start(3))?;
+    assert_eq!(stepped.describe(), continuous.describe());
+    stepped.expect_fill(Some((minute_start(2), 10_300)));
+    Ok(())
+}
+
+#[test]
+fn moving_average_hold_records_inputs_and_reason_without_order() -> anyhow::Result<()> {
+    let trace = run_with_execution_quotes(
+        &[
+            Candle::new(0, 101, 101, 101, 101),
+            Candle::new(1, 99, 99, 99, 99),
+        ],
+        OrderRequest::MovingAverageHold,
+        minute_start(2),
+    )?;
+    assert!(
+        trace.records.iter().any(|record| matches!(
+            record,
+            Record::Hold { close_ns, fast, slow, reason }
+                if *close_ns == minute_start(2)
+                    && *fast == price(9_900)
+                    && *slow == price(10_000)
+                    && *reason == "Fast average did not exceed the slow average"
+        )),
+        "{}",
+        trace.describe()
+    );
+    assert_eq!(trace.order_events().count(), 0, "{}", trace.describe());
+    Ok(())
+}
+
+#[test]
+fn scheduled_market_intent_on_final_candle_remains_visible_and_unsubmitted() -> anyhow::Result<()> {
+    let trace = run_with_execution_quotes(
+        &[
+            Candle::new(0, 99, 99, 99, 99),
+            Candle::new(1, 99, 101, 99, 100),
+        ],
+        OrderRequest::MarketOnCloseCross,
+        minute_start(2),
+    )?;
+    trace.expect_signal(minute_start(2));
+    trace.expect_market_intent(minute_start(2), MarketIntentOutcome::ReplayCutoff);
+    assert_eq!(trace.order_events().count(), 0, "{}", trace.describe());
+    Ok(())
+}
+
+#[test]
 #[ignore = "adoption criterion; native baseline also fills on the final close"]
 fn final_candle_signal_remains_visible_and_unfilled() -> anyhow::Result<()> {
     let trace = crossover_trace(false)?;
@@ -51,11 +129,19 @@ fn native_market_order_fills_even_on_final_close() -> anyhow::Result<()> {
 }
 
 fn resting_limit_trace(side: OrderSide, test_bar: Candle) -> anyhow::Result<Trace> {
+    limit_trace(side, test_bar, run)
+}
+
+fn limit_trace(
+    side: OrderSide,
+    test_bar: Candle,
+    run_probe: impl FnOnce(&[Candle], OrderRequest) -> anyhow::Result<Trace>,
+) -> anyhow::Result<Trace> {
     let passive_price = match side {
         OrderSide::Buy => 102,
         OrderSide::Sell => 98,
     };
-    let trace = run(
+    let trace = run_probe(
         &[
             Candle::new(
                 0,
@@ -82,6 +168,43 @@ fn resting_limit_trace(side: OrderSide, test_bar: Candle) -> anyhow::Result<Trac
         trace.describe()
     );
     Ok(trace)
+}
+
+#[test]
+fn quote_execution_resting_limits_use_better_open_and_ignore_touches() -> anyhow::Result<()> {
+    for (side, bar, expected_fill) in [
+        (OrderSide::Buy, Candle::new(2, 102, 103, 100, 102), None),
+        (OrderSide::Sell, Candle::new(2, 98, 100, 97, 98), None),
+        (
+            OrderSide::Buy,
+            Candle::new(2, 102, 103, 99, 102),
+            Some((minute_start(3) - 2, 10_000)),
+        ),
+        (
+            OrderSide::Sell,
+            Candle::new(2, 98, 101, 97, 98),
+            Some((minute_start(3) - 1, 10_000)),
+        ),
+        (
+            OrderSide::Buy,
+            Candle::new(2, 98, 101, 97, 101),
+            Some((minute_start(2), 9_800)),
+        ),
+        (
+            OrderSide::Sell,
+            Candle::new(2, 102, 103, 97, 98),
+            Some((minute_start(2), 10_200)),
+        ),
+    ] {
+        let trace = limit_trace(side, bar, |candles, request| {
+            run_with_execution_quotes(candles, request, minute_start(3))
+        })?;
+        trace.expect_fill(expected_fill);
+        if expected_fill.is_none() {
+            assert_limit_has_no_terminal_event(&trace);
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -146,8 +269,8 @@ fn resting_sell_fills_at_better_open() -> anyhow::Result<()> {
 
 const FIRST_MISSING_OPEN_NS: u64 = 1_795_772_760_000_000_000;
 
-fn missing_minute_trace() -> anyhow::Result<Trace> {
-    let candles: Vec<_> = infosys_gap::observed_candles()
+fn infosys_candles() -> Vec<Candle> {
+    infosys_gap::observed_candles()
         .map(|candle| Candle {
             start_ns: candle.start_ns,
             open_paise: candle.open_paise,
@@ -156,15 +279,101 @@ fn missing_minute_trace() -> anyhow::Result<Trace> {
             close_paise: candle.close_paise,
             volume: candle.volume,
         })
-        .collect();
+        .collect()
+}
+
+fn missing_minute_trace() -> anyhow::Result<Trace> {
     let trace = run(
-        &candles,
+        &infosys_candles(),
         OrderRequest::MarketAt {
             close_ns: FIRST_MISSING_OPEN_NS,
         },
     )?;
     trace.expect_signal(FIRST_MISSING_OPEN_NS);
     Ok(trace)
+}
+
+#[test]
+fn scheduled_market_intent_expires_at_missing_open_with_no_native_order() -> anyhow::Result<()> {
+    let cutoff_ns = minute_start(375);
+    let trace = run_with_execution_quotes(
+        &infosys_candles(),
+        OrderRequest::MarketAt {
+            close_ns: FIRST_MISSING_OPEN_NS,
+        },
+        cutoff_ns,
+    )?;
+    trace.expect_signal(FIRST_MISSING_OPEN_NS);
+    trace.expect_market_intent(FIRST_MISSING_OPEN_NS, MarketIntentOutcome::MissingOpen);
+    assert_eq!(trace.order_events().count(), 0, "{}", trace.describe());
+    Ok(())
+}
+
+#[test]
+fn five_consecutive_candle_rule_waits_through_gap() -> anyhow::Result<()> {
+    let candles = infosys_candles();
+    let trace = run_with_execution_quotes(
+        &candles,
+        OrderRequest::FiveConsecutiveCandles,
+        minute_start(375),
+    )?;
+    let stepped = step_with_execution_quotes(
+        &candles,
+        OrderRequest::FiveConsecutiveCandles,
+        minute_start(375),
+    )?;
+    assert_eq!(stepped.describe(), trace.describe());
+    let expected_skips: Vec<_> = (362..=375)
+        .map(minute_start)
+        .map(|close_ns| (close_ns, "Five consecutive one-minute candles"))
+        .collect();
+    let skipped: Vec<_> = trace
+        .records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Skipped {
+                close_ns,
+                required_input,
+            } if *close_ns >= minute_start(362) => Some((*close_ns, *required_input)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(skipped, expected_skips, "{}", trace.describe());
+    assert!(trace.records.iter().any(|record| matches!(
+        record,
+        Record::Decision { close_ns, .. } if *close_ns == minute_start(361)
+    )));
+    assert!(!trace.records.iter().any(|record| matches!(
+        record,
+        Record::Decision { close_ns, .. } if *close_ns > minute_start(361)
+    )));
+    Ok(())
+}
+
+#[test]
+fn five_consecutive_candle_rule_resumes_when_the_window_is_complete() -> anyhow::Result<()> {
+    let trace = run_with_execution_quotes(
+        &[
+            Candle::new(0, 100, 100, 100, 100),
+            Candle::new(2, 100, 100, 100, 100),
+            Candle::new(3, 100, 100, 100, 100),
+            Candle::new(4, 100, 100, 100, 100),
+            Candle::new(5, 100, 100, 100, 100),
+            Candle::new(6, 100, 100, 100, 100),
+        ],
+        OrderRequest::FiveConsecutiveCandles,
+        minute_start(7),
+    )?;
+    let evaluated: Vec<_> = trace
+        .records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Decision { close_ns, .. } => Some(*close_ns),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(evaluated, [minute_start(7)], "{}", trace.describe());
+    Ok(())
 }
 
 #[test]

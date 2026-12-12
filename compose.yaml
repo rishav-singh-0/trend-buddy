@@ -3,7 +3,12 @@ services:
     build: .
     environment:
       PORT: "8080"
+      BIND_HOST: "0.0.0.0"
       DATABASE_URL: postgres://trend_buddy:local_development@db:5432/trend_buddy
+      APP_PUBLIC_ORIGIN: ${APP_PUBLIC_ORIGIN:-}
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      GITHUB_ALLOWED_USER_ID: ${GITHUB_ALLOWED_USER_ID:-}
     ports:
       - "127.0.0.1:8080:8080"
     depends_on:

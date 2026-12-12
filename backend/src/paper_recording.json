@@ -1,0 +1,12 @@
+{
+  "revision": "synthetic-infosys-quotes-v1",
+  "instrument": "INFY.NSE",
+  "frames": [
+    { "time": "2026-01-06T03:45:00Z", "quote": { "bidPaise": 149950, "askPaise": 150000, "bidShares": 20, "askShares": 20 }, "entryOne": true },
+    { "time": "2026-01-06T03:45:01Z", "quote": { "bidPaise": 150000, "askPaise": 150050, "bidShares": 20, "askShares": 8 }, "entryTwo": true },
+    { "time": "2026-01-06T03:45:02Z", "quote": { "bidPaise": 149450, "askPaise": 149500, "bidShares": 3, "askShares": 5 }, "entryOne": true },
+    { "time": "2026-01-06T03:45:03Z" },
+    { "time": "2026-01-06T03:45:04Z", "closeOnly": true, "quote": { "bidPaise": 150200, "askPaise": 150250, "bidShares": 3, "askShares": 12 } },
+    { "time": "2026-01-06T03:45:05Z", "closeOnly": true, "quote": { "bidPaise": 150250, "askPaise": 150300, "bidShares": 100, "askShares": 20 } }
+  ]
+}

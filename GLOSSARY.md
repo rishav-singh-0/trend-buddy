@@ -85,6 +85,12 @@ Cash set aside from a **strategy allocation** for the expected cost and charges 
 **Available cash**:
 Settled cash in the **trading account** less **blocked cash** across all its strategies.
 
+**Broker buying credit**:
+The eligible portion of pending sale proceeds a trader can spend before settlement. It becomes settled cash at settlement and can only be spent once.
+
+**Available buying power**:
+Settled cash plus **broker buying credit**, less the total reservations on open orders.
+
 **Opening holding**:
 Shares the trader records as already owned in the **holding account**. They count toward that account's sector exposure.
 

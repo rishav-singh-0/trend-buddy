@@ -9,6 +9,9 @@ RUN npm run build
 FROM rust:1.100.1-bookworm AS backend
 WORKDIR /build
 COPY backend/ ./
+ARG CARGO_BUILD_JOBS=1
+ARG CARGO_PROFILE_RELEASE_OPT_LEVEL=0
+ARG CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256
 RUN cargo build --locked --release
 
 FROM debian:bookworm-slim

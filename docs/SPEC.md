@@ -10,11 +10,11 @@ Trend Buddy is an open-source tool for traders who write their own strategies. I
 
 Trend Buddy is a private, desktop-first browser app for one configured GitHub user who writes strategies in Rust. The trader can replay one or more strategies against historical NSE cash equities and operate strategies on paper with live candlestick charts. Paper operation requires a suitable market data feed. Show the execution mode on every result.
 
-Trend Buddy includes one-minute Infosys candles and a saved moving-average backtest. The trader can explain a hold, a skipped evaluation, and a next-open fill, then change a lookback and run it again. The backtest evaluates the crossover at the candle close.
+Trend Buddy includes the archived one-minute Infosys session from 31 December 2025 and a saved moving-average backtest. The trader can explain a hold, a skipped evaluation, and a next-open fill, then change a lookback and run it again. The backtest evaluates the crossover at the candle close.
 
 Simulated orders follow Zerodha cash-and-carry rules. The trader pays for purchases in full and can hold shares overnight. Zerodha applies intraday brokerage when the trader buys and sells the same shares on the same day. [Zerodha product definitions](https://support.zerodha.com/category/trading-and-markets/charts-and-orders/order/articles/what-does-cnc-mis-and-nrml-mean)
 
-The [implementation layers](TECHNICAL-SPEC.md#implementation-layers) provide verification checkpoints for this product. Scope questions are recorded under [Open product decisions](#open-product-decisions).
+The [implementation layers](TECHNICAL-SPEC.md#implementation-layers) provide verification checkpoints for this product. The end product covers private replay, live candlestick charts, and paper trading.
 
 ### Strategy inputs and accounts
 
@@ -42,7 +42,7 @@ If the next expected candle within a trading session is missing, a market order 
 
 For a buy limit already open when a candle begins, use the open adjusted for slippage if it opens below the limit. Cap the fill price at the limit. Otherwise, fill at the limit only if the low falls strictly below it. For sells, an open above the limit uses the open adjusted for slippage, with the limit as a floor. Otherwise, fill at the limit only if the high exceeds it. A touch alone leaves the order open. Label these fills as simulated.
 
-The first sample contains 362 one-minute candles for Infosys on 27 November 2026. The timestamps jump from 15:15 to 15:29 IST. The replay can finish with that gap. For each stock and candle interval, log the expected, observed, and missing candle counts over the selected range, using scheduled trading intervals. List the first and last missing timestamp and count for each gap. In this sample, 13 one-minute candles are missing from 15:16 through 15:28 IST inclusive. Record the time and required input for each skipped evaluation so the trader can distinguish missing candles from decisions affected. Decisions with complete inputs continue. A rule that needs five consecutive one-minute candles waits until it has five again before evaluating.
+The labeled synthetic Infosys gap fixture has 362 one-minute candles on 27 November 2026. The timestamps jump from 15:15 to 15:29 IST. The replay can finish with that gap. For each stock and candle interval, log the expected, observed, and missing candle counts over the selected range, using scheduled trading intervals. List the first and last missing timestamp and count for each gap. In the fixture, 13 one-minute candles are missing from 15:16 through 15:28 IST inclusive. Record the time and required input for each skipped evaluation so the trader can distinguish missing candles from decisions affected. Decisions with complete inputs continue. A rule that needs five consecutive one-minute candles waits until it has five again before evaluating.
 
 Zerodha is the reference for order behaviour and charges. Historical replay simulates market and limit orders under the recorded fill assumptions. Paper runs use incoming bids, offers, and trade updates. For each simulated fill, the trader can inspect the time, quantity, price, charges, and market data behind it. The simulator also shows partially filled, open, and rejected orders. [Zerodha charges](https://zerodha.com/charges/)
 
@@ -52,11 +52,11 @@ An open buy order blocks cash against the requesting strategy's allocation. For 
 
 The trader sets the trading account's starting cash, called its trading quota. Strategies can use only that account's funds and their own positions.
 
-Available cash is the trading account's settled cash less cash reserved for open buy orders. Settled gains increase what the account can spend and settled losses reduce it. If ₹50,000 grows to ₹55,000 in settled cash after charges and there are no reservations, the full ₹55,000 is available at the account level. Each strategy's orders must still fit its allocation.
+Show settled cash, eligible broker buying credit, and blocked funds separately. Available buying power includes settled cash and eligible credit, less reservations. Keep pending proceeds attributable to the sale that created them. When proceeds settle, replace their credit with settled cash without counting the proceeds twice. Settled gains and losses change what each strategy and the account can spend. A strategy's buying power still depends on its own allocation.
 
 The trader sets each strategy's starting allocation. Each strategy can reinvest its own settled profits. Trading losses, brokerage, transaction taxes, and other charges reduce that strategy's buying power. Each charge counts once. For example, A starts with ₹30,000 and B with ₹20,000. A closes a trade with ₹5,200 in gross profit and ₹200 in total charges. Once the proceeds settle, with no other positions or orders, A can use ₹35,000 and B can still use ₹20,000. An unrealized gain adds no spendable cash.
 
-A buy, including estimated charges, must fit both the unused portion of the strategy's current limit and the account's available cash. The risk management engine checks both balances and reserves the amount in one operation before sending the order to the simulator. It rejects an unfunded request, records the reason against the requesting run, and leaves no reservation.
+A buy, including estimated charges, must fit both the unused portion of the strategy's current limit and the account's available buying power. The risk management engine checks both balances and reserves the amount in one operation before sending the order to the simulator. Reserve a queued market buy at the signal close with recorded adverse slippage and estimated charges. At the due open, recheck the full order cost before matching. Reject the full order if the account or strategy cannot pay, record the reason, and release its reservation on terminal confirmation.
 
 A manual limit change takes effect immediately. If A has ₹18,000 in positions and ₹4,000 blocked for one open buy, a cut to ₹20,000 leaves ₹2,000 for the order, including estimated charges. The engine amends the order to the largest unfilled quantity that fits. It releases only the excess after the simulator confirms the amendment.
 
@@ -69,6 +69,8 @@ Two strategies can buy the same stock independently. If A buys 10 Infosys shares
 For paper runs, the market feed must permit paper trading. Zerodha's published Kite Connect terms prohibit using its APIs or live data for mock trading apps. The choice of a feed for the simulator remains open. [Kite Connect terms, section 2(a)](https://kite.trade/terms/)
 
 Upstox lists private paper trading by an account holder as a permitted use of its feed. NSE's data policy also restricts supplying exchange data to individuals engaged in virtual trading or simulation. Whether the Upstox permission covers this specific NSE use is an open question when choosing a provider. [Upstox API usage policy](https://upstox.com/developer/api-documentation/api-usage-policy/) · [NSE data policy, section 7.4](https://nsearchives.nseindia.com/web/sites/default/files/inline-files/NSE_Data_Sharing%26Usage_Policy.pdf#page=6)
+
+Paper market orders are immediate-or-cancel against the fresh observed bid or offer. Use at most its remaining displayed quantity. Cancel any unmatched shares and release their reservations on confirmation. Keep the quote and matching outcome in the run record.
 
 A new paper run starts with no shares, orders, or trades, and zero P&L, even if it uses the same strategy version. It uses the strategy's remaining buying power in the shared account. Starting it adds no cash. Only one run per strategy can be active at a time. Different strategies can run at the same time, and runs continue on the server after the browser closes.
 
@@ -134,10 +136,6 @@ When a trader expects a trade, they can open the strategy decision from the run'
 | Run strategies together | The trader allocates ₹30,000 to A and ₹20,000 to B. With ₹50,000 available in the account and no prior commitments, the engine rejects B's ₹25,000 buy including charges. A can fund a ₹25,000 buy. Both can hold the same stock, and each can sell only its own shares. Stopping one run cancels only that run's outstanding orders. Break down each strategy's net P&L by stock after charges, including stocks it previously traded. The contributions sum to the strategy's net P&L. Show each strategy's allocation and net P&L alongside the combined account P&L. Calculate account return on all starting cash, including unallocated cash. |
 | Review an account | Inspect orders, fills, run positions, available and blocked cash, and realized and unrealized P&L for the selected replay or paper account. Identify the valuation time and attribute orders and positions to their runs. |
 
-## Open product decisions
+## Outside the product scope
 
-- Decide whether the product includes holdings and sector-risk analysis for existing investments. If included, define the opening cost basis for P&L, when the trader needs a separate broker portfolio, sector weights, and scenario loss. For a ₹10 lakh portfolio with ₹3 lakh in bank shares, banks have a 30% weight. A 10% drop in those shares reduces portfolio value by ₹30,000, or 3%.
-- Decide whether the product includes watchlists and broker account views.
-- Decide whether the product includes real-money broker execution. If included, choose the broker and account model and define sizing, limits, and recovery from ambiguous submissions.
-- Decide whether the product includes MCP access. If included, define the inspection and control capabilities, who can invoke them, and which commands require confirmation.
-- Confirm scope for derivatives, news and external-event strategies, browser-based or AI strategy authoring, and external alert channels.
+Holdings and sector-risk analysis for existing investments, watchlists, broker account views, real-money execution, MCP, derivatives, news and external-event strategies, browser-based or AI strategy authoring, and external alert channels are outside the confirmed end-product scope.

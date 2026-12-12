@@ -1,0 +1,668 @@
+use std::convert::Infallible;
+use std::io::{self, Write};
+use std::process::Stdio;
+use std::time::Duration;
+
+use anyhow::{Context, ensure};
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
+use chrono::{DateTime, Utc};
+use futures_util::{Stream, StreamExt, stream};
+use serde::{Deserialize, Serialize};
+use sqlx::{FromRow, PgConnection, PgPool};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+
+use crate::auth::SessionLease;
+use crate::market_data::{self, StoredCandle};
+use crate::replay_engine::{
+    CHARGES_PAISE, INITIAL_CASH_PAISE, ReplayCandle, ReplayConfig, ReplayFrame, SLIPPAGE_PAISE,
+    run_replay,
+};
+
+pub(crate) const STRATEGY: &str = "infosys-sma-cross-v1";
+const WRITER_LOCK: i64 = 741692584;
+const WORKER_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(FromRow)]
+struct Run {
+    id: i64,
+    snapshot_revision_id: i64,
+    series_id: i64,
+    start_time: DateTime<Utc>,
+    end_time: DateTime<Utc>,
+    strategy: String,
+    fast_period: i16,
+    slow_period: i16,
+    initial_cash_paise: i64,
+    charge_paise: i64,
+    slippage_paise: i64,
+    total_steps: i16,
+    cursor: i16,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RunSummary {
+    id: i64,
+    strategy: String,
+    revision: &'static str,
+    session_date: &'static str,
+    status: &'static str,
+    cursor: i16,
+    total_steps: i16,
+    config: ReplayConfig,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RunView {
+    #[serde(flatten)]
+    summary: RunSummary,
+    initial_cash_paise: i64,
+    cash_paise: u64,
+    spendable_cash_paise: u64,
+    equity_paise: u64,
+    shares: u64,
+    charge_paise: i64,
+    slippage_paise: i64,
+    frames: Vec<ReplayFrame>,
+}
+
+impl Run {
+    fn config(&self) -> ReplayConfig {
+        ReplayConfig {
+            fast_period: self.fast_period as usize,
+            slow_period: self.slow_period as usize,
+        }
+    }
+
+    fn summary(&self) -> RunSummary {
+        RunSummary {
+            id: self.id,
+            strategy: self.strategy.clone(),
+            revision: market_data::REVISION,
+            session_date: market_data::SESSION_DATE,
+            status: status(self.cursor, self.total_steps),
+            cursor: self.cursor,
+            total_steps: self.total_steps,
+            config: self.config(),
+        }
+    }
+}
+
+fn status(cursor: i16, total_steps: i16) -> &'static str {
+    if cursor == total_steps {
+        "completed"
+    } else if cursor == 0 {
+        "ready"
+    } else {
+        "running"
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Action {
+    Step,
+    Finish,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Advance {
+    action: Action,
+    expected_cursor: Option<i16>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WorkerCommand {
+    run_id: i64,
+    action: Action,
+    expected_cursor: i16,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+enum WorkerResult {
+    Committed { cursor: i16 },
+    Busy,
+    Stale,
+    Missing,
+    Failed,
+}
+
+#[derive(Serialize)]
+struct ErrorBody {
+    error: &'static str,
+}
+
+type ApiError = (StatusCode, Json<ErrorBody>);
+
+pub fn routes(pool: PgPool) -> Router {
+    Router::new()
+        .route("/replays", get(latest).post(create))
+        .route("/replays/history", get(history))
+        .route("/replays/{id}", get(read))
+        .route("/replays/{id}/advance", post(advance))
+        .route("/replays/{id}/events", get(events))
+        .with_state(pool)
+}
+
+async fn latest(State(pool): State<PgPool>) -> Result<Json<RunView>, ApiError> {
+    let run = sqlx::query_as::<_, Run>("SELECT * FROM replay_runs ORDER BY id DESC LIMIT 1")
+        .fetch_optional(&pool)
+        .await
+        .map_err(database_error)?
+        .ok_or_else(run_missing)?;
+    view(&pool, run).await
+}
+
+async fn history(State(pool): State<PgPool>) -> Result<Json<Vec<RunSummary>>, ApiError> {
+    let runs = sqlx::query_as::<_, Run>("SELECT * FROM replay_runs ORDER BY id DESC LIMIT 50")
+        .fetch_all(&pool)
+        .await
+        .map_err(database_error)?;
+    Ok(Json(runs.iter().map(Run::summary).collect()))
+}
+
+async fn create(
+    State(pool): State<PgPool>,
+    config: Option<Json<ReplayConfig>>,
+) -> Result<Json<RunView>, ApiError> {
+    let (start, end) = market_data::infosys_bounds();
+    let total_steps = i16::try_from((end - start).num_minutes()).map_err(internal_error)?;
+    let requested_config = config.map(|Json(config)| config);
+    let config = requested_config.unwrap_or_default();
+    config.validate(total_steps as usize).map_err(|_| {
+        api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Lookbacks must satisfy 0 < fast < slow <= the session length in minutes",
+        )
+    })?;
+    let mut transaction = pool.begin().await.map_err(database_error)?;
+    if !try_lock_writer(&mut transaction)
+        .await
+        .map_err(database_error)?
+    {
+        return Err(busy());
+    }
+
+    let existing = sqlx::query_as::<_, Run>("SELECT * FROM replay_runs WHERE cursor < total_steps")
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(database_error)?;
+    let run = if let Some(run) = existing {
+        if requested_config.is_some() && config != run.config() {
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                "Finish the active replay before starting one with different lookbacks",
+            ));
+        }
+        run
+    } else {
+        let series = market_data::infosys_series(&mut transaction)
+            .await
+            .map_err(database_error)?
+            .ok_or_else(snapshot_missing)?;
+        let candles = market_data::read_candles(
+            &mut transaction,
+            series.revision_id,
+            series.series_id,
+            start,
+            end,
+        )
+        .await
+        .map_err(database_error)?;
+        if candles.is_empty() {
+            return Err(snapshot_missing());
+        }
+        sqlx::query_as::<_, Run>(
+            "INSERT INTO replay_runs (
+                snapshot_revision_id, series_id, start_time, end_time, strategy,
+                fast_period, slow_period, initial_cash_paise, charge_paise, slippage_paise, total_steps
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             RETURNING *",
+        )
+        .bind(series.revision_id)
+        .bind(series.series_id)
+        .bind(start)
+        .bind(end)
+        .bind(STRATEGY)
+        .bind(i16::try_from(config.fast_period).map_err(internal_error)?)
+        .bind(i16::try_from(config.slow_period).map_err(internal_error)?)
+        .bind(i64::try_from(INITIAL_CASH_PAISE).map_err(internal_error)?)
+        .bind(i64::try_from(CHARGES_PAISE).map_err(internal_error)?)
+        .bind(i64::try_from(SLIPPAGE_PAISE).map_err(internal_error)?)
+        .bind(total_steps)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(database_error)?
+    };
+    transaction.commit().await.map_err(database_error)?;
+    view(&pool, run).await
+}
+
+async fn read(State(pool): State<PgPool>, Path(id): Path<i64>) -> Result<Json<RunView>, ApiError> {
+    let run = load_run(&pool, id).await?;
+    view(&pool, run).await
+}
+
+#[derive(Serialize)]
+struct Progress {
+    cursor: i16,
+    status: &'static str,
+}
+
+async fn events(
+    State(pool): State<PgPool>,
+    Path(id): Path<i64>,
+    lease: Option<Extension<SessionLease>>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let run = load_run(&pool, id).await?;
+    let events = stream::unfold((pool, None), move |(pool, previous)| async move {
+        let cursor = if let Some(previous) = previous {
+            if previous == run.total_steps {
+                return std::future::pending().await;
+            }
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                match sqlx::query_scalar::<_, i16>("SELECT cursor FROM replay_runs WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                {
+                    Ok(cursor) if cursor == previous => continue,
+                    Ok(cursor) => break cursor,
+                    Err(error) => {
+                        eprintln!("Could not read replay progress: {error}");
+                        return None;
+                    }
+                }
+            }
+        } else {
+            run.cursor
+        };
+        let progress = Progress {
+            cursor,
+            status: status(cursor, run.total_steps),
+        };
+        let event = Event::default()
+            .event("progress")
+            .id(cursor.to_string())
+            .json_data(progress)
+            .expect("Replay progress serializes as JSON");
+        Some((Ok(event), (pool, Some(cursor))))
+    });
+    let session_end = async move {
+        if let Some(Extension(lease)) = lease {
+            lease.invalidated().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    Ok(Sse::new(events.take_until(session_end)).keep_alive(KeepAlive::default()))
+}
+
+async fn advance(
+    State(pool): State<PgPool>,
+    Path(id): Path<i64>,
+    Json(request): Json<Advance>,
+) -> Result<Json<RunView>, ApiError> {
+    let run = load_run(&pool, id).await?;
+    if run.cursor == run.total_steps {
+        return view(&pool, run).await;
+    }
+    let expected_cursor = request.expected_cursor.unwrap_or(run.cursor);
+    let command = WorkerCommand {
+        run_id: id,
+        action: request.action,
+        expected_cursor,
+    };
+    match tokio::time::timeout(WORKER_TIMEOUT, invoke_worker(command)).await {
+        Ok(Ok(WorkerResult::Committed { cursor })) => {
+            let run = load_run(&pool, id).await?;
+            if run.cursor < cursor {
+                return Err(internal_error("Worker reported an uncommitted cursor"));
+            }
+            view(&pool, run).await
+        }
+        Ok(Ok(WorkerResult::Busy)) => Err(busy()),
+        Ok(Ok(WorkerResult::Stale)) => Err(api_error(
+            StatusCode::CONFLICT,
+            "The replay has advanced. Reload its committed progress.",
+        )),
+        Ok(Ok(WorkerResult::Missing)) => Err(run_missing()),
+        Ok(Ok(WorkerResult::Failed)) => Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Replay worker could not advance the run",
+        )),
+        Ok(Err(error)) => Err(internal_error(error)),
+        Err(_) => Err(api_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "Replay worker timed out. Reload its committed progress.",
+        )),
+    }
+}
+
+async fn load_run(pool: &PgPool, id: i64) -> Result<Run, ApiError> {
+    sqlx::query_as::<_, Run>("SELECT * FROM replay_runs WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(database_error)?
+        .ok_or_else(run_missing)
+}
+
+async fn view(pool: &PgPool, run: Run) -> Result<Json<RunView>, ApiError> {
+    let mut connection = pool.acquire().await.map_err(database_error)?;
+    let frames = committed_frames(&mut connection, &run)
+        .await
+        .map_err(internal_error)?;
+    let initial_cash = u64::try_from(run.initial_cash_paise).map_err(internal_error)?;
+    let (cash_paise, spendable_cash_paise, shares, equity_paise) =
+        frames
+            .last()
+            .map_or((initial_cash, initial_cash, 0, initial_cash), |frame| {
+                (
+                    frame.cash_paise,
+                    frame.spendable_cash_paise,
+                    frame.shares,
+                    frame.equity_paise,
+                )
+            });
+    Ok(Json(RunView {
+        summary: run.summary(),
+        initial_cash_paise: run.initial_cash_paise,
+        cash_paise,
+        spendable_cash_paise,
+        equity_paise,
+        shares,
+        charge_paise: run.charge_paise,
+        slippage_paise: run.slippage_paise,
+        frames,
+    }))
+}
+
+async fn try_lock_writer(connection: &mut PgConnection) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+        .bind(WRITER_LOCK)
+        .fetch_one(connection)
+        .await
+}
+
+async fn committed_frames(
+    connection: &mut PgConnection,
+    run: &Run,
+) -> anyhow::Result<Vec<ReplayFrame>> {
+    let encoded = sqlx::query_as::<_, (i16, String)>(
+        "SELECT step_number, frame::text FROM replay_steps
+         WHERE run_id = $1 AND step_number <= $2 ORDER BY step_number",
+    )
+    .bind(run.id)
+    .bind(run.cursor)
+    .fetch_all(connection)
+    .await?;
+    ensure!(
+        encoded.len() == usize::try_from(run.cursor)?,
+        "Incomplete committed replay"
+    );
+    encoded
+        .into_iter()
+        .enumerate()
+        .map(|(index, (step, frame))| {
+            ensure!(
+                usize::try_from(step)? == index + 1,
+                "Noncontiguous committed replay"
+            );
+            serde_json::from_str(&frame).context("Could not deserialize committed replay frame")
+        })
+        .collect()
+}
+
+async fn invoke_worker(command: WorkerCommand) -> anyhow::Result<WorkerResult> {
+    let mut child = Command::new(std::env::current_exe()?)
+        .arg("--replay-worker")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("Could not start replay worker")?;
+    let mut request = serde_json::to_vec(&command)?;
+    request.push(b'\n');
+    let mut stdin = child.stdin.take().context("Worker stdin unavailable")?;
+    stdin.write_all(&request).await?;
+    drop(stdin);
+
+    let stdout = child.stdout.take().context("Worker stdout unavailable")?;
+    let mut lines = BufReader::new(stdout).lines();
+    let response = lines
+        .next_line()
+        .await?
+        .context("Missing worker response")?;
+    ensure!(
+        lines.next_line().await?.is_none(),
+        "Unexpected worker output"
+    );
+    ensure!(
+        child.wait().await?.success(),
+        "Replay worker exited unsuccessfully"
+    );
+    serde_json::from_str(&response).context("Invalid replay worker response")
+}
+
+pub async fn run_worker() -> anyhow::Result<()> {
+    let mut line = String::new();
+    ensure!(
+        io::stdin().read_line(&mut line)? > 0,
+        "Missing worker command"
+    );
+    let command = serde_json::from_str(&line).context("Invalid worker command")?;
+    let result = match execute_command(command).await {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("Could not advance replay: {error:#}");
+            WorkerResult::Failed
+        }
+    };
+    let mut stdout = io::stdout().lock();
+    serde_json::to_writer(&mut stdout, &result)?;
+    writeln!(stdout)?;
+    stdout.flush()?;
+    Ok(())
+}
+
+async fn execute_command(command: WorkerCommand) -> anyhow::Result<WorkerResult> {
+    use sqlx::Connection;
+
+    let database_url = std::env::var("DATABASE_URL").context("DATABASE_URL is required")?;
+    let mut connection = PgConnection::connect(&database_url).await?;
+    let mut transaction = connection.begin().await?;
+    if !try_lock_writer(&mut transaction).await? {
+        return Ok(WorkerResult::Busy);
+    }
+    let run = sqlx::query_as::<_, Run>("SELECT * FROM replay_runs WHERE id = $1")
+        .bind(command.run_id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+    let Some(run) = run else {
+        return Ok(WorkerResult::Missing);
+    };
+    if run.cursor != command.expected_cursor {
+        return Ok(WorkerResult::Stale);
+    }
+    if run.cursor == run.total_steps {
+        return Ok(WorkerResult::Committed { cursor: run.cursor });
+    }
+
+    let cursor = match command.action {
+        Action::Step => run.cursor + 1,
+        Action::Finish => run.total_steps,
+    };
+    let frames = compute_frames(&mut transaction, &run).await?;
+    let previous = committed_frames(&mut transaction, &run).await?;
+    let previous_cursor = usize::try_from(run.cursor)?;
+    let new_cursor = usize::try_from(cursor)?;
+    ensure!(
+        previous == frames[..previous_cursor],
+        "Recovered replay differs from committed progress"
+    );
+    let new_frames = frames[previous_cursor..new_cursor]
+        .iter()
+        .map(serde_json::to_string)
+        .collect::<Result<Vec<_>, _>>()?;
+    sqlx::query(
+        "INSERT INTO replay_steps (run_id, step_number, frame)
+         SELECT $1, $2::smallint + position, frame::jsonb
+         FROM unnest($3::text[]) WITH ORDINALITY AS rows (frame, position)",
+    )
+    .bind(run.id)
+    .bind(run.cursor)
+    .bind(new_frames)
+    .execute(&mut *transaction)
+    .await?;
+    sqlx::query("UPDATE replay_runs SET cursor = $1 WHERE id = $2")
+        .bind(cursor)
+        .bind(run.id)
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
+    Ok(WorkerResult::Committed { cursor })
+}
+
+async fn compute_frames(
+    connection: &mut PgConnection,
+    run: &Run,
+) -> anyhow::Result<Vec<ReplayFrame>> {
+    ensure!(
+        run.strategy == STRATEGY
+            && u64::try_from(run.initial_cash_paise)? == INITIAL_CASH_PAISE
+            && u64::try_from(run.charge_paise)? == CHARGES_PAISE
+            && u64::try_from(run.slippage_paise)? == SLIPPAGE_PAISE,
+        "Replay worker is incompatible with the run's pinned assumptions",
+    );
+    let series = market_data::infosys_series(connection)
+        .await?
+        .context("Pinned Infosys snapshot unavailable")?;
+    ensure!(
+        series.revision_id == run.snapshot_revision_id && series.series_id == run.series_id,
+        "Pinned Infosys snapshot mismatch",
+    );
+    ensure!(
+        series.quantity_scale == 0,
+        "Replay requires whole-share volumes"
+    );
+    let rows = market_data::read_candles(
+        connection,
+        run.snapshot_revision_id,
+        run.series_id,
+        run.start_time,
+        run.end_time,
+    )
+    .await?;
+    ensure!(!rows.is_empty(), "Pinned Infosys session is empty");
+    let candles = rows
+        .into_iter()
+        .map(|row| replay_candle(row, series.price_scale))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let frames = run_replay(
+        &candles,
+        run.start_time.timestamp(),
+        run.end_time.timestamp(),
+        run.config(),
+    )?;
+    ensure!(
+        frames.len() == usize::try_from(run.total_steps)?,
+        "Replay frame count mismatch"
+    );
+    Ok(frames)
+}
+
+fn replay_candle(row: StoredCandle, scale: i16) -> anyhow::Result<ReplayCandle> {
+    Ok(ReplayCandle {
+        time: row.starts_at.timestamp(),
+        open_paise: to_paise(row.open_price, scale)?,
+        high_paise: to_paise(row.high_price, scale)?,
+        low_paise: to_paise(row.low_price, scale)?,
+        close_paise: to_paise(row.close_price, scale)?,
+        volume: u64::try_from(row.volume)?,
+    })
+}
+
+fn to_paise(price: i64, scale: i16) -> anyhow::Result<u64> {
+    let price = u64::try_from(price)?;
+    let scale = u32::try_from(scale)?;
+    ensure!(scale <= 18, "Invalid price scale");
+    if scale <= 2 {
+        return price
+            .checked_mul(10_u64.pow(2 - scale))
+            .context("Price exceeds paise range");
+    }
+    let divisor = 10_u64.pow(scale - 2);
+    Ok(price / divisor + u64::from(price % divisor >= divisor / 2))
+}
+
+fn api_error(status: StatusCode, error: &'static str) -> ApiError {
+    (status, Json(ErrorBody { error }))
+}
+
+fn run_missing() -> ApiError {
+    api_error(StatusCode::NOT_FOUND, "Replay run was not found")
+}
+
+fn snapshot_missing() -> ApiError {
+    api_error(
+        StatusCode::NOT_FOUND,
+        "The pinned Infosys snapshot is unavailable for replay",
+    )
+}
+
+fn busy() -> ApiError {
+    api_error(
+        StatusCode::CONFLICT,
+        "A replay command is already in progress",
+    )
+}
+
+fn internal_error(error: impl std::fmt::Display) -> ApiError {
+    eprintln!("Replay error: {error}");
+    api_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Could not process the replay run",
+    )
+}
+
+fn database_error(error: sqlx::Error) -> ApiError {
+    match error {
+        sqlx::Error::PoolClosed
+        | sqlx::Error::PoolTimedOut
+        | sqlx::Error::Io(_)
+        | sqlx::Error::Tls(_)
+        | sqlx::Error::WorkerCrashed => {
+            eprintln!("Replay database unavailable: {error}");
+            api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Replay database is unavailable",
+            )
+        }
+        _ => internal_error(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::to_paise;
+
+    #[test]
+    fn converts_archive_price_to_paise_with_integer_half_up_rounding() -> anyhow::Result<()> {
+        assert_eq!(to_paise(1_543_784_999, 6)?, 154_378);
+        assert_eq!(to_paise(1_543_785_000, 6)?, 154_379);
+        assert_eq!(to_paise(15_437, 1)?, 154_370);
+        assert!(to_paise(i64::MAX, 0).is_err());
+        Ok(())
+    }
+}

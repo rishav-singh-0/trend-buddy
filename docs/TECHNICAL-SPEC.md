@@ -4,16 +4,19 @@ This spec describes how to build and host private historical replay and live pap
 
 ## Current implementation
 
-- The approved layouts are available as static HTML prototypes. The frontend and API are pending rebuild. [Design board](../designs/index.html#approved)
-- Local Compose runs PostgreSQL 17 with TimescaleDB Community Edition. The retained migration defines the candle-series catalog, snapshot revisions and historical candles, and the live candle hypertable. Starting the database service alone preserves and uses the existing schema. Fresh volumes require a separate migration step. [Candle migration](../backend/migrations/0001_candle_storage.sql)
+- The local Svelte app reads one pinned Infosys revision through Axum and charts the one-minute candles from 31 December 2025 with source and coverage. The approved layouts are available as static HTML previews. [Design board](../designs/index.html#approved)
+- Local Compose runs PostgreSQL 17 with TimescaleDB Community Edition. The retained migration defines the candle-series catalog, snapshot revisions and historical candles, and the live candle hypertable. App startup applies the migration to fresh databases and retains existing revision IDs. [Candle migration](../backend/migrations/0001_candle_storage.sql)
 - The local NSE sample loader reads cached one-minute candles and instrument metadata. It writes snapshot revisions directly to PostgreSQL and reuses identical revisions on reruns. [Local NSE candle sample](../README.md#local-nse-candle-sample)
-- GitHub sign-in, dashboard import of historical candles, saved backtests, progress streams, and paper commands are still to be built.
+- The private workspace supports GitHub sign-in with one configured numeric account ID. Local Compose can run on loopback without GitHub configuration for development. Session expiry or logout also ends authenticated streams.
+- Market Data can import a declared regular NSE session from JSON, report gaps and reopen the immutable revision. The recorded feed demonstrates committed candles, corrections, and stale and gap status through SSE with a separate live candle series.
+- The one-strategy Infosys replay uses the pinned 31 December 2025 session with zero charges and slippage. A child process advances a persisted cursor, verifies the committed prefix from the pinned inputs, and publishes committed progress. Lookbacks, presets, run history, and saved-run comparison are available for this built-in strategy.
+- Recorded paper trading uses one persisted playback clock and quote budget across two compiled example strategies. The workflow covers IOC fills, fund reservations, gap and restart reconciliation, soft close and square-off. The bundled quote recording is synthetic. Its cash ledger uses gross fills and immediate simulated proceeds. Broker credit, fees, and the live feed adapter remain to be integrated.
 
 ## Implementation layers
 
 Historical replay, live candlestick streaming, and paper operation are required end-product capabilities. The sequence below describes the order of integration and the checks at each layer. See the [product scope](SPEC.md#end-product-scope) for the complete set of confirmed capabilities.
 
-1. Verify the [replay adoption fixtures](#nautilustrader-adoption-test) headlessly through the native strategy submission path. Use a labeled synthetic fixture with 362 of 375 candles and the specified gap while sourcing the historical Infosys session.
+1. Verify the [replay adoption fixtures](#nautilustrader-adoption-test) headlessly through the native strategy submission path. Use the labeled synthetic fixture with 362 of 375 candles for gap cases and the 31 December 2025 archive for the built-in example.
 2. Connect candle storage, the replay worker, and Axum commands, queries, and committed progress. Verify deterministic recovery from pinned inputs and preservation of existing candle revision IDs.
 3. Build Dashboard and the Compact record replay in Svelte using the approved design. Verify cursor, event, and account behavior together, including independent chart timeframe changes.
 4. Complete the private backtest workspace with compiled strategy and preset selection, snapshot import and coverage, backtest setup, saved results, comparison, and GitHub access. Test access control, overlapping imports, failed writes, and saved-run reproducibility.
@@ -100,7 +103,7 @@ Adopt NautilusTrader for replay if these fixtures pass with its public API and T
 
 ## Decisions before financial results can be accepted
 
-Specify the charge schedule and rounding by effective date, proceeds settlement timing and how the account estimates cash to reserve for an open market buy. Verify native market-order behavior when the next open exceeds the reservation. Choose how the importer handles corporate actions and exceptional sessions. Each policy needs a worked example and a version in the run record.
+Version the charge schedule, daily rounding, and NSE settlement calendar. Track broker buying credit separately from settled cash and reconcile eligible proceeds without double counting. Reserve a market buy using the signal close, slippage, and estimated charges. Recheck the full cost at the actual open before matching and reject the order if funding is insufficient. The first import accepts declared regular sessions with raw or unknown adjustment. Corporate actions and exceptional sessions need their own policy before import support expands.
 
 ## Paper operation
 
@@ -111,4 +114,3 @@ Select a feed that satisfies the [paper operation requirements](SPEC.md#paper-op
 - Key candles by instrument, interval, and timestamp within a snapshot revision. Store OHLCV, source, classification, and exact price and quantity precision. Instruments identify the symbol, venue, asset class, currencies, tick size, and lot size. Keep UTC conversion consistent and support range and latest-candle reads.
 - Keep strategy versions, order intents, broker statuses, fills, positions, and portfolio snapshots distinct. Retain account, instrument, run, and event timestamps for attribution and reconstruction.
 - Define versioned command, query, error, pagination, health, and event contracts. Define retry and deduplication behavior for messages crossing process or language boundaries. Keep local configuration overrides separate from defaults.
-- If [broker integration is included in the product](SPEC.md#open-product-decisions), keep provider-specific orders, lookup, holdings, balances, and error translation behind an adapter. In that integration, the runner would own the lifecycle and recovery. Portfolio analytics could consume account snapshots and executions for holdings, watchlists, and sector analysis if those capabilities are included.

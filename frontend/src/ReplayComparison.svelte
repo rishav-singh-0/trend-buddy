@@ -1,0 +1,212 @@
+<script lang="ts">
+  import { onMount } from 'svelte'
+  import { marketDate } from './market-data'
+  import { summarizeReplay, type ReplayResult, type ReplaySummary, type TradeCounts } from './replay-comparison'
+
+  let { onSignedOut }: { onSignedOut?: () => void } = $props()
+
+  const money = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' })
+  const percent = new Intl.NumberFormat('en-IN', { style: 'percent', maximumFractionDigits: 2 })
+  const expiredSession = new Error('Your sign-in expired.')
+
+  let runs = $state.raw<ReplaySummary[]>([])
+  let firstId = $state<number>()
+  let secondId = $state<number>()
+  let results = $state.raw<{ run: ReplayResult; metrics: ReturnType<typeof summarizeReplay> }[]>([])
+  let pending = $state<'history' | 'results'>('history')
+  let busy = $state(true)
+  let failure = $state('')
+  let request: AbortController | undefined
+
+  let canCompare = $derived(firstId !== undefined && secondId !== undefined && firstId !== secondId)
+  let rows = $derived([
+    { label: 'Strategy', values: results.map(({ run }) => run.strategy) },
+    { label: 'Snapshot revision', values: results.map(({ run }) => run.revision) },
+    { label: 'Market session', values: results.map(({ run }) => marketDate(run.sessionDate)) },
+    { label: 'Fast average', values: results.map(({ run }) => `${run.config.fastPeriod} candles`) },
+    { label: 'Slow average', values: results.map(({ run }) => `${run.config.slowPeriod} candles`) },
+    { label: 'Starting cash', values: results.map(({ run }) => inr(run.initialCashPaise)) },
+    { label: 'Charge per fill', values: results.map(({ run }) => inr(run.chargePaise)) },
+    { label: 'Slippage per fill', values: results.map(({ run }) => inr(run.slippagePaise)) },
+    { label: 'Buy fills', values: results.map(({ metrics }) => metrics.buyFills) },
+    { label: 'Sell fills', values: results.map(({ metrics }) => metrics.sellFills) },
+    { label: 'Total simulated charges', values: results.map(({ metrics }) => inr(metrics.chargesPaise)) },
+    { label: 'Gross P&L', values: results.map(({ metrics }) => inr(metrics.grossPnlPaise)) },
+    { label: 'Net P&L', values: results.map(({ metrics }) => inr(metrics.netPnlPaise)) },
+    { label: 'Net return', values: results.map(({ metrics }) => rate(metrics.netReturn)) },
+    { label: 'Closing equity', values: results.map(({ metrics }) => inr(metrics.closingEquityPaise)) },
+    { label: 'Peak drawdown amount', values: results.map(({ metrics }) => inr(metrics.drawdownPaise)) },
+    { label: 'Drawdown at candle closes', values: results.map(({ metrics }) => rate(metrics.drawdownRate)) },
+    { label: 'Buy-and-hold net P&L', values: results.map(({ metrics }) => inr(metrics.benchmark?.netPnlPaise)) },
+    { label: 'Buy-and-hold net return', values: results.map(({ metrics }) => rate(metrics.benchmark?.netReturn)) },
+    { label: 'Buy-and-hold drawdown at candle closes', values: results.map(({ metrics }) => rate(metrics.benchmark?.drawdownRate)) },
+    { label: 'Wins, strategy exits', values: results.map(({ metrics }) => wins(metrics.trades?.strategy)) },
+    { label: 'Wins, including forced exits', values: results.map(({ metrics }) => wins(metrics.trades?.all)) },
+  ])
+
+  function inr(paise: number | undefined) {
+    return paise === undefined ? 'Unavailable' : money.format(paise / 100)
+  }
+
+  function rate(value: number | undefined) {
+    return value === undefined ? 'Unavailable' : percent.format(value)
+  }
+
+  function wins(counts: TradeCounts | undefined) {
+    if (!counts) return 'Unavailable'
+    const winRate = counts.closed ? rate(counts.wins / counts.closed) : 'win rate unavailable'
+    return `${counts.wins} of ${counts.closed} (${winRate})`
+  }
+
+  function optionLabel(run: ReplaySummary) {
+    return `Run #${run.id} · ${marketDate(run.sessionDate)} · ${run.config.fastPeriod}/${run.config.slowPeriod} candles`
+  }
+
+  async function read<T>(path: string, signal: AbortSignal): Promise<T> {
+    const response = await fetch(path, { cache: 'no-store', signal })
+    if (response.status === 401) throw expiredSession
+    if (response.status === 404) throw new Error('A selected replay is unavailable. Refresh the saved runs.')
+    if (!response.ok) throw new Error('The replay service could not load the saved data.')
+    return response.json()
+  }
+
+  async function load(kind: typeof pending, update: (signal: AbortSignal) => Promise<void>) {
+    if (request) return
+    const controller = new AbortController()
+    request = controller
+    pending = kind
+    busy = true
+    failure = ''
+    results = []
+    try {
+      await update(controller.signal)
+    } catch (error) {
+      if (controller.signal.aborted) return
+      failure = error instanceof TypeError
+        ? 'The replay connection was interrupted.'
+        : error instanceof Error ? error.message : 'Saved replays are unavailable.'
+      if (error === expiredSession) onSignedOut?.()
+    } finally {
+      controller.abort()
+      request = undefined
+      busy = false
+    }
+  }
+
+  function loadHistory() {
+    return load('history', async (signal) => {
+      const history = await read<ReplaySummary[]>('/api/replays/history', signal)
+      if (signal.aborted) return
+      runs = history.filter((run) => run.status === 'completed')
+      if (!runs.some((run) => run.id === firstId)) firstId = undefined
+      if (!runs.some((run) => run.id === secondId)) secondId = undefined
+    })
+  }
+
+  function compare() {
+    if (!canCompare) return
+    return load('results', async (signal) => {
+      const pair = await Promise.all([firstId, secondId].map((id) =>
+        read<ReplayResult>(`/api/replays/${id}`, signal)))
+      if (signal.aborted) return
+      results = pair.map((run) => ({ run, metrics: summarizeReplay(run) }))
+    })
+  }
+
+  function clearResults() {
+    results = []
+    failure = ''
+  }
+
+  onMount(() => {
+    void loadHistory()
+    return () => request?.abort()
+  })
+</script>
+
+<section class="panel" aria-labelledby="compare-title">
+  <header class="panel-heading">
+    <h1 id="compare-title">Compare saved replays</h1>
+    <button type="button" class="secondary" disabled={busy} onclick={loadHistory}>Refresh saved runs</button>
+  </header>
+
+  <div class="comparison">
+    {#if runs.length >= 2}
+      <form onsubmit={(event) => { event.preventDefault(); void compare() }}>
+        <label>First replay
+          <select bind:value={firstId} disabled={busy} onchange={clearResults}>
+            <option value={undefined}>Choose a replay</option>
+            {#each runs as run (run.id)}
+              <option value={run.id} disabled={run.id === secondId}>{optionLabel(run)}</option>
+            {/each}
+          </select>
+        </label>
+        <label>Second replay
+          <select bind:value={secondId} disabled={busy} onchange={clearResults}>
+            <option value={undefined}>Choose a replay</option>
+            {#each runs as run (run.id)}
+              <option value={run.id} disabled={run.id === firstId}>{optionLabel(run)}</option>
+            {/each}
+          </select>
+        </label>
+        <button type="submit" disabled={!canCompare || busy}>Compare runs</button>
+      </form>
+    {:else if !busy && !failure}
+      <p>Complete at least two replays to compare their results.</p>
+    {/if}
+
+    {#if busy}
+      <p class="muted" role="status">{pending === 'history' ? 'Loading saved replays…' : 'Loading comparison…'}</p>
+    {:else if failure}
+      <div class="failure">
+        <p class="warning" role="alert">{failure}</p>
+        <button type="button" class="secondary" onclick={pending === 'history' ? loadHistory : compare}>Retry</button>
+      </div>
+    {/if}
+
+    {#if results.length}
+      <p class="muted" role="status">Comparison loaded for runs #{results[0].run.id} and #{results[1].run.id}.</p>
+      <table aria-label="Saved replay settings and results">
+        <thead>
+          <tr>
+            <th scope="col">Metric</th>
+            {#each results as { run } (run.id)}
+              <th scope="col"><a href={`/replay?run=${run.id}`}>Run #{run.id}</a></th>
+            {/each}
+          </tr>
+        </thead>
+        <tbody>
+          {#each rows as row (row.label)}
+            <tr>
+              <th scope="row">{row.label}</th>
+              <td>{row.values[0]}</td>
+              <td>{row.values[1]}</td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+      <p class="muted">Buy-and-hold uses the same starting cash. It buys whole shares at the first available open, keeps leftover cash and sells at the last available close. Drawdown uses starting equity and available candle closes.</p>
+      <p class="muted">The Infosys replay uses zero charges and zero slippage, so gross and net P&amp;L are equal. Benchmark and win counts use this replay model.</p>
+    {/if}
+  </div>
+</section>
+
+<style>
+  .comparison { display: grid; gap: 12px; padding: 12px 16px 16px; }
+  form, .failure { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; }
+  label { display: grid; flex: 1 1 13rem; min-width: 0; gap: 4px; color: var(--quiet); font-size: 13px; }
+  select {
+    min-height: 42px;
+    min-width: 0;
+    padding: 4px 8px;
+    color: var(--ink);
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    font: inherit;
+  }
+  table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+  th, td { padding: 7px 8px; text-align: start; border-bottom: 1px solid var(--grid); overflow-wrap: anywhere; }
+  thead th { background: var(--shelf); }
+  tbody th { font-weight: 550; }
+</style>
