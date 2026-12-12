@@ -16,6 +16,10 @@ export interface Snapshot {
   revision: string
   adjustmentPolicy: string
   sessionDate: string
+  range?: {
+    calendarId: string
+    days: { sessionDate: string; startsAt: string | null; endsAt: string | null }[]
+  }
   expectedCount: number
   observedCount: number
   candles: Candle[]
@@ -96,8 +100,9 @@ export async function loadSnapshot(
   const response = await fetch(endpoint, { signal, cache: 'no-store' })
 
   if (response.status === 401) return { kind: 'signed-out' }
-  if (response.status === 404) {
-    return { kind: 'unavailable', reason: 'The selected snapshot is unavailable.' }
+  if (response.status === 400 || response.status === 404) {
+    const body = await response.json().catch(() => null) as { error?: string } | null
+    return { kind: 'unavailable', reason: body?.error ?? 'The selected snapshot is unavailable.' }
   }
   if (response.status === 503) {
     return { kind: 'unavailable', reason: 'The market data store is currently unavailable.' }

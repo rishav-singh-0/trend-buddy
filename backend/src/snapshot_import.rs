@@ -16,6 +16,11 @@ use crate::market_data::{self, StoredCandle};
 const MINUTE: i64 = 60;
 const REGULAR_MINUTES: usize = 375;
 const MAX_UPLOAD_ROWS: usize = REGULAR_MINUTES * 2;
+// See the exchange source links in backend/README.md.
+const RANGE_CALENDAR_ID: &str = "nse-cm-2026-11-23-to-30-v1";
+const RANGE_CALENDAR_MONTH: &str = "2026-11";
+const FIRST_VERIFIED_DAY: u32 = 23;
+const LAST_VERIFIED_DAY: u32 = 30;
 const DEFAULT_PRICE_SCALE: i16 = 6;
 pub(crate) const RECORDED_SOURCE: &str = "recorded-demo";
 pub(crate) const RECORDED_POLICY: &str = "synthetic";
@@ -28,9 +33,17 @@ pub struct Upload {
     interval: String,
     source: String,
     adjustment_policy: String,
-    session_date: String,
+    session_date: Option<String>,
     session_kind: String,
     instrument: Option<InstrumentDeclaration>,
+    candles: Option<Vec<UploadCandle>>,
+    sessions: Option<Vec<DailyUpload>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DailyUpload {
+    session_date: String,
     candles: Vec<UploadCandle>,
 }
 
@@ -93,6 +106,31 @@ impl Session {
     }
 }
 
+#[derive(FromRow, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RangeDay {
+    session_date: NaiveDate,
+    starts_at: Option<DateTime<Utc>>,
+    ends_at: Option<DateTime<Utc>>,
+}
+
+impl RangeDay {
+    fn regular(session: &Session) -> Self {
+        Self {
+            session_date: session.date,
+            starts_at: Some(session.starts_at),
+            ends_at: Some(session.ends_at),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RangeCoverage {
+    calendar_id: String,
+    days: Vec<RangeDay>,
+}
+
 #[derive(FromRow)]
 struct Instrument {
     id: i64,
@@ -134,6 +172,8 @@ pub struct Snapshot {
     revision: String,
     adjustment_policy: String,
     session_date: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    range: Option<RangeCoverage>,
     expected_count: usize,
     observed_count: usize,
     gaps: Vec<Gap>,
@@ -159,7 +199,7 @@ pub async fn publish(
     payload: Result<Json<Upload>, JsonRejection>,
 ) -> Result<(StatusCode, Json<PublishedSnapshot>), ApiError> {
     let Json(upload) = payload.map_err(|error| api_error(error.status(), error.body_text()))?;
-    let session = validate_upload(&upload)?;
+    let (inputs, range) = validate_upload(&upload)?;
     let registration = upload
         .instrument
         .as_ref()
@@ -244,7 +284,19 @@ pub async fn publish(
         return Err(invalid("The existing candle series uses fractional volume"));
     }
 
-    let candles = normalize_candles(&upload.candles, &session, series.price_scale)?;
+    let mut session_candles = Vec::with_capacity(inputs.len());
+    for (session, rows) in inputs {
+        let candles = normalize_candles(rows, &session, series.price_scale).map_err(
+            |(status, Json(error))| {
+                if range.is_some() {
+                    api_error(status, format!("{}: {}", session.date, error.error))
+                } else {
+                    (status, Json(error))
+                }
+            },
+        )?;
+        session_candles.push((session, candles));
+    }
     let metadata = SnapshotMetadata {
         symbol: upload.symbol,
         currency: instrument.currency,
@@ -252,7 +304,7 @@ pub async fn publish(
         adjustment_policy: upload.adjustment_policy,
         price_scale: series.price_scale,
     };
-    publish_revision(transaction, series.id, metadata, session, candles).await
+    publish_revision(transaction, series.id, metadata, session_candles, range).await
 }
 
 pub(crate) async fn publish_recorded_capture(
@@ -310,17 +362,39 @@ pub(crate) async fn publish_recorded_capture(
             "Recorded candle timestamps must align to whole minutes",
         ));
     }
-    publish_revision(transaction, series_id, metadata, session, candles).await
+    publish_revision(
+        transaction,
+        series_id,
+        metadata,
+        vec![(session, candles)],
+        None,
+    )
+    .await
 }
 
 async fn publish_revision(
     mut transaction: Transaction<'_, Postgres>,
     series_id: i64,
     metadata: SnapshotMetadata,
-    session: Session,
-    candles: Vec<StoredCandle>,
+    sessions: Vec<(Session, Vec<StoredCandle>)>,
+    range: Option<RangeCoverage>,
 ) -> Result<(StatusCode, Json<PublishedSnapshot>), ApiError> {
-    let hash = content_hash(&metadata, &session, &candles);
+    let (first, first_candles) = sessions.first().expect("validated session input");
+    let (last, _) = sessions.last().expect("validated session input");
+    let hash = if let Some(coverage) = &range {
+        let mut hash = Sha256::new();
+        hash.update(b"trend-buddy/historical-range-snapshot/v1\0");
+        hash.update((coverage.calendar_id.len() as u32).to_be_bytes());
+        hash.update(coverage.calendar_id.as_bytes());
+        // Each regular session contributes its bounds and normalized candles.
+        // The pinned calendar and the outer session dates determine every closed date.
+        for (session, candles) in &sessions {
+            hash.update(content_hash(&metadata, session, candles));
+        }
+        hash.finalize()
+    } else {
+        content_hash(&metadata, first, first_candles)
+    };
 
     // The unique hash is the publication lock. A competing retry waits for the first
     // transaction, and can report reuse only once the complete revision has committed.
@@ -340,26 +414,59 @@ async fn publish_revision(
         )
         .bind(revision_id)
         .bind(series_id)
-        .bind(session.starts_at)
-        .bind(session.ends_at)
+        .bind(first.starts_at)
+        .bind(last.ends_at)
         .execute(&mut *transaction)
         .await
         .map_err(database_error)?;
+
+        if let Some(coverage) = &range {
+            sqlx::query(
+                "INSERT INTO snapshot_ranges (snapshot_revision_id, series_id, calendar_id)
+                 VALUES ($1, $2, $3)",
+            )
+            .bind(revision_id)
+            .bind(series_id)
+            .bind(&coverage.calendar_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(database_error)?;
+
+            let mut insert = QueryBuilder::<Postgres>::new(
+                "INSERT INTO snapshot_range_days
+                 (snapshot_revision_id, session_date, starts_at, ends_at) ",
+            );
+            insert.push_values(&coverage.days, |mut row, day| {
+                row.push_bind(revision_id)
+                    .push_bind(day.session_date)
+                    .push_bind(day.starts_at)
+                    .push_bind(day.ends_at);
+            });
+            insert
+                .build()
+                .persistent(false)
+                .execute(&mut *transaction)
+                .await
+                .map_err(database_error)?;
+        }
 
         let mut insert = QueryBuilder::<Postgres>::new(
             "INSERT INTO historical_candles
              (snapshot_revision_id, series_id, starts_at, open_price, high_price, low_price, close_price, volume) ",
         );
-        insert.push_values(&candles, |mut row, candle| {
-            row.push_bind(revision_id)
-                .push_bind(series_id)
-                .push_bind(candle.starts_at)
-                .push_bind(candle.open_price)
-                .push_bind(candle.high_price)
-                .push_bind(candle.low_price)
-                .push_bind(candle.close_price)
-                .push_bind(candle.volume);
-        });
+        insert.push_values(
+            sessions.iter().flat_map(|(_, candles)| candles),
+            |mut row, candle| {
+                row.push_bind(revision_id)
+                    .push_bind(series_id)
+                    .push_bind(candle.starts_at)
+                    .push_bind(candle.open_price)
+                    .push_bind(candle.high_price)
+                    .push_bind(candle.low_price)
+                    .push_bind(candle.close_price)
+                    .push_bind(candle.volume);
+            },
+        );
         insert
             .build()
             .persistent(false)
@@ -370,7 +477,11 @@ async fn publish_revision(
 
     transaction.commit().await.map_err(database_error)?;
     let created = revision.is_some();
-    let snapshot = snapshot(metadata, format!("{hash:x}"), session, candles);
+    let (session, candles) = sessions
+        .into_iter()
+        .next()
+        .expect("validated session input");
+    let snapshot = snapshot(metadata, format!("{hash:x}"), session, candles, range);
     let status = if created {
         StatusCode::CREATED
     } else {
@@ -387,6 +498,9 @@ pub(crate) struct StoredSnapshot {
     pub(crate) series_id: i64,
     pub(crate) starts_at: DateTime<Utc>,
     pub(crate) ends_at: DateTime<Utc>,
+    calendar_id: Option<String>,
+    #[sqlx(skip)]
+    range: Option<RangeCoverage>,
 }
 
 #[derive(FromRow)]
@@ -407,6 +521,8 @@ pub(crate) struct CatalogEntry {
     revision: String,
     first_date: NaiveDate,
     last_date: NaiveDate,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_dates: Option<Vec<NaiveDate>>,
 }
 
 pub(crate) async fn catalog(
@@ -416,7 +532,10 @@ pub(crate) async fn catalog(
         "SELECT instrument.symbol, source.code AS source, series.adjustment_policy,
                 encode(revision.content_hash, 'hex') AS revision,
                 (coverage.starts_at AT TIME ZONE 'Asia/Kolkata')::date AS first_date,
-                ((coverage.ends_at - interval '1 microsecond') AT TIME ZONE 'Asia/Kolkata')::date AS last_date
+                ((coverage.ends_at - interval '1 microsecond') AT TIME ZONE 'Asia/Kolkata')::date AS last_date,
+                (SELECT array_agg(day.session_date ORDER BY day.session_date)
+                 FROM snapshot_range_days day
+                 WHERE day.snapshot_revision_id = revision.id AND day.starts_at IS NOT NULL) AS session_dates
          FROM snapshot_revisions revision
          JOIN snapshot_series coverage ON coverage.snapshot_revision_id = revision.id
          JOIN candle_series series ON series.id = coverage.series_id
@@ -495,6 +614,7 @@ async fn read(
         revision.to_ascii_lowercase(),
         session,
         candles,
+        stored.range,
     )))
 }
 
@@ -509,9 +629,9 @@ pub(crate) async fn resolve(
             "Provide a 64-digit hexadecimal revision",
         ));
     }
-    let stored: StoredSnapshot = sqlx::query_as(
+    let mut stored: StoredSnapshot = sqlx::query_as(
         "SELECT revision.id AS revision_id, series.id AS series_id, coverage.starts_at,
-                coverage.ends_at, instrument.symbol, instrument.currency, source.code AS source,
+                coverage.ends_at, ranges.calendar_id, instrument.symbol, instrument.currency, source.code AS source,
                 series.adjustment_policy, series.price_scale
          FROM snapshot_revisions revision
          JOIN snapshot_series coverage ON coverage.snapshot_revision_id = revision.id
@@ -519,6 +639,8 @@ pub(crate) async fn resolve(
          JOIN instruments instrument ON instrument.id = series.instrument_id
          JOIN venues venue ON venue.id = instrument.venue_id
          JOIN data_sources source ON source.id = series.data_source_id
+         LEFT JOIN snapshot_ranges ranges ON ranges.snapshot_revision_id = revision.id
+                                         AND ranges.series_id = coverage.series_id
          WHERE revision.content_hash = decode($1, 'hex') AND venue.code = 'NSE'
            AND instrument.asset_class = 'equity' AND series.interval_code = '1m'
            AND series.quantity_scale = 0
@@ -528,13 +650,44 @@ pub(crate) async fn resolve(
            )",
     )
     .bind(revision)
-    .fetch_optional(connection)
+    .fetch_optional(&mut *connection)
     .await
     .map_err(database_error)?
     .ok_or_else(not_found)?;
 
     // A regular NSE session opens and closes on the same calendar date in UTC and IST.
-    let session = if stored.metadata.source == RECORDED_SOURCE
+    let session = if let Some(calendar_id) = stored.calendar_id.take() {
+        let date = date.ok_or_else(|| {
+            api_error(
+                StatusCode::BAD_REQUEST,
+                "Choose a sessionDate for this range revision",
+            )
+        })?;
+        let days: Vec<RangeDay> = sqlx::query_as(
+            "SELECT session_date, starts_at, ends_at FROM snapshot_range_days
+             WHERE snapshot_revision_id = $1 ORDER BY session_date",
+        )
+        .bind(stored.revision_id)
+        .fetch_all(connection)
+        .await
+        .map_err(database_error)?;
+        let day = days
+            .iter()
+            .find(|day| day.session_date == date)
+            .ok_or_else(not_found)?;
+        let (Some(starts_at), Some(ends_at)) = (day.starts_at, day.ends_at) else {
+            return Err(api_error(
+                StatusCode::NOT_FOUND,
+                format!("NSE was closed on {date}. Choose a regular session in this revision"),
+            ));
+        };
+        stored.range = Some(RangeCoverage { calendar_id, days });
+        Session {
+            date,
+            starts_at,
+            ends_at,
+        }
+    } else if stored.metadata.source == RECORDED_SOURCE
         && stored.metadata.adjustment_policy == RECORDED_POLICY
     {
         Session::recorded_window(stored.starts_at, stored.ends_at)
@@ -559,7 +712,11 @@ pub(crate) async fn resolve(
     Ok((stored, session))
 }
 
-fn validate_upload(upload: &Upload) -> Result<Session, ApiError> {
+type DailyInput<'a> = (Session, &'a [UploadCandle]);
+
+fn validate_upload(
+    upload: &Upload,
+) -> Result<(Vec<DailyInput<'_>>, Option<RangeCoverage>), ApiError> {
     if upload.venue != "NSE" || upload.interval != "1m" {
         return Err(invalid(
             "Upload candles for one NSE equity at the 1m interval",
@@ -579,24 +736,119 @@ fn validate_upload(upload: &Upload) -> Result<Session, ApiError> {
             "Provide a source and symbol using 1 to 128 bytes without surrounding whitespace or control characters",
         ));
     }
-    if upload.candles.is_empty() || upload.candles.len() > MAX_UPLOAD_ROWS {
-        return Err(invalid(format!(
-            "Provide 1 to {MAX_UPLOAD_ROWS} candle rows, including any duplicate rows"
-        )));
+    match (&upload.session_date, &upload.candles, &upload.sessions) {
+        (Some(date), Some(candles), None) => {
+            if candles.is_empty() {
+                return Err(invalid("Provide at least one candle row"));
+            }
+            let session = completed_session(upload_date(date)?)?;
+            if session.date.weekday().number_from_monday() > 5 {
+                return Err(invalid("A regular import requires a weekday session date"));
+            }
+            validate_row_count(candles.len())?;
+            Ok((vec![(session, candles)], None))
+        }
+        (None, None, Some(days)) => validate_range(days),
+        _ => Err(invalid(
+            "Provide sessionDate and candles for one session, or sessions for a range",
+        )),
+    }
+}
+
+fn validate_range(
+    days: &[DailyUpload],
+) -> Result<(Vec<DailyInput<'_>>, Option<RangeCoverage>), ApiError> {
+    if !(2..=5).contains(&days.len()) {
+        return Err(invalid(
+            "Provide two to five daily sessions for a range import",
+        ));
+    }
+    let mut inputs = Vec::with_capacity(days.len());
+    for day in days {
+        let date = upload_date(&day.session_date)?;
+        if date.year() != 2026
+            || date.month() != 11
+            || !(FIRST_VERIFIED_DAY..=LAST_VERIFIED_DAY).contains(&date.day())
+        {
+            return Err(invalid(format!(
+                "NSE session {date} is unverified for range imports. Use verified dates from {RANGE_CALENDAR_MONTH}-23 through {RANGE_CALENDAR_MONTH}-30",
+            )));
+        }
+        if is_closed(date) {
+            return Err(invalid(format!(
+                "NSE was closed on {date}. Omit this date from sessions"
+            )));
+        }
+        if inputs
+            .last()
+            .is_some_and(|(previous, _): &DailyInput<'_>| previous.date >= date)
+        {
+            return Err(invalid(format!(
+                "List each session once in ascending order. Check {date}"
+            )));
+        }
+        validate_row_count(day.candles.len())?;
+        inputs.push((completed_session(date)?, day.candles.as_slice()));
+    }
+    if inputs.iter().all(|(_, candles)| candles.is_empty()) {
+        return Err(invalid("Provide at least one candle row across the range"));
     }
 
-    let date = NaiveDate::parse_from_str(&upload.session_date, "%Y-%m-%d")
-        .ok()
-        .filter(|date| upload.session_date.len() == 10 && date.to_string() == upload.session_date)
-        .ok_or_else(|| invalid("Use YYYY-MM-DD for the session date"))?;
-    if date.weekday().number_from_monday() > 5 {
-        return Err(invalid("A regular import requires a weekday session date"));
+    let first = inputs.first().expect("validated range length").0.date;
+    let last = inputs.last().expect("validated range length").0.date;
+    let mut coverage = Vec::new();
+    let mut included = inputs.iter();
+    for date in first.iter_days().take_while(|date| *date <= last) {
+        let day = if is_closed(date) {
+            RangeDay {
+                session_date: date,
+                starts_at: None,
+                ends_at: None,
+            }
+        } else {
+            let (session, _) = included.next().filter(|(session, _)| session.date == date)
+                .ok_or_else(|| invalid(format!(
+                    "Declare the regular session {date}. Use an empty candles array if the source has no candles for this date",
+                )))?;
+            RangeDay::regular(session)
+        };
+        coverage.push(day);
     }
+    Ok((
+        inputs,
+        Some(RangeCoverage {
+            calendar_id: RANGE_CALENDAR_ID.into(),
+            days: coverage,
+        }),
+    ))
+}
+
+fn upload_date(value: &str) -> Result<NaiveDate, ApiError> {
+    parse_session_date(value).map_err(|(_, Json(error))| invalid(error.error))
+}
+
+fn completed_session(date: NaiveDate) -> Result<Session, ApiError> {
     let session = Session::regular(date);
     if session.ends_at > DateTime::<Utc>::from(SystemTime::now()) {
-        return Err(invalid("The declared session must have ended"));
+        return Err(invalid(format!(
+            "The declared session {date} must have ended"
+        )));
     }
     Ok(session)
+}
+
+fn validate_row_count(count: usize) -> Result<(), ApiError> {
+    if count > MAX_UPLOAD_ROWS {
+        return Err(invalid(format!(
+            "Provide up to {MAX_UPLOAD_ROWS} candle rows per session, including any duplicate rows",
+        )));
+    }
+    Ok(())
+}
+
+fn is_closed(date: NaiveDate) -> bool {
+    // Only called within the verified calendar window. The 28 November mock was not live.
+    matches!(date.day(), 24 | 28 | 29)
 }
 
 fn valid_label(label: &str) -> bool {
@@ -743,6 +995,7 @@ fn snapshot(
     revision: String,
     session: Session,
     rows: Vec<StoredCandle>,
+    range: Option<RangeCoverage>,
 ) -> Snapshot {
     let factor = 10_f64.powi(metadata.price_scale.into());
     let mut next = session.starts_at.timestamp();
@@ -787,6 +1040,7 @@ fn snapshot(
         revision,
         adjustment_policy: metadata.adjustment_policy,
         session_date: session.date.to_string(),
+        range,
         expected_count: (session.ends_at - session.starts_at).num_minutes() as usize,
         observed_count: candles.len(),
         gaps,
@@ -837,40 +1091,51 @@ mod tests {
     use super::*;
     use sqlx::postgres::PgPoolOptions;
 
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Method, Request};
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    const SNAPSHOTS: &str = "/api/market-data/snapshots";
+
+    async fn request(
+        router: &axum::Router,
+        method: Method,
+        path: &str,
+        body: Body,
+    ) -> anyhow::Result<(StatusCode, Value)> {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("Host", "127.0.0.1:8080")
+                    .header("Content-Type", "application/json")
+                    .body(body)?,
+            )
+            .await?;
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 256 * 1024).await?;
+        Ok((status, serde_json::from_slice(&body)?))
+    }
+
+    async fn upload(router: &axum::Router, body: &Value) -> anyhow::Result<(StatusCode, Value)> {
+        request(
+            router,
+            Method::POST,
+            SNAPSHOTS,
+            Body::from(body.to_string()),
+        )
+        .await
+    }
+
     #[sqlx::test]
     #[ignore = "requires a TimescaleDB DATABASE_URL with permission to create test databases"]
     async fn first_upload_opens_a_snapshot_and_registers_its_symbol(
         pool: PgPool,
     ) -> anyhow::Result<()> {
-        use axum::body::{Body, to_bytes};
-        use axum::http::Request;
-        use serde_json::{Value, json};
-        use tower::ServiceExt;
-
         let router = crate::app(pool, crate::auth::Auth::Local);
-        let send = |method, path: String, body: Body| async {
-            let response = router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(method)
-                        .uri(path)
-                        .header("Host", "127.0.0.1:8080")
-                        .header("Content-Type", "application/json")
-                        .body(body)?,
-                )
-                .await?;
-            let status = response.status();
-            let body = to_bytes(response.into_body(), 64 * 1024).await?;
-            anyhow::Ok((status, serde_json::from_slice::<Value>(&body)?))
-        };
-        let upload = |body: &Value| {
-            send(
-                axum::http::Method::POST,
-                "/api/market-data/snapshots".into(),
-                Body::from(body.to_string()),
-            )
-        };
         let mut file = json!({
             "symbol": "INFY", "venue": "NSE", "interval": "1m",
             "source": "Trader archive", "adjustmentPolicy": "raw",
@@ -888,17 +1153,17 @@ mod tests {
         ] {
             let mut bad_metadata = file.clone();
             bad_metadata["instrument"][field] = value;
-            let (status, rejected) = upload(&bad_metadata).await?;
+            let (status, rejected) = upload(&router, &bad_metadata).await?;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
             assert!(rejected["error"].as_str().unwrap().contains(field));
         }
 
         let mut bad_candle = file.clone();
         bad_candle["candles"][0]["volume"] = json!(-1);
-        let (status, rejected) = upload(&bad_candle).await?;
+        let (status, rejected) = upload(&router, &bad_candle).await?;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(rejected["error"].as_str().unwrap().contains("Candle 1"));
-        let (status, missing) = upload(&legacy).await?;
+        let (status, missing) = upload(&router, &legacy).await?;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(
             missing["error"]
@@ -907,7 +1172,7 @@ mod tests {
                 .contains("instrument.tickSize")
         );
 
-        let (first, retry) = tokio::join!(upload(&file), upload(&file));
+        let (first, retry) = tokio::join!(upload(&router, &file), upload(&router, &file));
         let (status, published) = first?;
         let (retry_status, reused) = retry?;
         assert!(
@@ -917,9 +1182,10 @@ mod tests {
         );
         assert_eq!(published["revision"], reused["revision"]);
         let revision = published["revision"].as_str().unwrap();
-        let (status, opened) = send(
-            axum::http::Method::GET,
-            format!("/api/market-data/snapshots/{revision}"),
+        let (status, opened) = request(
+            &router,
+            Method::GET,
+            &format!("{SNAPSHOTS}/{revision}"),
             Body::empty(),
         )
         .await?;
@@ -938,9 +1204,151 @@ mod tests {
             ])
         );
 
-        let (status, reused) = upload(&legacy).await?;
+        let (status, reused) = upload(&router, &legacy).await?;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(reused["revision"], revision);
+        Ok(())
+    }
+
+    #[sqlx::test]
+    #[ignore = "requires a TimescaleDB DATABASE_URL with permission to create test databases"]
+    async fn range_revision_opens_each_declared_day_independently(
+        pool: PgPool,
+    ) -> anyhow::Result<()> {
+        let router = crate::app(pool, crate::auth::Auth::Local);
+        let mut file = json!({
+            "symbol": "INFY", "venue": "NSE", "interval": "1m",
+            "source": "Test archive", "adjustmentPolicy": "raw", "sessionKind": "regular",
+            "instrument": {"tickSize": "0.05", "lotSize": 1},
+            "sessions": [
+                {"sessionDate":"2026-11-26","candles":[
+                    {"time":1795664700,"open":100,"high":100,"low":100,"close":100,"volume":10}
+                ]},
+                {"sessionDate":"2026-11-27","candles":[]},
+                {"sessionDate":"2026-11-30","candles":[
+                    {"time":1796010300,"open":101,"high":101,"low":101,"close":101,"volume":11}
+                ]}
+            ]
+        });
+
+        let mut incomplete = file.clone();
+        incomplete["sessions"].as_array_mut().unwrap().remove(1);
+        let (status, rejected) = upload(&router, &incomplete).await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            rejected["error"]
+                .as_str()
+                .unwrap()
+                .contains("Declare the regular session 2026-11-27")
+        );
+        let (_, catalog) = request(&router, Method::GET, SNAPSHOTS, Body::empty()).await?;
+        assert_eq!(catalog, json!([]));
+
+        let (first, retry) = tokio::join!(upload(&router, &file), upload(&router, &file));
+        let (status, published) = first?;
+        let (retry_status, reused) = retry?;
+        assert!(
+            (status == StatusCode::CREATED && retry_status == StatusCode::OK)
+                || (status == StatusCode::OK && retry_status == StatusCode::CREATED),
+            "Expected creation and reuse, got {status} {published} and {retry_status} {reused}"
+        );
+        assert_eq!(published["revision"], reused["revision"]);
+        assert_eq!(published["sessionDate"], "2026-11-26");
+        assert_eq!(published["observedCount"], 1);
+        let revision = published["revision"].as_str().unwrap();
+        let read = |date: &str| format!("{SNAPSHOTS}/{revision}?sessionDate={date}");
+
+        let (status, empty) =
+            request(&router, Method::GET, &read("2026-11-27"), Body::empty()).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(empty["revision"], revision);
+        assert_eq!(empty["expectedCount"], 375);
+        assert_eq!(empty["observedCount"], 0);
+        assert_eq!(
+            empty["gaps"],
+            json!([{"first":1795751100,"last":1795773540,"count":375}])
+        );
+        assert_eq!(empty["range"]["calendarId"], "nse-cm-2026-11-23-to-30-v1");
+        assert_eq!(
+            empty["range"]["days"][2],
+            json!({"sessionDate":"2026-11-28","startsAt":null,"endsAt":null})
+        );
+        assert_eq!(
+            empty["range"]["days"][4],
+            json!({
+                "sessionDate":"2026-11-30","startsAt":"2026-11-30T03:45:00Z","endsAt":"2026-11-30T10:00:00Z"
+            })
+        );
+
+        let (status, closed) =
+            request(&router, Method::GET, &read("2026-11-28"), Body::empty()).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(closed["error"].as_str().unwrap().contains("closed"));
+        let (status, _) = request(&router, Method::GET, &read("2026-11-25"), Body::empty()).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (_, catalog) = request(&router, Method::GET, SNAPSHOTS, Body::empty()).await?;
+        assert_eq!(
+            catalog[0]["sessionDates"],
+            json!(["2026-11-26", "2026-11-27", "2026-11-30"])
+        );
+
+        file["sessions"][2]["candles"][0]["volume"] = json!(12);
+        let (status, correction) = upload(&router, &file).await?;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_ne!(correction["revision"], revision);
+        let (status, original) =
+            request(&router, Method::GET, &read("2026-11-30"), Body::empty()).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(original["observedCount"], 1);
+        assert_eq!(original["candles"][0]["volume"], 11);
+
+        let selection = json!({
+            "fastPeriod": 2,
+            "slowPeriod": 5,
+            "selection": {"symbol": "INFY", "sessionDate": "2026-11-30", "revision": revision}
+        });
+        let (status, run) = request(
+            &router,
+            Method::POST,
+            "/api/replays",
+            Body::from(selection.to_string()),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{run}");
+        assert_eq!(run["revision"], revision);
+        assert_eq!(run["sessionDate"], "2026-11-30");
+        assert_eq!(run["totalSteps"], 375);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn range_upload_reports_closed_and_unverified_dates_before_database_access()
+    -> anyhow::Result<()> {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://unused@localhost/unused")
+            .unwrap();
+        pool.close().await;
+        for (date, reason) in [("2026-11-24", "closed"), ("2026-11-08", "unverified")] {
+            let upload = serde_json::from_str::<Upload>(
+                &json!({
+                    "symbol": "INFY", "venue": "NSE", "interval": "1m",
+                    "source": "test", "adjustmentPolicy": "raw", "sessionKind": "regular",
+                    "sessions": [
+                        {"sessionDate": date, "candles": []},
+                        {"sessionDate": "2026-11-25", "candles": []}
+                    ]
+                })
+                .to_string(),
+            )?;
+            let Err((status, Json(body))) = publish(State(pool.clone()), Ok(Json(upload))).await
+            else {
+                panic!("the date {date} should be rejected");
+            };
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(body.error.contains(date), "{}", body.error);
+            assert!(body.error.contains(reason), "{}", body.error);
+        }
         Ok(())
     }
 

@@ -18,7 +18,7 @@
     onSessionExpired: () => void
   } = $props()
 
-  const maxUploadBytes = 256 * 1024
+  const maxUploadBytes = 1024 * 1024
   let files = $state<FileList>()
   let submitting = $state(false)
   let error = $state('')
@@ -54,7 +54,7 @@
       return
     }
     if (file.size > maxUploadBytes) {
-      error = 'Choose a JSON file no larger than 256 KiB.'
+      error = 'Choose a JSON file no larger than 1 MiB.'
       return
     }
 
@@ -78,7 +78,7 @@
         const body = await response.json().catch(() => null) as { error?: string } | null
         if (!signal.aborted) {
           error = body?.error ?? (response.status === 413
-            ? 'Choose a JSON file no larger than 256 KiB.'
+            ? 'Choose a JSON file no larger than 1 MiB.'
             : 'The snapshot could not be imported. Try again.')
         }
         return
@@ -104,7 +104,7 @@
     <span class="muted">NSE · 1 minute</span>
   </header>
   <div class="import-body">
-    <p class="muted" id="snapshot-import-help">Upload a JSON file with one-minute candles you’re authorized to use from a completed NSE cash-equity session, from 09:15 to 15:30 IST. For a new symbol, include its tick size and lot size in the instrument field.</p>
+    <p class="muted" id="snapshot-import-help">Upload a JSON file with one-minute candles you’re authorized to use for one NSE cash equity, from completed 09:15–15:30 IST sessions. For a new symbol, include its tick size and lot size in the instrument field.</p>
     <form onsubmit={upload}>
       <label for="snapshot-file">Snapshot JSON</label>
       <div class="upload-controls">
@@ -123,6 +123,8 @@
       <p>For a new symbol, set <code>instrument.tickSize</code> to the minimum price increment, using a positive decimal with up to six places. Set <code>instrument.lotSize</code> to the number of shares per lot, using a positive integer. New instruments use INR. You can omit <code>instrument</code> for a symbol already in the catalog.</p>
       <p>Use <code>raw</code> or <code>unknown</code> for the adjustment policy. Use UTC epoch seconds at the start of each minute, positive decimal prices, and integer volume. Plain decimal numbers and quoted decimal prices are accepted.</p>
       <pre><code>{example}</code></pre>
+      <p>For a range, replace the top-level <code>sessionDate</code> and <code>candles</code> with a <code>sessions</code> array. Each entry has its own <code>sessionDate</code> and <code>candles</code>. The verified range covers 23–30 November 2026.</p>
+      <p>List two or more sessions in date order. Include every regular date between the first and last date. Skip 24, 28 and 29 November, when the exchange was closed. Use an empty <code>candles</code> array for a regular session with no data.</p>
     </details>
   </div>
 </section>

@@ -8,6 +8,7 @@
     revision: string
     firstDate: string
     lastDate: string
+    sessionDates?: string[]
   }
 
   let { example, importedRevision, onOpen, onSignedOut }: {
@@ -55,6 +56,7 @@
         if (importedEntry) {
           symbol = importedEntry.symbol
           pickRevision(imported)
+          if (importedEntry.sessionDates) date = importedEntry.firstDate
         }
       }
     } catch {
@@ -106,7 +108,15 @@
       {/if}
       {#if selected}
         <label>Session date
-          <input type="date" required min={selected.firstDate} max={selected.lastDate} bind:value={date} />
+          {#if selected.sessionDates}
+            <select required bind:value={date}>
+              {#each selected.sessionDates as sessionDate (sessionDate)}
+                <option value={sessionDate}>{marketDate(sessionDate)}</option>
+              {/each}
+            </select>
+          {:else}
+            <input type="date" required min={selected.firstDate} max={selected.lastDate} bind:value={date} />
+          {/if}
         </label>
         <button class="secondary" type="submit">Review session coverage</button>
       {/if}

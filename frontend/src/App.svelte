@@ -369,6 +369,17 @@
           <dl class="snapshot-meta">
             <div><dt>Source</dt><dd>{snapshot.source}</dd></div>
             <div><dt>Interval</dt><dd>1 minute</dd></div>
+            {#if snapshot.range}
+              {@const firstDay = snapshot.range.days[0]}
+              {@const lastDay = snapshot.range.days.at(-1)}
+              {@const closedDates = snapshot.range.days.filter((day) => day.startsAt === null)}
+              {#if firstDay && lastDay}
+                <div><dt>Revision dates</dt><dd>{marketDate(firstDay.sessionDate)} to {marketDate(lastDay.sessionDate)}</dd></div>
+              {/if}
+              {#if closedDates.length}
+                <div><dt>Exchange closures in this revision</dt><dd>{closedDates.map((day) => marketDate(day.sessionDate)).join(', ')}</dd></div>
+              {/if}
+            {/if}
             <div>
               <dt>Observed range in IST</dt>
               <dd>{first && last ? `${marketTime(first.time)} to ${marketTime(last.time)}` : 'No candles'}</dd>

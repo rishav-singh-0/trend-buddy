@@ -40,3 +40,56 @@ Each recorded fill below was for one share with ₹0.00 commission. Times are ev
 | Market order due at the first missing open | Expire at 15:16 IST, `1795772760000000000`. | The decision sees the 15:15 candle close at ₹1,500.10. Initialized → Submitted → Filled at `1795772760000000000` for ₹1,500.10. |
 | Resting ₹100 buy with next open ₹98 | Fill at ₹98 at `1795751220000000000`. | Initialized → Submitted → Accepted at `1795751220000000000`. Filled at `1795751280000000000` for ₹100, before the bar callback. |
 | Resting ₹100 sell with next open ₹102 | Fill at ₹102 at `1795751220000000000`. | Initialized → Submitted → Accepted at `1795751220000000000`. Filled at `1795751280000000000` for ₹100, before the bar callback. |
+
+### Import multiple sessions
+
+The Market Data JSON uploader and `POST /api/market-data/snapshots` also accept
+one NSE cash-equity range. Keep the single-session metadata and use a
+`sessions` array in place of the top-level `sessionDate` and `candles`.
+For example, this payload contains synthetic candles:
+
+```json
+{
+  "symbol": "INFY",
+  "venue": "NSE",
+  "interval": "1m",
+  "source": "Synthetic sample",
+  "adjustmentPolicy": "raw",
+  "sessionKind": "regular",
+  "instrument": {"tickSize": "0.05", "lotSize": 1},
+  "sessions": [
+    {
+      "sessionDate": "2026-11-27",
+      "candles": [{"time": 1795751100, "open": 100, "high": 100, "low": 100, "close": 100, "volume": 1}]
+    },
+    {
+      "sessionDate": "2026-11-30",
+      "candles": [{"time": 1796010300, "open": 101, "high": 101, "low": 101, "close": 101, "volume": 1}]
+    }
+  ]
+}
+```
+
+The verified calendar `nse-cm-2026-11-23-to-30-v1` supports any contiguous
+selection of at least two regular sessions during 23–30 November 2026
+inclusive. The regular dates are 23, 25, 26, 27 and 30 November. The exchange
+holiday on the 24th and the weekend on the 28th–29th are recorded as closed
+when they fall between the first and last selected sessions. Use every regular
+date within the selection, with an empty `candles` array if the source has no
+data for a particular session. At least one candle is required across the
+range. The upload limit is 1 MiB and 750 rows per session, including duplicates.
+
+The verified dates use the equity trading hours, Capital Market holiday
+circular, NSE Clearing trade schedule and the 28 November mock session
+circular. Update the calendar ID whenever the verified calendar changes.
+[NSE market timings](https://www.nseindia.com/static/market-data/market-timings)
+[CMTR71775](https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf)
+[CMPT76729, p. 6](https://nsearchives.nseindia.in/content/circulars/CMPT76729.pdf#page=6)
+[CMTR77645](https://nsearchives.nseindia.com/content/circulars/CMTR77645.pdf)
+
+The upload returns the first session and the shared revision ID.
+`GET /api/market-data/snapshots/{revision}?sessionDate=2026-11-30`
+reads just the selected day's candles and gaps. The `range` field on each
+response includes the calendar ID and the dates with their half-open trading
+windows. Closed days have null bounds. Corrected candles publish a new
+revision. Retrying the same normalized input reuses the existing revision.
