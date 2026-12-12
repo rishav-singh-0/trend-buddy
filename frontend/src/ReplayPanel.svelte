@@ -3,7 +3,7 @@
   import CandleChart, { type CandleMarker } from './CandleChart.svelte'
   import EquityChart from './EquityChart.svelte'
   import ReplayPresets from './ReplayPresets.svelte'
-  import { loadSnapshot, marketDate, marketTime, SECONDS_PER_MINUTE, type Candle, type SnapshotState } from './market-data'
+  import { exampleRevision, exampleSessionDate, loadSnapshot, replaySelectionIssue, marketDate, marketTime, SECONDS_PER_MINUTE, type Candle, type SnapshotState } from './market-data'
 
   import { summarizeReplay, type ReplayResult, type TradeCounts } from './replay-comparison'
   import { validateLookbacks } from './replay-settings'
@@ -51,6 +51,10 @@
   const originId = Number(params.get('from'))
   const hasOrigin = exactRun && Number.isSafeInteger(originId) && originId > 0 && originId !== requestedId
   const setupPath = '/backtests/setup'
+  const draftRevision = params.get('revision')
+  const draftDate = params.get('sessionDate')
+  const draftSymbol = params.get('symbol')
+  const hasDraftSelection = draftRevision !== null || draftDate !== null || draftSymbol !== null
 
   function replayPath(id: number, from?: number) {
     return `/replay?run=${id}${from && from !== id ? `&from=${from}` : ''}`
@@ -122,19 +126,40 @@
   let validPeriods = $derived(validateLookbacks(fastPeriod, slowPeriod))
 
   let coverage = $state<SnapshotState>({ kind: 'loading' })
-  let setupDate = $derived(marketDate(replay?.sessionDate ?? '2025-12-31'))
+  let selectedSnapshot = $derived(coverage.kind === 'ready' ? coverage.snapshot : undefined)
+  let selectionIssue = $derived(selectedSnapshot ? replaySelectionIssue(selectedSnapshot) : '')
+  let setupSelection = $derived.by(() => {
+    if (hasDraftSelection) return { revision: draftRevision, sessionDate: draftDate, symbol: draftSymbol }
+    if (exactRun) return replay && { revision: replay.revision, sessionDate: replay.sessionDate, symbol: replay.symbol }
+    return { revision: exampleRevision, sessionDate: exampleSessionDate, symbol: 'INFY' }
+  })
   let setupCash = $derived(inr(replay?.initialCashPaise ?? 1_000_000))
   let setupCharge = $derived(inr(replay?.chargePaise ?? 0))
   let setupSlippage = $derived(inr(replay?.slippagePaise ?? 0))
 
-  let coveragePath = $derived.by(() => {
-    const returnParams = new URLSearchParams({
-      return: 'backtest-setup',
+  function setupDraft() {
+    const draft = new URLSearchParams({
       fast: fastPeriod?.toString() ?? '',
       slow: slowPeriod?.toString() ?? '',
     })
-    if (exactRun) returnParams.set('run', String(requestedId))
-    return `/market-data?${returnParams}`
+    if (exactRun) draft.set('run', String(requestedId))
+    return draft
+  }
+
+  let coveragePath = $derived.by(() => {
+    const search = setupDraft()
+    search.set('return', 'backtest-setup')
+    if (setupSelection?.revision) search.set('revision', setupSelection.revision)
+    if (setupSelection?.sessionDate) search.set('sessionDate', setupSelection.sessionDate)
+    return `/market-data?${search}`
+  })
+
+  let examplePath = $derived.by(() => {
+    const search = setupDraft()
+    search.set('symbol', 'INFY')
+    search.set('revision', exampleRevision)
+    search.set('sessionDate', exampleSessionDate)
+    return `${setupPath}?${search}`
   })
 
   function useDraftPeriods() {
@@ -256,13 +281,12 @@
       }
       if (response.status === 404 && kind === 'load' && endpoint === '/api/replays') return true
       if (!response.ok) {
-        if (response.status === 404 && kind === 'start') throw new Error('The Infosys snapshot is unavailable.')
-        if (response.status === 404) throw new Error('This saved replay is unavailable.')
-        if (response.status === 503) throw new Error('The replay service is currently unavailable.')
-        if (response.status === 409) {
+        if (kind === 'start' || response.status === 409) {
           const problem = await response.json().catch(() => null)
           throw new Error(typeof problem?.error === 'string' ? problem.error : 'Reload saved progress and retry.')
         }
+        if (response.status === 404) throw new Error('This saved replay is unavailable.')
+        if (response.status === 503) throw new Error('The replay service is currently unavailable.')
         throw new Error(kind === 'advance' ? 'Could not advance the replay.' : 'Could not open the replay.')
       }
       const next: Replay = await response.json()
@@ -306,11 +330,13 @@
   }
 
   function start() {
-    if (!validPeriods) return
+    if (!validPeriods || !selectedSnapshot || selectionIssue) return
+    const { symbol, revision, sessionDate } = selectedSnapshot
+    const selection = hasDraftSelection || exactRun ? { symbol, revision, sessionDate } : undefined
     return query('start', '/api/replays', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(validPeriods),
+      body: JSON.stringify({ ...validPeriods, selection }),
     })
   }
 
@@ -411,27 +437,39 @@
     })
   }
 
-  async function readCoverage(signal: AbortSignal) {
+  async function readCoverage(signal: AbortSignal, revision: string, sessionDate: string, symbol?: string | null) {
     try {
-      const snapshot = await loadSnapshot(signal)
+      const snapshot = await loadSnapshot(signal, revision, sessionDate)
       if (signal.aborted) return
       if (snapshot.kind === 'signed-out') onSignedOut?.()
-      coverage = snapshot
+      coverage = snapshot.kind === 'ready' && symbol && snapshot.snapshot.symbol !== symbol
+        ? { kind: 'unavailable', reason: 'The snapshot belongs to a different symbol. Choose its data in Market Data.' }
+        : snapshot
     } catch {
       if (!signal.aborted) coverage = { kind: 'error' }
     }
   }
 
+  $effect(() => {
+    if (mode !== 'setup' || !setupSelection) return
+    const { revision, sessionDate, symbol } = setupSelection
+    if (!revision || !sessionDate) {
+      coverage = { kind: 'unavailable', reason: 'Choose a snapshot revision and session in Market Data.' }
+      return
+    }
+    coverage = { kind: 'loading' }
+    const controller = new AbortController()
+    void readCoverage(controller.signal, revision, sessionDate, symbol)
+    return () => controller.abort()
+  })
+
   onMount(() => {
-    const coverageRequest = new AbortController()
-    if (mode === 'setup') void readCoverage(coverageRequest.signal)
     if (mode === 'inspector' || exactRun) void load()
     else {
       useDraftPeriods()
       busy = false
     }
     return () => {
-      coverageRequest.abort()
       stopPlaying()
       request?.abort()
       closeStream()
@@ -473,17 +511,17 @@
         <section class="panel" aria-labelledby="replay-data-title">
           <header class="panel-heading"><h2 id="replay-data-title">Market data and coverage</h2></header>
           <div class="setup-content">
-            <dl class="fixed-settings">
-              <div><dt>Stock pool</dt><dd>INFY · NSE</dd></div>
-              <div><dt>Candle snapshot</dt><dd>INFY · {setupDate} · 1 minute</dd></div>
-            </dl>
             {#if coverage.kind === 'ready'}
               {@const { expectedCount, observedCount } = coverage.snapshot}
               <p class="muted" class:warning={observedCount < expectedCount}>{observedCount} of {expectedCount} candles{observedCount < expectedCount ? ` · ${expectedCount - observedCount} missing` : ''}</p>
+              {#if selectionIssue}<p class="warning" role="status">{selectionIssue}</p>{/if}
             {:else}
-              <p class="muted" role="status">{coverage.kind === 'loading' ? 'Checking candle coverage…' : 'Candle coverage is unavailable.'}</p>
+              <p class="muted" role="status">{coverage.kind === 'unavailable' ? coverage.reason : coverage.kind === 'loading' ? 'Checking candle coverage…' : 'Candle coverage is unavailable. Open Market Data to choose a snapshot.'}</p>
             {/if}
-            <a class="button secondary" href={coveragePath}>Check candle coverage</a>
+            <a class="button secondary" href={coveragePath}>Choose market data</a>
+            {#if setupSelection?.revision !== exampleRevision || setupSelection?.sessionDate !== exampleSessionDate}
+              <a href={examplePath}>Use archived Infosys example</a>
+            {/if}
           </div>
         </section>
         <section class="panel" aria-labelledby="replay-assumptions-title">
@@ -504,7 +542,10 @@
         <div class="setup-content">
           <dl class="settings-metrics" aria-live="polite">
             <div><dt>Moving averages</dt><dd>{fastPeriod ?? '—'} / {slowPeriod ?? '—'} candles</dd></div>
-            <div><dt>Snapshot</dt><dd>INFY · {setupDate} · 1 minute</dd></div>
+            <div><dt>Stock pool</dt><dd>{selectedSnapshot ? `${selectedSnapshot.symbol} · ${selectedSnapshot.venue}` : 'Unavailable'}</dd></div>
+            <div><dt>Market session</dt><dd>{selectedSnapshot ? marketDate(selectedSnapshot.sessionDate) : 'Unavailable'}</dd></div>
+            <div><dt>Candle series</dt><dd>{selectedSnapshot ? `${selectedSnapshot.interval} · ${selectedSnapshot.source} · ${selectedSnapshot.adjustmentPolicy}` : 'Unavailable'}</dd></div>
+            <div><dt>Snapshot revision</dt><dd>{#if selectedSnapshot}<code title={selectedSnapshot.revision}>{selectedSnapshot.revision.slice(0, 12)}</code>{:else}Unavailable{/if}</dd></div>
             <div><dt>Starting cash</dt><dd>{setupCash}</dd></div>
             <div><dt>Charges / slippage per fill</dt><dd>{setupCharge} / {setupSlippage}</dd></div>
           </dl>
@@ -518,7 +559,7 @@
           {:else if busy}
             <p role="status">{pending === 'start' ? 'Starting replay…' : 'Loading saved settings…'}</p>
           {/if}
-          <button type="submit" form="backtest-settings" disabled={!validPeriods || busy || (exactRun && !replay)}>Start backtest</button>
+          <button type="submit" form="backtest-settings" disabled={!validPeriods || !selectedSnapshot || Boolean(selectionIssue) || busy || (exactRun && !replay)}>Start backtest</button>
         </div>
       </section>
     </div>

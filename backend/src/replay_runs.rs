@@ -4,6 +4,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -11,6 +12,7 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use futures_util::{Stream, StreamExt, stream};
+use nautilus_model::identifiers::{InstrumentId, Symbol, Venue};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgConnection, PgPool};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -20,8 +22,10 @@ use crate::auth::SessionLease;
 use crate::market_data::{self, StoredCandle};
 use crate::replay_engine::{
     CHARGES_PAISE, INITIAL_CASH_PAISE, ReplayCandle, ReplayConfig, ReplayFrame, SLIPPAGE_PAISE,
-    run_replay,
+    run_replay, validate_input,
 };
+
+use crate::snapshot_import::{self, ApiError, api_error};
 
 pub(crate) const STRATEGY: &str = "infosys-sma-cross-v1";
 const WRITER_LOCK: i64 = 741692584;
@@ -31,7 +35,7 @@ const WORKER_TIMEOUT: Duration = Duration::from_secs(30);
 // The outer joins keep the run and its committed frames readable if its inputs are unavailable.
 const SAVED_RUNS: &str = "
     SELECT run.*, encode(revision.content_hash, 'hex') AS revision, instrument.symbol,
-           venue.code AS venue, instrument.currency, series.interval_code AS interval,
+           venue.code AS venue, instrument.currency, instrument.asset_class, series.interval_code AS interval,
            source.code AS source, series.adjustment_policy, series.price_scale, series.quantity_scale,
            COALESCE(coverage.starts_at <= run.start_time AND coverage.ends_at >= run.end_time, false)
                AND EXISTS (
@@ -68,6 +72,7 @@ struct Run {
     symbol: Option<String>,
     venue: Option<String>,
     currency: Option<String>,
+    asset_class: Option<String>,
     interval: Option<String>,
     source: Option<String>,
     adjustment_policy: Option<String>,
@@ -137,7 +142,12 @@ impl Run {
         if !self.has_saved_candles || self.price_scale.is_none() {
             return Some(ResumeIssue::UnavailableCandles);
         }
-        if self.symbol.as_deref() != Some("INFY")
+        if self
+            .symbol
+            .as_deref()
+            .and_then(|symbol| equity_id(symbol).ok())
+            .is_none()
+            || self.asset_class.as_deref() != Some("equity")
             || self.venue.as_deref() != Some("NSE")
             || self.interval.as_deref() != Some("1m")
             || self.quantity_scale != Some(0)
@@ -243,12 +253,87 @@ impl ResumeIssue {
     }
 }
 
-#[derive(Serialize)]
-struct ErrorBody {
-    error: &'static str,
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StartReplay {
+    fast_period: usize,
+    slow_period: usize,
+    selection: Option<Selection>,
 }
 
-type ApiError = (StatusCode, Json<ErrorBody>);
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Selection {
+    symbol: String,
+    session_date: String,
+    revision: String,
+}
+
+struct ReplayInput {
+    revision_id: i64,
+    series_id: i64,
+    price_scale: i16,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+}
+
+async fn resolve_input(
+    connection: &mut PgConnection,
+    selection: Option<Selection>,
+) -> Result<ReplayInput, ApiError> {
+    let Some(selection) = selection else {
+        let (start, end) = market_data::infosys_bounds();
+        let series = market_data::infosys_series(connection)
+            .await
+            .map_err(database_error)?
+            .ok_or_else(snapshot_missing)?;
+        return Ok(ReplayInput {
+            revision_id: series.revision_id,
+            series_id: series.series_id,
+            price_scale: series.price_scale,
+            start,
+            end,
+        });
+    };
+
+    let date = snapshot_import::parse_session_date(&selection.session_date)?;
+    let (stored, session) = snapshot_import::resolve(connection, &selection.revision, Some(date))
+        .await
+        .map_err(|error| {
+            if error.0 == StatusCode::NOT_FOUND {
+                api_error(
+                    StatusCode::NOT_FOUND,
+                    "Choose an available snapshot revision that covers the selected NSE session and contains one equity candle series",
+                )
+            } else {
+                error
+            }
+        })?;
+    if selection.symbol != stored.metadata.symbol {
+        return Err(api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Choose the symbol shown for this snapshot revision in Market Data",
+        ));
+    }
+    let regular = snapshot_import::Session::regular(date);
+    if session.starts_at != regular.starts_at
+        || session.ends_at != regular.ends_at
+        || stored.metadata.currency != "INR"
+        || equity_id(&stored.metadata.symbol).is_err()
+    {
+        return Err(api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Choose a snapshot with one full regular NSE equity session priced in INR",
+        ));
+    }
+    Ok(ReplayInput {
+        revision_id: stored.revision_id,
+        series_id: stored.series_id,
+        price_scale: stored.metadata.price_scale,
+        start: session.starts_at,
+        end: session.ends_at,
+    })
+}
 
 pub fn routes(pool: PgPool) -> Router {
     Router::new()
@@ -279,18 +364,9 @@ async fn history(State(pool): State<PgPool>) -> Result<Json<Vec<RunSummary>>, Ap
 
 async fn create(
     State(pool): State<PgPool>,
-    config: Option<Json<ReplayConfig>>,
+    payload: Result<Option<Json<StartReplay>>, JsonRejection>,
 ) -> Result<Json<RunView>, ApiError> {
-    let (start, end) = market_data::infosys_bounds();
-    let total_steps = i16::try_from((end - start).num_minutes()).map_err(internal_error)?;
-    let requested_config = config.map(|Json(config)| config);
-    let config = requested_config.unwrap_or_default();
-    config.validate(total_steps as usize).map_err(|_| {
-        api_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "Lookbacks must satisfy 0 < fast < slow <= the session length in minutes",
-        )
-    })?;
+    let request = payload.map_err(|error| api_error(error.status(), error.body_text()))?;
     let mut transaction = pool.begin().await.map_err(database_error)?;
     if !try_lock_writer(&mut transaction)
         .await
@@ -304,31 +380,92 @@ async fn create(
             .fetch_optional(&mut *transaction)
             .await
             .map_err(database_error)?;
+    if request.is_none()
+        && let Some(run) = existing
+    {
+        transaction.commit().await.map_err(database_error)?;
+        return view(&pool, run).await;
+    }
+
+    let (config, selection) = request.map_or_else(
+        || (ReplayConfig::default(), None),
+        |Json(request)| {
+            (
+                ReplayConfig {
+                    fast_period: request.fast_period,
+                    slow_period: request.slow_period,
+                },
+                request.selection,
+            )
+        },
+    );
+    let is_example = selection.is_none();
+    if is_example && let Some(run) = &existing {
+        let (start, end) = market_data::infosys_bounds();
+        if run.symbol.as_deref() != Some("INFY")
+            || run.revision.as_deref() != Some(market_data::REVISION)
+            || run.start_time != start
+            || run.end_time != end
+        {
+            return Err(active_mismatch());
+        }
+    }
+    let input = resolve_input(&mut transaction, selection).await?;
+    let total_steps =
+        i16::try_from((input.end - input.start).num_minutes()).map_err(internal_error)?;
+    config.validate(total_steps as usize).map_err(|_| {
+        api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Lookbacks must satisfy 0 < fast < slow <= the session length in minutes",
+        )
+    })?;
+
     let id = if let Some(run) = existing {
-        if requested_config.is_some() && config != run.config() {
-            return Err(api_error(
-                StatusCode::CONFLICT,
-                "Finish the active replay before starting one with different lookbacks",
-            ));
+        if run.strategy != STRATEGY
+            || config != run.config()
+            || input.revision_id != run.snapshot_revision_id
+            || input.series_id != run.series_id
+            || input.start != run.start_time
+            || input.end != run.end_time
+        {
+            return Err(active_mismatch());
         }
         run.id
     } else {
-        let series = market_data::infosys_series(&mut transaction)
-            .await
-            .map_err(database_error)?
-            .ok_or_else(snapshot_missing)?;
-        let candles = market_data::read_candles(
+        let rows = market_data::read_candles(
             &mut transaction,
-            series.revision_id,
-            series.series_id,
-            start,
-            end,
+            input.revision_id,
+            input.series_id,
+            input.start,
+            input.end,
         )
         .await
         .map_err(database_error)?;
-        if candles.is_empty() {
-            return Err(snapshot_missing());
+        if rows.is_empty() {
+            return Err(if is_example {
+                snapshot_missing()
+            } else {
+                api_error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "This revision has no candles in the selected session. Choose another session or revision",
+                )
+            });
         }
+        replay_candles(rows, input.price_scale)
+            .and_then(|candles| {
+                validate_input(
+                    &candles,
+                    input.start.timestamp(),
+                    input.end.timestamp(),
+                    config,
+                )
+            })
+            .map_err(|error| {
+                api_error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("{error}. Choose another snapshot revision or session"),
+                )
+            })?;
         sqlx::query_scalar::<_, i64>(
             "INSERT INTO replay_runs (
                 snapshot_revision_id, series_id, start_time, end_time, strategy,
@@ -336,10 +473,10 @@ async fn create(
              ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
              RETURNING id",
         )
-        .bind(series.revision_id)
-        .bind(series.series_id)
-        .bind(start)
-        .bind(end)
+        .bind(input.revision_id)
+        .bind(input.series_id)
+        .bind(input.start)
+        .bind(input.end)
         .bind(STRATEGY)
         .bind(i16::try_from(config.fast_period).map_err(internal_error)?)
         .bind(i16::try_from(config.slow_period).map_err(internal_error)?)
@@ -674,11 +811,13 @@ fn compute_frames(run: &Run, rows: Vec<StoredCandle>) -> anyhow::Result<Vec<Repl
     let price_scale = run
         .price_scale
         .context("Saved candle price scale unavailable")?;
-    let candles = rows
-        .into_iter()
-        .map(|row| replay_candle(row, price_scale))
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let candles = replay_candles(rows, price_scale)?;
+    let symbol = run
+        .symbol
+        .as_deref()
+        .context("Saved candle symbol unavailable")?;
     let frames = run_replay(
+        equity_id(symbol)?,
         &candles,
         run.start_time.timestamp(),
         run.end_time.timestamp(),
@@ -689,6 +828,19 @@ fn compute_frames(run: &Run, rows: Vec<StoredCandle>) -> anyhow::Result<Vec<Repl
         "Replay frame count mismatch"
     );
     Ok(frames)
+}
+
+fn equity_id(symbol: &str) -> anyhow::Result<InstrumentId> {
+    Ok(InstrumentId::new(
+        Symbol::new_checked(symbol)?,
+        Venue::from("NSE"),
+    ))
+}
+
+fn replay_candles(rows: Vec<StoredCandle>, scale: i16) -> anyhow::Result<Vec<ReplayCandle>> {
+    rows.into_iter()
+        .map(|row| replay_candle(row, scale))
+        .collect()
 }
 
 fn replay_candle(row: StoredCandle, scale: i16) -> anyhow::Result<ReplayCandle> {
@@ -715,10 +867,6 @@ fn to_paise(price: i64, scale: i16) -> anyhow::Result<u64> {
     Ok(price / divisor + u64::from(price % divisor >= divisor / 2))
 }
 
-fn api_error(status: StatusCode, error: &'static str) -> ApiError {
-    (status, Json(ErrorBody { error }))
-}
-
 fn run_missing() -> ApiError {
     api_error(StatusCode::NOT_FOUND, "Replay run was not found")
 }
@@ -727,6 +875,13 @@ fn snapshot_missing() -> ApiError {
     api_error(
         StatusCode::NOT_FOUND,
         "The pinned Infosys snapshot is unavailable for replay",
+    )
+}
+
+fn active_mismatch() -> ApiError {
+    api_error(
+        StatusCode::CONFLICT,
+        "Finish the active replay before starting one with different data or lookbacks",
     )
 }
 

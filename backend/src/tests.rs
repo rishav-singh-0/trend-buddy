@@ -160,3 +160,104 @@ async fn reads_only_the_selected_archive_session_with_upload_coverage_semantics(
     );
     Ok(())
 }
+
+#[sqlx::test]
+#[ignore = "requires a TimescaleDB DATABASE_URL with permission to create test databases"]
+async fn starts_and_saves_a_backtest_on_the_uploaded_equity(
+    pool: sqlx::PgPool,
+) -> anyhow::Result<()> {
+    sqlx::raw_sql(
+        "INSERT INTO venues (code) VALUES ('NSE');
+         INSERT INTO instruments (venue_id, symbol, asset_class, currency, tick_size, lot_size)
+         SELECT id, 'TCS', 'equity', 'INR', 0.05, 1 FROM venues;",
+    )
+    .execute(&pool)
+    .await?;
+    let router = app(pool, Auth::Local);
+    let call = |method, path: &'static str, body: Value| {
+        let router = router.clone();
+        async move {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("Host", "127.0.0.1:8080");
+            let body = if body.is_null() {
+                Body::empty()
+            } else {
+                request = request.header("Content-Type", "application/json");
+                Body::from(body.to_string())
+            };
+            let response = router.oneshot(request.body(body)?).await?;
+            let status = response.status();
+            let response = to_bytes(response.into_body(), 64 * 1024).await?;
+            anyhow::Ok((status, String::from_utf8(response.to_vec())?))
+        }
+    };
+    let (status, uploaded) = call("POST", "/api/market-data/snapshots", json!({
+        "symbol": "TCS", "venue": "NSE", "interval": "1m", "sessionKind": "regular",
+        "source": "Test upload", "adjustmentPolicy": "raw", "sessionDate": "2025-12-30",
+        "candles": [
+            {"time": 1767066300, "open": 3500, "high": 3501, "low": 3499, "close": 3500, "volume": 10}
+        ]
+    })).await?;
+    assert_eq!(status, StatusCode::CREATED, "{uploaded}");
+    let uploaded: Value = serde_json::from_str(&uploaded)?;
+    let mut settings = json!({
+        "fastPeriod": 2, "slowPeriod": 5,
+        "selection": {"symbol": "INFY", "sessionDate": "2025-12-30", "revision": uploaded["revision"]}
+    });
+    let (status, problem) = call("POST", "/api/replays", settings.clone()).await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+    assert!(problem.contains("symbol"), "{problem}");
+    assert_eq!(
+        call("GET", "/api/replays/history", Value::Null).await?.1,
+        "[]"
+    );
+
+    settings["selection"]["symbol"] = json!("TCS");
+    let mut wrong_date = settings.clone();
+    wrong_date["selection"]["sessionDate"] = json!("2025-12-31");
+    let mut wrong_revision = settings.clone();
+    wrong_revision["selection"]["revision"] = json!("0".repeat(64));
+    for unavailable in [wrong_date, wrong_revision] {
+        let (status, problem) = call("POST", "/api/replays", unavailable).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{problem}");
+        assert!(
+            problem.contains("Choose an available snapshot revision"),
+            "{problem}"
+        );
+    }
+    assert_eq!(
+        call("GET", "/api/replays/history", Value::Null).await?.1,
+        "[]"
+    );
+
+    let (status, run) = call("POST", "/api/replays", settings.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    let run: Value = serde_json::from_str(&run)?;
+    assert_eq!(run["symbol"], "TCS");
+    assert_eq!(run["sessionDate"], "2025-12-30");
+    assert_eq!(run["revision"], uploaded["revision"]);
+    assert_eq!(run["totalSteps"], 375);
+    assert!(run.get("resumeIssue").is_none());
+    let (_, existing) = call("POST", "/api/replays", settings.clone()).await?;
+    assert_eq!(serde_json::from_str::<Value>(&existing)?["id"], run["id"]);
+    let (_, existing) = call("POST", "/api/replays", Value::Null).await?;
+    assert_eq!(serde_json::from_str::<Value>(&existing)?["id"], run["id"]);
+    settings["fastPeriod"] = json!(3);
+    let (status, _) = call("POST", "/api/replays", settings).await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = call(
+        "POST",
+        "/api/replays",
+        json!({"fastPeriod": 2, "slowPeriod": 5}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, history) = call("GET", "/api/replays/history", Value::Null).await?;
+    let history: Value = serde_json::from_str(&history)?;
+    assert_eq!(history[0]["id"], run["id"]);
+    assert_eq!(history[0]["symbol"], "TCS");
+    assert_eq!(history[0]["revision"], uploaded["revision"]);
+    Ok(())
+}

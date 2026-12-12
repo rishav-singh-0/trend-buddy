@@ -31,8 +31,8 @@ export type SnapshotState =
 
 export const SECONDS_PER_MINUTE = 60
 
-const exampleRevision = '26d9d4fcc827a2fbf67f14b69d70f9eff7d88529708e908db509de1b982c73ff'
-const exampleSessionDate = '2025-12-31'
+export const exampleRevision = '26d9d4fcc827a2fbf67f14b69d70f9eff7d88529708e908db509de1b982c73ff'
+export const exampleSessionDate = '2025-12-31'
 
 const marketClock = new Intl.DateTimeFormat('en-IN', {
   timeZone: 'Asia/Kolkata',
@@ -54,6 +54,14 @@ export function marketTime(time: number) {
 
 export function marketDate(sessionDate: string) {
   return marketCalendar.format(new Date(`${sessionDate}T00:00:00+05:30`))
+}
+
+export function replaySelectionIssue(snapshot: Snapshot) {
+  if (snapshot.expectedCount !== 375 || snapshot.currency !== 'INR') {
+    return 'Choose a full regular NSE equity session priced in INR.'
+  }
+  if (snapshot.observedCount === 0) return 'This session has no candles. Choose another session or revision.'
+  return ''
 }
 
 export async function loadSnapshot(
