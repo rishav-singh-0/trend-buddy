@@ -6,7 +6,7 @@
   import { loadSnapshot, replaySelectionIssue, marketDate, marketDateRange, marketDateTime, marketTime, SECONDS_PER_MINUTE, type Candle, type Snapshot, type SnapshotCatalogEntry, type SnapshotState } from './market-data'
 
   import {
-    costModelLabel, costProfileLabel, sideCharges, summarizeReplay, zerodhaMetricsLimitation, zerodhaModel, zerodhaProfileId,
+    costModelLabel, costProfileLabel, sideCharges, summarizeReplay, brokerMetricsLimitation, tariffBrokerName,
     type CostProfile, type ReplayResult, type TradeCounts,
   } from './replay-comparison'
   import { compiledBuildLabel, fetchCompiledBuilds, validateLookbacks, type CompiledBuild } from './replay-settings'
@@ -23,14 +23,14 @@
   const chargeComponents = [
     ['brokeragePaise', 'Brokerage'],
     ['sttPaise', 'Securities transaction tax'],
-    ['exchangePaise', 'Exchange fees and IPFT'],
+    ['exchangePaise', 'Exchange fees'],
+    ['ipftPaise', 'Investor Protection Fund Trust (IPFT)'],
     ['sebiPaise', 'SEBI fees'],
     ['gstPaise', 'GST on trading fees'],
     ['stampDutyPaise', 'Stamp duty'],
     ['dpPaise', 'Depository charge including GST'],
   ] as const
-  type ChargeBreakdown = { [key in (typeof chargeComponents)[number][0]]: number }
-  const zerodhaAssumptions = 'Simulates standard resident individual NSE cash and carry using the published Zerodha tariff across the selected historical dates. Same-session sales adjust the delivery charges estimated on the buy. Delivery sales include the standard depository charge. Net sale proceeds are available immediately in replay.'
+  type ChargeBreakdown = Partial<Record<(typeof chargeComponents)[number][0], number>>
   type ReplayEvent =
     | { type: 'hold'; fastPaise: number; slowPaise: number; reason: string }
     | { type: 'skipped'; requiredCandles: number; consecutiveCandles: number; reason: string }
@@ -78,7 +78,7 @@
   const draftSymbol = params.get('symbol')
   const draftWorkerChecksum = params.get('workerChecksum')
   const parsedProfileId = Number(params.get('costProfileId'))
-  const draftProfileId = params.has('costProfileId') && Number.isSafeInteger(parsedProfileId) && (parsedProfileId >= 0 || parsedProfileId === zerodhaProfileId)
+  const draftProfileId = params.has('costProfileId') && Number.isSafeInteger(parsedProfileId) && (parsedProfileId >= -2)
     ? parsedProfileId : undefined
   const hasDraftSelection = draftRevision !== null || draftDate !== null || draftSymbol !== null
 
@@ -182,20 +182,34 @@
 
   let coverage = $state<SnapshotState>({ kind: 'loading' })
   let selectedSnapshot = $derived(coverage.kind === 'ready' ? coverage.snapshot : undefined)
-  let sessionSnapshots = $state.raw<Snapshot[]>([])
   let firstSession = $state('')
   let lastSession = $state('')
-  let chosenSessions = $derived(sessionSnapshots.filter(({ sessionDate }) =>
-    sessionDate >= firstSession && sessionDate <= lastSession))
+  let sessionDates = $derived(selectedSnapshot
+    ? selectedSnapshot.range?.days.filter(({ startsAt }) => startsAt !== null).map(({ sessionDate }) => sessionDate)
+      ?? [selectedSnapshot.sessionDate]
+    : [])
+  let chosenDates = $derived(sessionDates.filter((date) => date >= firstSession && date <= lastSession))
+  // Replay cursors are stored as signed 16-bit minute counts.
+  const maxSessions = Math.floor(32_767 / 375)
+  let chosenSessions = $state.raw<Snapshot[]>([])
+  let rangeIssue = $state('')
+  let rangeReady = $derived(chosenDates.length > 0 && chosenDates.length === chosenSessions.length
+    && chosenDates.every((date, index) => chosenSessions[index].sessionDate === date
+      && chosenSessions[index].revision === selectedSnapshot?.revision))
   let observedCount = $derived(chosenSessions.reduce((total, session) => total + session.observedCount, 0))
   let expectedCount = $derived(chosenSessions.reduce((total, session) => total + session.expectedCount, 0))
+  let dateIssue = $derived(!selectedSnapshot ? ''
+    : chosenDates.length === 0 ? 'Choose the start and end dates.'
+    : chosenDates.length > maxSessions ? `Choose up to ${maxSessions} regular sessions per backtest.`
+    : rangeIssue)
   let selectionIssue = $derived(
-    !selectedSnapshot ? ''
-      : chosenSessions.length === 0 ? 'Choose the first and last sessions.'
+    dateIssue || (!selectedSnapshot ? ''
+      : !rangeReady ? 'Checking candle coverage…'
       : chosenSessions.length === 1 ? replaySelectionIssue(chosenSessions[0])
-      : observedCount === 0 ? 'This range has no candles. Choose another range or revision.' : ''
+      : observedCount === 0 ? 'This range has no candles. Choose another range or revision.' : '')
   )
   let catalog = $state.raw<SnapshotCatalogEntry[]>([])
+  let catalogLoading = $state(true)
   let catalogFailure = $state('')
   let additional = $state.raw<StockSelection[]>(params.getAll('stock').flatMap((entry) => {
     const split = entry.lastIndexOf(':')
@@ -208,11 +222,15 @@
   let poolReady = $derived(additional.length === additionalCoverage.length
     && additional.every((stock, index) => additionalCoverage[index]?.stock === stock && !additionalCoverage[index].error))
   let availableStocks = $derived(catalog.filter((entry) =>
-    entry.symbol !== selectedSnapshot?.symbol
+    entry.symbol !== setupSelection?.symbol
     && !additional.some(({ symbol }) => entry.symbol === symbol)
-    && chosenSessions.every(({ sessionDate }) => entry.sessionDates?.includes(sessionDate)
-      ?? (sessionDate >= entry.firstDate && sessionDate <= entry.lastDate))
+    && (chosenDates.length < 2 || Boolean(entry.sessionDates?.length))
+    && chosenDates.every((date) => catalogCovers(entry, date))
   ))
+
+  function catalogCovers(entry: SnapshotCatalogEntry, date: string) {
+    return entry.sessionDates?.includes(date) ?? (date >= entry.firstDate && date <= entry.lastDate)
+  }
 
   async function loadCatalog(signal: AbortSignal) {
     try {
@@ -223,6 +241,8 @@
       if (!signal.aborted) catalog = entries
     } catch {
       if (!signal.aborted) catalogFailure = 'The snapshot catalog is unavailable.'
+    } finally {
+      if (!signal.aborted) catalogLoading = false
     }
   }
 
@@ -269,7 +289,7 @@
     const sessions = chosenSessions
     const stocks = additional
     additionalCoverage = []
-    if (!primary || !sessions.length || !stocks.length) return
+    if (!primary || !rangeReady || !stocks.length) return
     const controller = new AbortController()
     void Promise.all(stocks.map((stock) => checkStock(controller.signal, stock, sessions)))
       .then((checked) => { if (!controller.signal.aborted) additionalCoverage = checked })
@@ -279,14 +299,58 @@
   function addStock() {
     const entry = availableStocks.find(({ revision }) => revision === nextRevision)
     if (!entry) return
-    additional = [...additional, { symbol: entry.symbol, revision: entry.revision }]
+    if (setupSelection?.revision) {
+      additional = [...additional, { symbol: entry.symbol, revision: entry.revision }]
+    } else {
+      const date = entry.sessionDates?.at(-1) ?? entry.lastDate
+      selectedInput = { symbol: entry.symbol, revision: entry.revision, sessionDate: date }
+      firstSession = date
+      lastSession = date
+      coverage = { kind: 'loading' }
+    }
     nextRevision = ''
   }
 
+  let selectedInput = $state<{ revision: string; sessionDate: string; endSessionDate?: string; symbol: string } | null>()
   let setupSelection = $derived.by(() => {
+    if (selectedInput !== undefined) return selectedInput
     if (hasDraftSelection) return { revision: draftRevision, sessionDate: draftDate, endSessionDate: draftEndDate, symbol: draftSymbol }
     if (exactRun) return replay && { revision: replay.revision, sessionDate: replay.sessionDate, endSessionDate: replay.endSessionDate, symbol: replay.symbol }
   })
+  let primaryCatalogEntry = $derived(catalog.find(({ revision }) => revision === setupSelection?.revision))
+  let dateOptions = $derived(sessionDates.length && selectedSnapshot?.range
+    ? sessionDates : primaryCatalogEntry?.sessionDates ?? [])
+
+  function removeFirstStock() {
+    const [first, ...rest] = additional
+    const start = firstSession || setupSelection?.sessionDate
+    const end = lastSession || setupSelection?.endSessionDate
+    selectedInput = first && start ? { ...first, sessionDate: start, endSessionDate: end } : null
+    additional = rest
+    if (!selectedInput) {
+      firstSession = ''
+      lastSession = ''
+    }
+    nextRevision = ''
+    coverage = { kind: 'loading' }
+  }
+
+  function chooseStartDate(date: string) {
+    if (lastSession < date || !dateOptions.includes(lastSession)) lastSession = date
+    firstSession = date
+    if (coverage.kind !== 'ready' && setupSelection?.revision && setupSelection.symbol) {
+      selectedInput = { revision: setupSelection.revision, symbol: setupSelection.symbol, sessionDate: date, endSessionDate: lastSession }
+    }
+  }
+
+  function chooseArchiveDate(entry: SnapshotCatalogEntry, sessionDate: string) {
+    if (!sessionDate || !catalogCovers(entry, sessionDate) || sessionDate === setupSelection?.sessionDate) return
+    selectedInput = { revision: entry.revision, symbol: entry.symbol, sessionDate }
+    firstSession = sessionDate
+    lastSession = sessionDate
+    nextRevision = ''
+    coverage = { kind: 'loading' }
+  }
   let compiledBuilds = $state.raw<CompiledBuild[]>()
   let buildIssue = $state('')
   let selectedWorkerChecksum = $state(draftWorkerChecksum ?? '')
@@ -545,7 +609,13 @@
       if (response.status === 401) onSignedOut?.()
       if (!response.ok) throw new Error('Could not load simulation cost profiles.')
       const listed: CostProfile[] = await response.json()
-      if (!signal.aborted) profiles = listed
+      if (!signal.aborted) {
+        profiles = listed
+        if (!listed.some((profile) => tariffBrokerName(profile) === 'Zerodha')
+          || !listed.some((profile) => tariffBrokerName(profile) === 'Groww')) {
+          profileIssue = 'The connected backend did not return both broker presets.'
+        }
+      }
     } catch {
       if (!signal.aborted) profileIssue = 'Could not load simulation cost profiles.'
     }
@@ -727,19 +797,6 @@
         coverage = { kind: 'unavailable', reason: 'Choose an ordered range with both dates in this revision.' }
         return
       }
-      const sessions = await Promise.all(dates.map((date) => date === selected.sessionDate
-        ? snapshot : loadSnapshot(signal, revision, date)))
-      if (signal.aborted) return
-      const available = []
-      for (const session of sessions) {
-        if (session.kind !== 'ready') {
-          if (session.kind === 'signed-out') onSignedOut?.()
-          coverage = session
-          return
-        }
-        available.push(session.snapshot)
-      }
-      sessionSnapshots = available
       firstSession = selected.sessionDate
       lastSession = endSessionDate ?? firstSession
       coverage = snapshot
@@ -749,10 +806,41 @@
   }
 
   $effect(() => {
+    const snapshot = selectedSnapshot
+    const dates = chosenDates
+    chosenSessions = []
+    rangeIssue = ''
+    if (!snapshot || !dates.length || dates.length > maxSessions) return
+    if (dates.length === 1 && dates[0] === snapshot.sessionDate) {
+      chosenSessions = [snapshot]
+      return
+    }
+    const controller = new AbortController()
+    const { signal } = controller
+    void Promise.all(dates.map((date) => date === snapshot.sessionDate
+      ? { kind: 'ready' as const, snapshot } : loadSnapshot(signal, snapshot.revision, date)))
+      .then((states) => {
+        if (signal.aborted) return
+        const sessions: Snapshot[] = []
+        for (const state of states) {
+          if (state.kind === 'signed-out') onSignedOut?.()
+          if (state.kind !== 'ready') {
+            rangeIssue = 'Candle coverage could not load for the selected dates.'
+            return
+          }
+          sessions.push(state.snapshot)
+        }
+        chosenSessions = sessions
+      })
+      .catch(() => { if (!signal.aborted) rangeIssue = 'Candle coverage could not load for the selected dates.' })
+    return () => controller.abort()
+  })
+
+  $effect(() => {
     if (mode !== 'setup' || (exactRun && !hasDraftSelection && !replay)) return
     const { revision, sessionDate, endSessionDate, symbol } = setupSelection ?? {}
     if (!revision || !sessionDate) {
-      coverage = { kind: 'unavailable', reason: 'Choose a snapshot revision and session in Market Data.' }
+      coverage = { kind: 'unavailable', reason: 'Choose a primary symbol to set the backtest dates.' }
       return
     }
     coverage = { kind: 'loading' }
@@ -794,15 +882,47 @@
   </details>
 {/snippet}
 
+{#snippet brokerTariff(profile: CostProfile)}
+  {@const groww = tariffBrokerName(profile) === 'Groww'}
+  <dl class="evidence-metrics">
+    <div><dt>Brokerage</dt><dd>{groww ? '0.1% per executed order, capped at ₹20. Minimum is the lower of ₹5 and 2.5% of order value.' : '₹0 for delivery. Intraday is 0.03% per executed order, capped at ₹20.'}</dd></div>
+    <div><dt>Securities transaction tax (STT)</dt><dd>Delivery 0.1% on buys and sells. Intraday 0.025% on sells.</dd></div>
+    <div><dt>NSE exchange and IPFT</dt><dd>0.00307% on buys and sells combined.</dd></div>
+    <div><dt>SEBI turnover fee</dt><dd>0.0001% on buys and sells.</dd></div>
+    <div><dt>Stamp duty</dt><dd>Delivery 0.015% on buys. Intraday 0.003% on buys.</dd></div>
+    <div><dt>GST</dt><dd>18% on brokerage, exchange, IPFT, SEBI and depository fees.</dd></div>
+    <div><dt>Depository fee on delivery sells</dt><dd>{groww ? '₹23.60 per sell. ₹4.13 when the sale is below ₹100. Both include GST.' : '₹15.34 per stock per day including GST.'}</dd></div>
+  </dl>
+  <p class="muted">The preset uses the standard male primary-holder depository tariff across the selected dates. Same-session matches adjust provisional delivery charges. Net sale proceeds are available immediately in replay.</p>
+{/snippet}
+
 {#snippet costSettings(profile: CostProfile | undefined, fixedChargePaise: number | undefined, slippagePaise: number | undefined)}
   {@const charges = sideCharges(profile, fixedChargePaise)}
-  {#if profile?.model === zerodhaModel}
-    <div><dt>Trading charges</dt><dd>Zerodha NSE cash tariff</dd></div>
+  {#if tariffBrokerName(profile)}
+    <div><dt>Trading charges</dt><dd>{tariffBrokerName(profile)} NSE cash-equity tariff</dd></div>
   {:else}
     <div><dt>Charge per buy</dt><dd>{inr(charges.buyChargePaise)}</dd></div>
     <div><dt>Charge per sell</dt><dd>{inr(charges.sellChargePaise)}</dd></div>
   {/if}
   <div><dt>Adverse slippage per share</dt><dd>{inr(slippagePaise)}</dd></div>
+{/snippet}
+
+{#snippet setupSymbolRow(symbol: string, revision: string, count: number | undefined, issue: string | undefined, remove: () => void)}
+  {@const entry = catalog.find((snapshot) => snapshot.revision === revision)}
+  <li class="symbol-row">
+    <div class="symbol-data">
+      <strong>{symbol}</strong>
+      <span class="muted"><span>{entry?.source ?? (selectedSnapshot?.revision === revision ? selectedSnapshot.source : 'Snapshot')}</span> <code title={revision}>{revision.slice(0, 8)}</code></span>
+    </div>
+    <p class="symbol-coverage" class:warning={Boolean(issue) || (count !== undefined && count < expectedCount)} aria-live="polite">
+      {#if issue}{issue}
+      {:else if count !== undefined && rangeReady}{quantity.format(count)} / {quantity.format(expectedCount)} candles
+      {:else if dateIssue || (coverage.kind === 'unavailable' && setupSelection?.revision)}Awaiting valid dates
+      {:else}Checking coverage…
+      {/if}
+    </p>
+    <button type="button" class="secondary" aria-label={`Remove ${symbol}`} onclick={remove}>Remove</button>
+  </li>
 {/snippet}
 
 {#snippet setupForm()}
@@ -848,75 +968,101 @@
   {#if mode === 'setup'}
     <div class="replay-workspace setup-workspace">
       <div class="setup-column">
+        <section class="panel" aria-labelledby="replay-data-title">
+          <header class="panel-heading"><h2 id="replay-data-title">Market data and coverage</h2></header>
+          <div class="market-setup">
+            <fieldset class="shared-dates">
+              <legend>Shared backtest dates</legend>
+              <div class="field-pair">
+                {#if dateOptions.length}
+                  <label>Start date
+                    <select value={firstSession || setupSelection?.sessionDate || ''} onchange={(event) => chooseStartDate(event.currentTarget.value)}>
+                      <option value="" disabled>Choose a start date</option>
+                      {#each dateOptions as date (date)}
+                        <option value={date}>{marketDate(date)}</option>
+                      {/each}
+                    </select>
+                  </label>
+                  <label>End date
+                    <select bind:value={lastSession} disabled={coverage.kind !== 'ready'}>
+                      {#each dateOptions.filter((date) => date >= firstSession) as date (date)}
+                        <option value={date}>{marketDate(date)}</option>
+                      {/each}
+                    </select>
+                  </label>
+                {:else}
+                  <label>Start date
+                    <input type="date" min={primaryCatalogEntry?.firstDate} max={primaryCatalogEntry?.lastDate}
+                      disabled={!primaryCatalogEntry} value={setupSelection?.sessionDate ?? ''}
+                      onchange={(event) => {
+                        if (primaryCatalogEntry) chooseArchiveDate(primaryCatalogEntry, event.currentTarget.value)
+                      }} />
+                  </label>
+                  <label>End date
+                    <input type="date" value={setupSelection?.sessionDate ?? ''} readonly disabled={!setupSelection?.revision} />
+                  </label>
+                {/if}
+              </div>
+              {#if !setupSelection?.revision}
+                <p class="muted">Add a symbol to choose dates.</p>
+              {:else if !dateOptions.length && primaryCatalogEntry && primaryCatalogEntry.firstDate !== primaryCatalogEntry.lastDate}
+                <p class="muted">This candle archive supports one session per backtest. Use a snapshot with a trading calendar to select a range.</p>
+              {/if}
+              {#if rangeReady}
+                <p class="muted">{chosenDates.length} {chosenDates.length === 1 ? 'session' : 'sessions'} · 1-minute candles</p>
+              {/if}
+              {#if dateIssue}<p class="warning" role="status">{dateIssue}</p>{/if}
+            </fieldset>
+
+            <div class="symbol-setup">
+              <h3>Selected symbols</h3>
+              {#if setupSelection?.revision || additional.length}
+                <ul class="symbol-list">
+                  {#if setupSelection?.revision}
+                    {@render setupSymbolRow(
+                      setupSelection.symbol ?? selectedSnapshot?.symbol ?? 'Selected symbol',
+                      setupSelection.revision,
+                      rangeReady ? observedCount : undefined,
+                      (rangeReady ? selectionIssue : '') || (coverage.kind === 'unavailable' ? coverage.reason
+                        : coverage.kind === 'error' ? 'Candle coverage could not load.' : ''),
+                      removeFirstStock,
+                    )}
+                  {/if}
+                  {#each additional as stock, index (stock.symbol)}
+                    {@const checked = additionalCoverage[index]?.stock === stock ? additionalCoverage[index] : undefined}
+                    {@render setupSymbolRow(stock.symbol, stock.revision, checked?.observedCount, checked?.error,
+                      () => additional = additional.filter((entry) => entry !== stock))}
+                  {/each}
+                </ul>
+              {/if}
+              {#if rangeReady && chosenSessions.length > 1 && observedCount < expectedCount}
+                {@render gapList(chosenSessions.flatMap(({ gaps }) => gaps))}
+              {/if}
+              {#if catalogFailure}
+                <p class="warning" role="status">{catalogFailure}</p>
+              {:else}
+                <div class="add-symbol">
+                  <label>Add a symbol
+                    <select bind:value={nextRevision} disabled={!availableStocks.length || (exactRun && !replay)}>
+                      <option value="">{catalogLoading ? 'Loading symbols…' : availableStocks.length
+                        ? 'Choose symbol and data' : catalog.length ? 'No more symbols cover these dates' : 'No imported symbols'}</option>
+                      {#each availableStocks as stock (stock.revision)}
+                        <option value={stock.revision}>{stock.symbol} · {stock.source} · {stock.revision.slice(0, 8)}</option>
+                      {/each}
+                    </select>
+                  </label>
+                  <button type="button" class="secondary" disabled={!availableStocks.some(({ revision }) => revision === nextRevision) || (exactRun && !replay)} onclick={addStock}>Add</button>
+                </div>
+              {/if}
+              <a class="market-data-link" href={coveragePath}>Browse market data</a>
+            </div>
+          </div>
+        </section>
         <section class="panel" aria-labelledby="replay-settings-title">
           <header class="panel-heading"><h2 id="replay-settings-title">Strategy and parameters</h2></header>
           <div class="setup-content">
             <p class="muted">Moving-average crossover · {replay?.strategy ?? 'infosys-sma-cross-v1'}</p>
             {#if !exactRun || replay}{@render setupForm()}{/if}
-          </div>
-        </section>
-        <section class="panel" aria-labelledby="replay-data-title">
-          <header class="panel-heading"><h2 id="replay-data-title">Market data and coverage</h2></header>
-          <div class="setup-content">
-            {#if coverage.kind === 'ready'}
-              {#if coverage.snapshot.range}
-                <div class="field-pair">
-                  <label>First session
-                    <select bind:value={firstSession} onchange={() => { if (lastSession < firstSession) lastSession = firstSession }}>
-                      {#each sessionSnapshots as session (session.sessionDate)}
-                        <option value={session.sessionDate}>{marketDate(session.sessionDate)}</option>
-                      {/each}
-                    </select>
-                  </label>
-                  <label>Last session
-                    <select bind:value={lastSession}>
-                      {#each sessionSnapshots.filter(({ sessionDate }) => sessionDate >= firstSession) as session (session.sessionDate)}
-                        <option value={session.sessionDate}>{marketDate(session.sessionDate)}</option>
-                      {/each}
-                    </select>
-                  </label>
-                </div>
-              {/if}
-              <p class="muted" class:warning={observedCount < expectedCount}>{observedCount} of {expectedCount} one-minute candles · {expectedCount - observedCount} missing</p>
-              {#if chosenSessions.length > 1 && observedCount < expectedCount}
-                {@render gapList(chosenSessions.flatMap(({ gaps }) => gaps))}
-              {/if}
-              {#if selectionIssue}<p class="warning" role="status">{selectionIssue}</p>{/if}
-              {#each additional as stock, index (stock.symbol)}
-                {@const checked = additionalCoverage[index]}
-                <div class="pool-stock">
-                  <div>
-                    <strong>{stock.symbol}</strong> · <code title={stock.revision}>{stock.revision.slice(0, 12)}</code>
-                    {#if checked?.error}
-                      <p class="warning" role="status">{checked.error}</p>
-                    {:else if checked?.observedCount !== undefined}
-                      <p class="muted">{checked.observedCount} of {expectedCount} one-minute candles · {expectedCount - checked.observedCount} missing</p>
-                    {:else}
-                      <p class="muted" role="status">Checking candle coverage…</p>
-                    {/if}
-                  </div>
-                  <button type="button" class="secondary" aria-label={`Remove ${stock.symbol}`} onclick={() => additional = additional.filter((entry) => entry !== stock)}>Remove</button>
-                </div>
-              {/each}
-              {#if availableStocks.length}
-                <div class="pool-stock">
-                  <label>Additional stock snapshot
-                    <select bind:value={nextRevision}>
-                      <option value="">Choose a revision</option>
-                      {#each availableStocks as stock (stock.revision)}
-                        <option value={stock.revision}>{stock.symbol} · {stock.source} · {stock.adjustmentPolicy} · {stock.revision.slice(0, 12)}</option>
-                      {/each}
-                    </select>
-                  </label>
-                  <button type="button" class="secondary" disabled={!nextRevision} onclick={addStock}>Add stock</button>
-                </div>
-              {:else if catalogFailure}
-                <p class="warning" role="status">{catalogFailure}</p>
-              {/if}
-            {:else}
-              <p class="muted" role="status">{coverage.kind === 'unavailable' ? coverage.reason : coverage.kind === 'loading' ? 'Checking candle coverage…' : 'Candle coverage is unavailable. Open Market Data to choose a snapshot.'}</p>
-            {/if}
-            <a class="button secondary" href={coveragePath}>Choose market data</a>
           </div>
         </section>
         <section class="panel" aria-labelledby="replay-assumptions-title">
@@ -941,8 +1087,8 @@
                 {/each}
               </select>
             </label>
-            {#if activeProfile?.model === zerodhaModel}
-              <p class="muted">{zerodhaAssumptions}</p>
+            {#if activeProfile && tariffBrokerName(activeProfile)}
+              {@render brokerTariff(activeProfile)}
             {/if}
             <details>
               <summary>Save a custom cost profile</summary>
@@ -978,9 +1124,6 @@
           <dl class="settings-metrics" aria-live="polite">
             <div><dt>Moving averages</dt><dd>{fastPeriod ?? '—'} / {slowPeriod ?? '—'} candles</dd></div>
             <div><dt>Stock pool</dt><dd>{selectedSnapshot ? `${[selectedSnapshot.symbol, ...additional.map(({ symbol }) => symbol)].join(', ')} · ${selectedSnapshot.venue}` : 'Unavailable'}</dd></div>
-            <div><dt>Market range</dt><dd>{selectedSnapshot ? marketDateRange(firstSession, lastSession) : 'Unavailable'}</dd></div>
-            <div><dt>{additional.length ? 'First stock series' : 'Candle series'}</dt><dd>{selectedSnapshot ? `${selectedSnapshot.interval} · ${selectedSnapshot.source} · ${selectedSnapshot.adjustmentPolicy}` : 'Unavailable'}</dd></div>
-            <div><dt>{additional.length ? 'First stock revision' : 'Snapshot revision'}</dt><dd>{#if selectedSnapshot}<code title={selectedSnapshot.revision}>{selectedSnapshot.revision.slice(0, 12)}</code>{:else}Unavailable{/if}</dd></div>
             <div><dt>Starting cash</dt><dd>{setupCash}</dd></div>
             <div><dt>Simulation cost profile</dt><dd>{setupCostLabel}</dd></div>
             {@render costSettings(activeProfile, profileId === 0 ? 0 : activeProfile?.chargePaise, setupSlippage)}
@@ -1150,7 +1293,9 @@
                   <div><dt>Slippage per share</dt><dd>{inr(event.slippagePaise)}</dd></div>
                   {#if event.chargeBreakdown}
                     {#each chargeComponents as [key, label] (key)}
-                      <div><dt>{label}</dt><dd>{inr(event.chargeBreakdown[key])}</dd></div>
+                      {#if event.chargeBreakdown[key] !== undefined}
+                        <div><dt>{key === 'exchangePaise' && event.chargeBreakdown.ipftPaise === undefined ? 'Exchange fees and IPFT' : label}</dt><dd>{inr(event.chargeBreakdown[key])}</dd></div>
+                      {/if}
                     {/each}
                   {/if}
                   <div><dt>Execution candle</dt><dd>{recordTime(event.executionCandleTime)}</dd></div>
@@ -1210,8 +1355,8 @@
           <div><dt>Wins, strategy exits</dt><dd>{wins(savedPerformance.trades?.strategy)}</dd></div>
           <div><dt>Wins, including forced exits</dt><dd>{wins(savedPerformance.trades?.all)}</dd></div>
         </dl>
-        {#if replay.costProfile?.model === zerodhaModel}
-          <p class="muted">{zerodhaMetricsLimitation}</p>
+        {#if tariffBrokerName(replay.costProfile)}
+          <p class="muted">{brokerMetricsLimitation}</p>
         {/if}
       </section>
     {/if}
@@ -1258,8 +1403,8 @@
       {/if}
       <details class="panel">
         <summary>Execution assumptions</summary>
-        {#if replay.costProfile?.model === zerodhaModel}
-          <p class="muted">{zerodhaAssumptions}</p>
+        {#if replay.costProfile && tariffBrokerName(replay.costProfile)}
+          {@render brokerTariff(replay.costProfile)}
         {/if}
         <p class="muted">Market orders fill at the next scheduled open. A missing open within a session expires the order. An overnight order waits for the first observed open. Open positions square off at the last available close at the selected cutoff.</p>
         <dl class="account-metrics">
@@ -1311,9 +1456,38 @@
 
 <style>
   .replay { display: grid; gap: 12px; }
-  .pool-stock { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; }
-  .pool-stock label { flex: 1; min-width: min(15rem, 100%); }
-  .pool-stock select { width: 100%; }
+  .market-setup { min-width: 0; }
+  .shared-dates {
+    min-width: 0;
+    margin: 0;
+    padding: 14px 16px;
+    display: grid;
+    gap: 8px;
+    border: 0;
+    border-bottom: 1px solid var(--line);
+    background: var(--shelf);
+  }
+  .shared-dates legend { float: left; padding: 0; font-weight: 650; color: var(--ink); }
+  .shared-dates :is(input, select), .add-symbol select { width: 100%; min-width: 0; }
+  .shared-dates input[readonly] { color: var(--quiet); }
+  .symbol-setup { display: grid; gap: 10px; padding: 14px 16px; min-width: 0; }
+  .symbol-setup h3 { margin: 0; font-size: 15px; }
+  .symbol-list { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--line); }
+  .symbol-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 10rem) auto;
+    gap: 8px 12px;
+    align-items: center;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .symbol-data { display: grid; gap: 3px; min-width: 0; overflow-wrap: anywhere; }
+  .symbol-data .muted { font-size: 12px; }
+  .symbol-data code { white-space: nowrap; }
+  .symbol-coverage { margin: 0; color: var(--quiet); font-size: 13px; font-variant-numeric: tabular-nums; }
+  .symbol-coverage.warning { color: var(--warning); }
+  .add-symbol { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 10px; }
+  .market-data-link { justify-self: start; }
 
   .replay-workspace {
     display: grid;
@@ -1458,5 +1632,11 @@
   @media (max-width: 720px) {
     .replay-workspace, .replay-context { grid-template-columns: minmax(0, 1fr); }
     .replay-workspace .replay-chart, .replay-workspace .replay-record { grid-column: auto; grid-row: auto; }
+  }
+  @media (max-width: 420px) {
+    .shared-dates .field-pair { grid-template-columns: minmax(0, 1fr); }
+    .symbol-row { grid-template-columns: minmax(0, 1fr) auto; }
+    .symbol-coverage { grid-row: 2; }
+    .symbol-row button { grid-row: 1 / 3; grid-column: 2; }
   }
 </style>

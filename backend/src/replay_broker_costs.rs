@@ -1,4 +1,4 @@
-//! Fixed NSE cash-equity tariff for the replay's one-share CNC orders.
+//! NSE cash-equity tariffs for replay's one-share orders.
 
 use std::collections::BTreeMap;
 
@@ -14,6 +14,8 @@ pub struct ReplayChargeBreakdown {
     pub brokerage_paise: i64,
     pub stt_paise: i64,
     pub exchange_paise: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipft_paise: Option<i64>,
     pub sebi_paise: i64,
     pub gst_paise: i64,
     pub stamp_duty_paise: i64,
@@ -25,6 +27,7 @@ impl ReplayChargeBreakdown {
         self.brokerage_paise
             + self.stt_paise
             + self.exchange_paise
+            + self.ipft_paise.unwrap_or_default()
             + self.sebi_paise
             + self.gst_paise
             + self.stamp_duty_paise
@@ -36,6 +39,9 @@ impl ReplayChargeBreakdown {
             brokerage_paise: self.brokerage_paise - previous.brokerage_paise,
             stt_paise: self.stt_paise - previous.stt_paise,
             exchange_paise: self.exchange_paise - previous.exchange_paise,
+            ipft_paise: self
+                .ipft_paise
+                .map(|amount| amount - previous.ipft_paise.unwrap_or_default()),
             sebi_paise: self.sebi_paise - previous.sebi_paise,
             gst_paise: self.gst_paise - previous.gst_paise,
             stamp_duty_paise: self.stamp_duty_paise - previous.stamp_duty_paise,
@@ -57,46 +63,84 @@ const DELIVERY_BUY_STAMP: i128 = 1_500;
 const INTRADAY_BUY_STAMP: i128 = 300;
 const DP_WITH_GST_PAISE: i128 = 1_534;
 
+#[derive(Clone, Copy)]
+pub(super) enum CashEquityTariff {
+    Zerodha,
+    Groww,
+}
+
+impl CashEquityTariff {
+    fn delivery_dp_paise(self, sale_paise: i128) -> i128 {
+        match self {
+            Self::Zerodha => DP_WITH_GST_PAISE,
+            Self::Groww if sale_paise < 10_000 => 413,
+            Self::Groww => 2_360,
+        }
+    }
+
+    fn brokerage(self, price: i128, intraday: bool) -> i128 {
+        let cap = BROKERAGE_CAP_PAISE * CRORE;
+        match self {
+            Self::Zerodha if intraday => (price * INTRADAY_BROKERAGE).min(cap),
+            Self::Zerodha => 0,
+            Self::Groww => (price * 10_000)
+                .min(cap)
+                .max((500 * CRORE).min(price * 250_000)),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Turnover {
     delivery_buy: i128,
     delivery_sell: i128,
     intraday_buy: i128,
     intraday_sell: i128,
-    intraday_brokerage: i128,
-    delivery_sales: i128,
+    brokerage: i128,
+    dp_paise: i128,
     stt: i128,
 }
 
 impl Turnover {
-    fn add_intraday(&mut self, buy: i128, sell: i128) {
+    fn add_intraday(&mut self, tariff: CashEquityTariff, buy: i128, sell: i128) {
         self.intraday_buy += buy;
         self.intraday_sell += sell;
-        self.intraday_brokerage += (buy * INTRADAY_BROKERAGE).min(BROKERAGE_CAP_PAISE * CRORE)
-            + (sell * INTRADAY_BROKERAGE).min(BROKERAGE_CAP_PAISE * CRORE);
+        self.brokerage += tariff.brokerage(buy, true) - tariff.brokerage(buy, false)
+            + tariff.brokerage(sell, true)
+            - tariff.brokerage(sell, false);
     }
 
-    fn charges(self) -> anyhow::Result<ReplayChargeBreakdown> {
+    fn charges(self, tariff: CashEquityTariff) -> anyhow::Result<ReplayChargeBreakdown> {
         fn round(amount: i128, scale: i128) -> anyhow::Result<i64> {
             Ok(i64::try_from((amount + scale / 2) / scale)?)
         }
 
         let turnover =
             self.delivery_buy + self.delivery_sell + self.intraday_buy + self.intraday_sell;
+        // NSE/FA/73061 lists ₹306.99 exchange and ₹0.01 IPFT per crore.
+        // Zerodha displays them as one line. Groww displays separate lines.
         let exchange = turnover * EXCHANGE_WITH_IPFT;
+        let (exchange_paise, ipft_paise) = match tariff {
+            CashEquityTariff::Zerodha => (round(exchange, CRORE)?, None),
+            CashEquityTariff::Groww => {
+                let ipft = round(turnover, 100 * CRORE)?;
+                (round(exchange, CRORE)? - ipft, Some(ipft))
+            }
+        };
         let sebi = turnover * SEBI;
         let stamp = self.delivery_buy * DELIVERY_BUY_STAMP + self.intraday_buy * INTRADAY_BUY_STAMP;
         Ok(ReplayChargeBreakdown {
-            brokerage_paise: round(self.intraday_brokerage, CRORE)?,
+            brokerage_paise: round(self.brokerage, CRORE)?,
             stt_paise: round(self.stt, 100 * CRORE)? * 100,
-            exchange_paise: round(exchange, CRORE)?,
+            exchange_paise,
+            ipft_paise,
             sebi_paise: round(sebi, CRORE)?,
             gst_paise: round(
-                (self.intraday_brokerage + exchange + sebi) * GST_PERCENT,
+                (self.brokerage + exchange + sebi) * GST_PERCENT,
                 100 * CRORE,
             )?,
             stamp_duty_paise: round(stamp, CRORE)?,
-            dp_paise: i64::try_from(self.delivery_sales * DP_WITH_GST_PAISE)?,
+            dp_paise: i64::try_from(self.dp_paise)?,
         })
     }
 }
@@ -138,7 +182,7 @@ struct DeliverySale {
 /// to intraday and changes that day's cumulative liability. A same-session buyback
 /// restores the original held share.
 #[derive(Debug, Default)]
-pub(super) struct ZerodhaLedger {
+pub(super) struct BrokerLedger {
     day: Option<(usize, Turnover)>,
     shares: BTreeMap<InstrumentId, HeldShare>,
     sales: BTreeMap<InstrumentId, DeliverySale>,
@@ -146,7 +190,7 @@ pub(super) struct ZerodhaLedger {
 }
 
 #[derive(Debug)]
-pub(super) struct ZerodhaQuote {
+pub(super) struct BrokerQuote {
     pub(super) breakdown: ReplayChargeBreakdown,
     session: usize,
     turnover: Turnover,
@@ -155,24 +199,26 @@ pub(super) struct ZerodhaQuote {
     sale: Option<DeliverySale>,
 }
 
-impl ZerodhaLedger {
+impl BrokerLedger {
     pub(super) fn quote(
         &self,
+        tariff: CashEquityTariff,
         session: usize,
         instrument: InstrumentId,
         side: ReplaySide,
         price_paise: u64,
-    ) -> anyhow::Result<ZerodhaQuote> {
+    ) -> anyhow::Result<BrokerQuote> {
         let active_day = self.day.filter(|&(day, _)| day == session);
         let previous = active_day.map(|(_, turnover)| turnover).unwrap_or_default();
         let mut turnover = previous;
         let price = i128::from(price_paise);
+        turnover.brokerage += tariff.brokerage(price, false);
         let (held, sale) = match side {
             ReplaySide::Buy => {
                 if let Some(sale) = active_day.and_then(|_| self.sales.get(&instrument)) {
                     turnover.delivery_sell -= sale.price_paise;
-                    turnover.delivery_sales -= 1;
-                    turnover.add_intraday(price, sale.price_paise);
+                    turnover.dp_paise -= tariff.delivery_dp_paise(sale.price_paise);
+                    turnover.add_intraday(tariff, price, sale.price_paise);
                     (Some(sale.share), None)
                 } else {
                     turnover.delivery_buy += price;
@@ -189,14 +235,14 @@ impl ZerodhaLedger {
                 let share = *self
                     .shares
                     .get(&instrument)
-                    .context("Missing Zerodha purchase")?;
+                    .context("Missing broker purchase")?;
                 if share.bought_session == session {
                     turnover.delivery_buy -= share.price_paise;
-                    turnover.add_intraday(share.price_paise, price);
+                    turnover.add_intraday(tariff, share.price_paise, price);
                     (None, None)
                 } else {
                     turnover.delivery_sell += price;
-                    turnover.delivery_sales += 1;
+                    turnover.dp_paise += tariff.delivery_dp_paise(price);
                     (
                         None,
                         Some(DeliverySale {
@@ -217,8 +263,10 @@ impl ZerodhaLedger {
             ReplaySide::Sell => stock_fills.sells += 1,
         }
         turnover.stt += stock_fills.stt() - previous_fills.stt();
-        Ok(ZerodhaQuote {
-            breakdown: turnover.charges()?.difference(previous.charges()?),
+        Ok(BrokerQuote {
+            breakdown: turnover
+                .charges(tariff)?
+                .difference(previous.charges(tariff)?),
             session,
             turnover,
             stock_fills,
@@ -227,7 +275,7 @@ impl ZerodhaLedger {
         })
     }
 
-    pub(super) fn record(&mut self, instrument: InstrumentId, quote: ZerodhaQuote) {
+    pub(super) fn record(&mut self, instrument: InstrumentId, quote: BrokerQuote) {
         if self.day.is_none_or(|(day, _)| day != quote.session) {
             self.sales.clear();
             self.stock_fills.clear();

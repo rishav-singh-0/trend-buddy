@@ -43,7 +43,15 @@ const BROKER_ENGINE_VERSION: i16 = 6;
 const COST_PROFILE_MODEL: &str = "fixed-charge-adverse-slippage-v1";
 const CUSTOM_COST_PROFILE_MODEL: &str = "custom-side-charge-v1";
 const ZERODHA_COST_PROFILE_MODEL: &str = "zerodha-nse-cash-v1";
-const ZERODHA_COST_PROFILE_ID: i64 = -1;
+const GROWW_COST_PROFILE_MODEL: &str = "groww-nse-cash-v1";
+const BUILT_IN_COST_PROFILES: [(i64, &str, ReplayBroker); 2] = [
+    (
+        -1,
+        "Zerodha NSE Cash & Carry",
+        ReplayBroker::ZerodhaNseCashV1,
+    ),
+    (-2, "Groww NSE Cash Equity", ReplayBroker::GrowwNseCashV1),
+];
 const REGULAR_SESSION_ID: &str = "nse-declared-regular-session-v1";
 const WRITER_LOCK: i64 = 741692584;
 const INDIA_OFFSET: FixedOffset = FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap();
@@ -86,6 +94,7 @@ impl CostProfileIdentity {
             None => COST_PROFILE_MODEL,
             Some(ReplayBroker::Custom { .. }) => CUSTOM_COST_PROFILE_MODEL,
             Some(ReplayBroker::ZerodhaNseCashV1) => ZERODHA_COST_PROFILE_MODEL,
+            Some(ReplayBroker::GrowwNseCashV1) => GROWW_COST_PROFILE_MODEL,
         }
     }
 
@@ -127,13 +136,13 @@ impl CostProfile {
         }
     }
 
-    fn zerodha() -> Self {
+    fn built_in((id, name, broker): (i64, &str, ReplayBroker)) -> Self {
         Self {
-            id: ZERODHA_COST_PROFILE_ID,
-            name: "Zerodha NSE Cash & Carry".to_owned(),
-            model: ZERODHA_COST_PROFILE_MODEL.to_owned(),
+            id,
+            name: name.to_owned(),
+            model: CostProfileIdentity::model(Some(broker)).to_owned(),
             costs: ReplayCosts {
-                broker: Some(ReplayBroker::ZerodhaNseCashV1),
+                broker: Some(broker),
                 ..ReplayCosts::default()
             },
         }
@@ -755,9 +764,13 @@ async fn cost_profiles(State(pool): State<PgPool>) -> Result<Json<Vec<CostProfil
     .fetch_all(&pool)
     .await
     .map_err(database_error)?;
-    let mut profiles: Vec<_> = profiles.into_iter().map(CostProfile::from).collect();
-    profiles.insert(0, CostProfile::zerodha());
-    Ok(Json(profiles))
+    Ok(Json(
+        BUILT_IN_COST_PROFILES
+            .into_iter()
+            .map(CostProfile::built_in)
+            .chain(profiles.into_iter().map(CostProfile::from))
+            .collect(),
+    ))
 }
 
 async fn create_cost_profile(
@@ -895,24 +908,29 @@ async fn create(
             return Err(active_mismatch());
         }
         profile
-    } else if profile_id == Some(ZERODHA_COST_PROFILE_ID) {
-        Some(CostProfile::zerodha())
     } else if let Some(id) = profile_id {
-        let stored = sqlx::query_as::<_, StoredCostProfile>(
-            "SELECT id, name, charge_paise, slippage_paise, buy_charge_paise, sell_charge_paise
+        if let Some(preset) = BUILT_IN_COST_PROFILES
+            .into_iter()
+            .find(|(preset_id, _, _)| *preset_id == id)
+        {
+            Some(CostProfile::built_in(preset))
+        } else {
+            let stored = sqlx::query_as::<_, StoredCostProfile>(
+                "SELECT id, name, charge_paise, slippage_paise, buy_charge_paise, sell_charge_paise
              FROM replay_cost_profiles WHERE id = $1",
-        )
-        .bind(id)
-        .fetch_optional(&mut *transaction)
-        .await
-        .map_err(database_error)?
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "Choose a saved named simulation cost profile for a costed replay",
             )
-        })?;
-        Some(CostProfile::from(stored))
+            .bind(id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(database_error)?
+            .ok_or_else(|| {
+                api_error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Choose a saved named simulation cost profile for a costed replay",
+                )
+            })?;
+            Some(CostProfile::from(stored))
+        }
     } else {
         None
     };

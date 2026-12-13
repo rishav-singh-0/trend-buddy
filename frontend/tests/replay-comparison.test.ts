@@ -3,6 +3,7 @@ import { test } from 'node:test'
 
 import {
   costModelLabel,
+  costProfileLabel,
   replayCandleCoverageLabel,
   replayCandleDataLabel,
   replayInputDifferences,
@@ -238,6 +239,23 @@ test('Zerodha keeps run P&L and fill counts while omitting trade wins and buy-an
     netPnlPaise: -550,
     trades: undefined,
   })
+})
+
+test('Groww is labeled as a broker and its fees count toward net performance', () => {
+  const costProfile = {
+    id: -2, name: 'Groww NSE Cash Equity', model: 'groww-nse-cash-v1',
+    chargePaise: 0, slippagePaise: 0, broker: { type: 'growwNseCashV1' } as const,
+  }
+  const [first, last] = singleStock.frames
+  const metrics = summarizeReplay({
+    ...singleStock, costProfile, chargePaise: 0, slippagePaise: 0,
+    frames: [
+      { ...first, events: [{ type: 'fill', side: 'buy', shares: 1, pricePaise: 12_000, chargesPaise: 356, slippagePaise: 0, cutoff: false }] },
+      { ...last, equityPaise: 1_001_232, events: [{ type: 'fill', side: 'sell', shares: 1, pricePaise: 14_000, chargesPaise: 412, slippagePaise: 0, cutoff: true }] },
+    ],
+  })
+  deepStrictEqual(costProfileLabel(costProfile), 'Groww · NSE cash equity')
+  deepStrictEqual([metrics.chargesPaise, metrics.grossPnlPaise, metrics.netPnlPaise], [768, 2_000, 1_232])
 })
 
 test('the custom pool benchmark can fund cutoff charges from shared cash', () => {

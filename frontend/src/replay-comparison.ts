@@ -1,8 +1,13 @@
 import type { CompiledBuild } from './replay-settings'
 
-export const zerodhaProfileId = -1
-export const zerodhaModel = 'zerodha-nse-cash-v1'
-export const zerodhaMetricsLimitation = 'Zerodha reconciles charges across fills, so closed-trade wins and win rates are unavailable. Zerodha buy-and-hold needs a tariff calculation for orders of more than one share.'
+export const brokerMetricsLimitation = 'Daily broker charge adjustments need to be allocated to individual trades before calculating win rates. Buy-and-hold needs a tariff calculation for orders of more than one share.'
+
+export function tariffBrokerName(profile?: CostProfile) {
+  switch (profile?.model) {
+    case 'zerodha-nse-cash-v1': return 'Zerodha'
+    case 'groww-nse-cash-v1': return 'Groww'
+  }
+}
 
 export type CostProfile = {
   id: number
@@ -10,17 +15,18 @@ export type CostProfile = {
   model: string
   chargePaise: number
   slippagePaise: number
-  broker?: { type: 'zerodhaNseCashV1' }
+  broker?: { type: 'zerodhaNseCashV1' | 'growwNseCashV1' }
     | { type: 'custom'; buyChargePaise: number; sellChargePaise: number }
 }
 
 export function costProfileLabel(profile?: CostProfile) {
-  if (profile?.model === zerodhaModel) return 'Zerodha · NSE cash and carry'
+  const broker = tariffBrokerName(profile)
+  if (broker) return `${broker} · NSE cash equity`
   return profile ? `${profile.name} (#${profile.id})` : 'Zero simulated costs'
 }
 
 export function sideCharges(profile: CostProfile | undefined, fixedChargePaise: number | undefined) {
-  if (profile?.model === zerodhaModel) return {}
+  if (tariffBrokerName(profile)) return {}
   return customBroker(profile) ?? { buyChargePaise: fixedChargePaise, sellChargePaise: fixedChargePaise }
 }
 
@@ -329,8 +335,8 @@ export function summarizeReplay(run: ReplayResult) {
   const buyFills = fills.filter((fill) => fill.side === 'buy').length
   const chargesPaise = fills.reduce((sum, fill) => sum + fill.chargesPaise, 0)
   const slippagePaise = fills.reduce((sum, fill) => sum + fill.slippagePaise * fill.shares, 0)
-  const zerodha = run.costProfile?.model === zerodhaModel
-  const zerodhaCosts = zerodha && fills.every((fill) => Number.isSafeInteger(fill.chargesPaise) && fill.slippagePaise === 0)
+  const tariffBroker = tariffBrokerName(run.costProfile)
+  const tariffCosts = tariffBroker && fills.every((fill) => Number.isSafeInteger(fill.chargesPaise) && fill.slippagePaise === 0)
   const zeroCosts = run.chargePaise === 0 && run.slippagePaise === 0
     && fills.every((fill) => fill.chargesPaise === 0 && fill.slippagePaise === 0)
   const fixedCosts = run.costProfile?.model === 'fixed-charge-adverse-slippage-v1'
@@ -362,7 +368,7 @@ export function summarizeReplay(run: ReplayResult) {
   }
   const closingEquityPaise = run.frames.at(-1)?.equityPaise ?? run.initialCashPaise
   const netPnlPaise = closingEquityPaise - run.initialCashPaise
-  const knownCosts = zeroCosts || fixedCosts || zerodhaCosts || customCosts
+  const knownCosts = zeroCosts || fixedCosts || tariffCosts || customCosts
   return {
     buyFills,
     sellFills: fills.length - buyFills,
@@ -378,7 +384,7 @@ export function summarizeReplay(run: ReplayResult) {
         ? buyAndHoldPool(run, run.stockPool, benchmarkCosts)
         : buyAndHold(run.initialCashPaise, candles, benchmarkCosts)
       : undefined,
-    trades: supported && knownCosts && !zerodha
+    trades: supported && knownCosts && !tariffBroker
       ? (run.stockPool ? closedPoolTrades(run.stockPool, stockFills) : closedTrades(fills))
       : undefined,
   }

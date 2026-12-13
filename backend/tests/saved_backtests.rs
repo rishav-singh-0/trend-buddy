@@ -1081,6 +1081,12 @@ async fn broker_profiles_are_available_and_pinned_on_saved_replays(
         .context("Zerodha must be available without creating a profile")?;
     assert_eq!(zerodha["id"], -1);
     assert_eq!(zerodha["broker"]["type"], "zerodhaNseCashV1");
+    let groww = listed
+        .iter()
+        .find(|profile| profile["model"] == "groww-nse-cash-v1")
+        .context("Groww must be available without creating a profile")?;
+    assert_eq!(groww["id"], -2);
+    assert_eq!(groww["broker"]["type"], "growwNseCashV1");
 
     let custom: Value = client
         .post(&profiles)
@@ -1112,7 +1118,11 @@ async fn broker_profiles_are_available_and_pinned_on_saved_replays(
         );
     }
 
-    for (profile, expected_cash) in [(&custom, 1_001_920), (zerodha, 1_001_989)] {
+    for (profile, expected_cash) in [
+        (&custom, 1_001_920),
+        (zerodha, 1_001_989),
+        (groww, 1_001_232),
+    ] {
         draft["costProfileId"] = profile["id"].clone();
         let run: Value = client
             .post(&base)
@@ -1162,6 +1172,21 @@ async fn broker_profiles_are_available_and_pinned_on_saved_replays(
         assert_eq!(finished["costProfile"], *profile);
         assert_eq!(finished["frames"][0], step["frames"][0]);
         assert_eq!(finished["cashPaise"], expected_cash);
+        if profile == groww {
+            let fills = finished["frames"]
+                .as_array()
+                .context("missing frames")?
+                .iter()
+                .filter_map(|frame| frame["events"].as_array())
+                .flatten()
+                .filter(|event| event["type"] == "fill")
+                .collect::<Vec<_>>();
+            assert_eq!(fills.len(), 2);
+            assert_eq!(fills[0]["chargeBreakdown"]["brokeragePaise"], 300);
+            assert_eq!(fills[1]["chargeBreakdown"]["brokeragePaise"], 350);
+            assert_eq!(fills[1]["chargeBreakdown"]["ipftPaise"], 0);
+            assert_eq!(fills[1]["chargeBreakdown"]["dpPaise"], 0);
+        }
     }
     Ok(())
 }

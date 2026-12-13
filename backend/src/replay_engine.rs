@@ -36,10 +36,10 @@ use nautilus_trading::{
 };
 use serde::{Deserialize, Serialize};
 
-#[path = "replay_zerodha.rs"]
-mod replay_zerodha;
-pub use replay_zerodha::ReplayChargeBreakdown;
-use replay_zerodha::{ZerodhaLedger, ZerodhaQuote};
+#[path = "replay_broker_costs.rs"]
+mod replay_broker_costs;
+pub use replay_broker_costs::ReplayChargeBreakdown;
+use replay_broker_costs::{BrokerLedger, BrokerQuote, CashEquityTariff};
 
 pub const INITIAL_CASH_PAISE: u64 = 1_000_000;
 const MINUTE: i64 = 60;
@@ -66,6 +66,7 @@ pub enum ReplayBroker {
         sell_charge_paise: u64,
     },
     ZerodhaNseCashV1,
+    GrowwNseCashV1,
 }
 
 impl ReplayCosts {
@@ -690,7 +691,7 @@ struct Trace {
     reserved_paise: u64,
     shares: BTreeMap<InstrumentId, u64>,
     in_flight: Option<(Execution, QuotedCharges)>,
-    zerodha: ZerodhaLedger,
+    broker_charges: BrokerLedger,
     charges_paise: i64,
     events: BTreeMap<i64, FrameTrace>,
     error: Option<String>,
@@ -704,7 +705,7 @@ impl Default for Trace {
             reserved_paise: 0,
             shares: BTreeMap::new(),
             in_flight: None,
-            zerodha: ZerodhaLedger::default(),
+            broker_charges: BrokerLedger::default(),
             charges_paise: 0,
             events: BTreeMap::new(),
             error: None,
@@ -816,7 +817,7 @@ struct Execution {
 #[derive(Debug)]
 struct QuotedCharges {
     total_paise: i64,
-    zerodha: Option<ZerodhaQuote>,
+    broker_charges: Option<BrokerQuote>,
 }
 
 #[derive(Debug)]
@@ -1207,9 +1208,9 @@ impl ReplayStrategy {
         );
         let charges_paise = charges.total_paise;
         trace.settle_fill(execution.intent.side, price_paise, charges_paise)?;
-        let charge_breakdown = charges.zerodha.map(|quote| {
+        let charge_breakdown = charges.broker_charges.map(|quote| {
             let breakdown = quote.breakdown;
-            trace.zerodha.record(execution.instrument, quote);
+            trace.broker_charges.record(execution.instrument, quote);
             breakdown
         });
         trace.shares.insert(
@@ -1244,19 +1245,24 @@ fn quote_charges(
     execution_time: i64,
     price_paise: u64,
 ) -> anyhow::Result<QuotedCharges> {
-    if costs.broker == Some(ReplayBroker::ZerodhaNseCashV1) {
+    let tariff = match costs.broker {
+        Some(ReplayBroker::ZerodhaNseCashV1) => Some(CashEquityTariff::Zerodha),
+        Some(ReplayBroker::GrowwNseCashV1) => Some(CashEquityTariff::Groww),
+        _ => None,
+    };
+    if let Some(tariff) = tariff {
         let session = session_starts.partition_point(|&start| start <= execution_time);
         let quote = trace
-            .zerodha
-            .quote(session, instrument, side, price_paise)?;
+            .broker_charges
+            .quote(tariff, session, instrument, side, price_paise)?;
         Ok(QuotedCharges {
             total_paise: quote.breakdown.total(),
-            zerodha: Some(quote),
+            broker_charges: Some(quote),
         })
     } else {
         Ok(QuotedCharges {
             total_paise: i64::try_from(costs.fixed_charge(side))?,
-            zerodha: None,
+            broker_charges: None,
         })
     }
 }
@@ -1602,6 +1608,42 @@ mod tests {
             }
         )));
         assert_eq!(frames[3].cash_paise, INITIAL_CASH_PAISE);
+        Ok(())
+    }
+
+    #[test]
+    fn groww_delivery_sell_applies_depository_waiver_below_one_hundred_rupees() -> anyhow::Result<()>
+    {
+        let second_day = START + 86_400;
+        for (sale, dp, brokerage) in [
+            (9_900, 413, 248),
+            (10_000, 2_360, 250),
+            (2_100_000, 2_360, 2_000),
+        ] {
+            let mut candles = crossover();
+            candles.extend([candle(3, 10_000, 110), candle(1_440, sale, sale)]);
+            let frames = run_scheduled_replay_with_costs(
+                InstrumentId::from("INFY.NSE"),
+                &candles,
+                &[
+                    START..START + 4 * MINUTE,
+                    second_day..second_day + 2 * MINUTE,
+                ],
+                CONFIG,
+                ReplayCosts {
+                    broker: Some(ReplayBroker::GrowwNseCashV1),
+                    ..ReplayCosts::default()
+                },
+            )?;
+            assert!(frames.iter().flat_map(|frame| &frame.events).any(|event| matches!(
+                event,
+                ReplayEvent::Fill {
+                    side: ReplaySide::Sell,
+                    charge_breakdown: Some(ReplayChargeBreakdown { dp_paise, brokerage_paise, .. }),
+                    ..
+                } if *dp_paise == dp && *brokerage_paise == brokerage
+            )), "sale at {sale} paise");
+        }
         Ok(())
     }
 

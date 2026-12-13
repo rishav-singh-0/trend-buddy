@@ -10,8 +10,8 @@
     sideCharges,
     stockPoolLabel,
     summarizeReplay,
-    zerodhaMetricsLimitation,
-    zerodhaModel,
+    brokerMetricsLimitation,
+    tariffBrokerName,
     type ReplayResult,
     type ReplaySummary,
     type TradeCounts,
@@ -82,7 +82,7 @@
   ])
 
   function chargeLabel(run: ReplayResult, side: 'buyChargePaise' | 'sellChargePaise') {
-    if (run.costProfile?.model === zerodhaModel) return 'Tariff-based'
+    if (tariffBrokerName(run.costProfile)) return 'Tariff-based'
     return inr(sideCharges(run.costProfile, run.chargePaise)[side])
   }
 
@@ -262,8 +262,8 @@
         </tbody>
       </table>
       <p class="muted">Buy-and-hold uses the same starting cash. It buys whole shares at the first available open, keeps leftover cash and sells at the last available close. Drawdown uses starting equity and available candle closes.</p>
-      {#if results.some(({ run }) => run.costProfile?.model === zerodhaModel)}
-        <p class="muted">{zerodhaMetricsLimitation}</p>
+      {#if results.some(({ run }) => tariffBrokerName(run.costProfile))}
+        <p class="muted">{brokerMetricsLimitation}</p>
       {/if}
     {/if}
   </div>

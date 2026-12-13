@@ -48,11 +48,11 @@ An identical import opens the existing revision. A corrected upload is stored as
 
 ### Run a historical backtest
 
-In **Market Data**, open a regular session and choose **Use for backtest**.
+In **Backtests → New backtest**, add symbols from the candle catalog and set one date range for the stock pool. You can also open a regular session in **Market Data** and choose **Use for backtest**.
 
 Choose lookbacks or save a named preset, then step through committed candles or finish the replay. For several sessions, [import a single range revision per equity](backend/README.md#import-multiple-sessions) and choose the start and end sessions in setup. Additional stocks must cover the same selected sessions and share one replay account.
 
-Under **Simulation cost profile**, choose zero costs, the built-in Zerodha tariff for resident individual NSE cash and carry, or a named custom profile with separate per-order buy and sell charges and adverse slippage per share. Open a saved run from **Backtests** or choose **Compare backtests** to see its original inputs, cost profile, and results. The compiled SMA uses one share per order and ₹10,000 in starting cash.
+Under **Simulation cost profile**, choose zero costs, the built-in Zerodha or Groww tariff for resident individual NSE cash equity, or a named custom profile with separate per-order buy and sell charges and adverse slippage per share. Open a saved run from **Backtests** or choose **Compare backtests** to see its original inputs, cost profile, and results. The compiled SMA uses one share per order and ₹10,000 in starting cash.
 
 ### Recorded paper trading
 
