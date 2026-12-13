@@ -15,6 +15,7 @@ build/
 dist/
 *.egg-info/
 .agents
+.codex
 skills-lock.json
 
 # Rust build output

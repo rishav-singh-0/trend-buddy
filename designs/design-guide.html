@@ -1,0 +1,499 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Trend Buddy · UI &amp; UX design guide</title>
+<script src="./trend-buddy-theme.js"></script>
+<link rel="stylesheet" href="./components.css">
+<link rel="stylesheet" href="./trend-buddy-theme.css">
+<style>
+:root {--focus:#a079e7}
+* {box-sizing:border-box}
+body,h1,h2,h3,p,dl,dd {margin:0}
+body {line-height:1.5;font-size:14px}
+a {color:var(--accent);text-underline-offset:2px}
+button,input {font:inherit;color:inherit}
+button {cursor:pointer}
+summary {cursor:pointer}
+[hidden] {display:none!important}
+:focus-visible {outline:3px solid var(--focus);outline-offset:3px}
+.skip {position:absolute;top:8px;left:8px;background:white;border-radius:6px;padding:7px 10px;z-index:20}
+.skip:not(:focus) {clip-path:inset(50%)}
+.shell {display:grid;grid-template-columns:212px minmax(0,1fr);min-height:100vh}
+.rail {height:100dvh;position:sticky;top:0;overflow:auto;display:flex;flex-direction:column;gap:19px;padding:19px 14px 15px;background:var(--rail);color:#eeebfa}
+.brand {display:flex;gap:8px;align-items:center;font-size:16px;font-weight:750;letter-spacing:-.035em}
+.mark {display:grid;place-items:center;width:34px;height:34px;border-radius:10px;background:#d9c9f2;color:#33234c;font-size:12px;letter-spacing:0}
+.rail nav {display:grid;gap:3px}
+.rail a {display:block;color:#d6cfe7;text-decoration:none;border-radius:7px;padding:7px 9px;font-weight:620;font-size:13px}
+.rail a:hover,.rail a[aria-current] {background:#44375f;color:white}
+.rail .back {margin-top:auto}
+.workspace {min-width:0}
+.bar {min-height:62px;display:flex;align-items:center;justify-content:space-between;gap:9px;padding:8px clamp(15px,3vw,40px);background:white;border-bottom:1px solid var(--border);font-size:13px}
+.bar .path {color:var(--muted)}
+.bar a {font-weight:690;white-space:nowrap}
+main {max-width:1150px;margin:auto;padding:27px clamp(15px,3vw,40px) 40px}
+.hero {padding:20px 23px;background:var(--lavender);border:1px solid #e5d8f4;border-radius:14px;margin-bottom:15px}
+h1 {font-size:clamp(28px,3.6vw,44px);line-height:1.05;letter-spacing:-.045em}
+h2 {font-size:clamp(19px,2.2vw,24px);line-height:1.2;letter-spacing:-.025em}
+h3 {font-size:14px;letter-spacing:-.01em}
+.hero p {margin-top:8px;color:var(--muted);max-width:67ch}
+.section {background:white;border:1px solid var(--border);border-radius:13px;padding:18px;margin:0 0 13px;scroll-margin-top:12px}
+.section>h2 {margin-bottom:10px}
+.section>p,.callout p {color:var(--muted);max-width:78ch}
+.rule-list {margin:9px 0 0;padding-left:20px}
+.rule-list li {margin-bottom:5px}
+.split {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:11px;margin-top:11px}
+.tile,.example {background:#fbfaff;border:1px solid var(--border);border-radius:9px;padding:12px;min-width:0}
+.tile p,.example p {font-size:13px;color:var(--muted);margin-top:5px}
+.example {margin-top:10px}
+.tile .example {margin-top:8px}
+.example h3 {margin:0 0 6px}
+.swatches {display:grid;grid-template-columns:repeat(auto-fit,minmax(115px,1fr));gap:7px;margin-top:11px}
+.swatch-card {padding:8px;border:1px solid var(--border);border-radius:8px;font-size:11px;line-height:1.35}
+.swatch-fill {height:27px;background:var(--swatch);border:1px solid #24223918;border-radius:4px;margin-bottom:4px}
+.swatch-card strong,.swatch-card span {display:block}
+.swatch-card span {color:var(--muted);font-variant-numeric:tabular-nums}
+.spec {width:100%;border-collapse:collapse;margin-top:9px;font-size:13px}
+.spec th,.spec td {text-align:left;vertical-align:top;border-top:1px solid var(--border);padding:6px 7px}
+.spec th {color:var(--ink)}
+.spec td {color:var(--muted)}
+.spec thead {background:#f7f4fb}
+.spec td:first-child {font-weight:650;color:var(--ink)}
+.flex {display:flex;align-items:center;flex-wrap:wrap;gap:7px}
+.action {text-decoration:none}
+.action.current,.filter-chip[aria-pressed="true"] {background:var(--lavender);color:#493172;border-color:#b8a6d4}
+.link-action {color:#523780;font-size:12px;font-weight:700;text-decoration:none}
+.link-action:hover {text-decoration:underline}
+.type-value {font-size:30px;font-weight:730;letter-spacing:-.045em;color:var(--green-text);line-height:1.1}
+.type-note {font-size:12px;color:var(--muted)}
+kbd,code {font-family:inherit;font-weight:650;font-size:.93em}
+kbd {border:1px solid var(--border);border-radius:4px;background:#fff;padding:1px 4px}
+.group {display:grid;gap:6px;margin:0}
+.group details {border:1px solid var(--border);border-radius:9px;background:var(--lavender)}
+.group details+details {background:var(--peach)}
+.group summary {padding:8px 10px;font-size:13px;font-weight:720}
+.group dl {padding:0 10px 9px;font-size:12px}
+.group dl div {display:flex;justify-content:space-between;gap:8px;border-top:1px solid #24223924;padding:4px 0}
+.group dd {font-weight:700}
+.scope {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(100px,.55fr);gap:6px;margin-top:8px}
+.scope span {border:1px solid var(--border);border-radius:7px;background:#fff;padding:8px;font-size:12px;font-weight:700}
+.demo-drop {position:relative;display:inline-block;margin-top:6px}
+.demo-popover {position:absolute;top:calc(100% + 6px);left:0;z-index:5;width:min(245px,70vw);background:white;border:1px solid var(--border);border-radius:9px;box-shadow:0 10px 30px #28204320;padding:10px}
+.demo-popover header {display:flex;justify-content:space-between;gap:6px;align-items:center}
+.demo-popover .action {margin-top:7px}
+fieldset {padding:0;border:0;margin:0;min-width:0}
+legend {font-size:12px;font-weight:700;margin-bottom:4px}
+.control-line {display:flex;flex-wrap:wrap;gap:5px 12px;font-size:12px}
+.control-line label,.checkbox {display:inline-flex;align-items:center;gap:5px}
+input {accent-color:var(--accent)}
+.demo-order {display:grid;grid-template-columns:1fr auto;align-items:center;padding:8px 0;border-top:1px solid var(--border);gap:6px}
+.demo-order p {margin:0}
+.demo-order .pill {justify-self:end}
+.demo-order strong {font-size:13px}
+.state-list {display:grid;gap:6px;margin-top:10px}
+.state-list div {border-radius:7px;padding:6px 8px;background:white;border:1px solid var(--border);font-size:12px}
+.state-list .error {background:var(--peach);color:var(--alert-text);border-color:#f0d9c8}
+.callout {padding:9px 10px;border-radius:7px;background:var(--blue);margin-top:8px}
+dialog {width:min(450px,calc(100vw - 28px));border:1px solid var(--border);border-radius:14px;background:white;padding:19px;color:var(--ink);box-shadow:0 18px 65px #28204336}
+dialog::backdrop {background:#21193672}
+dialog h2 {margin-bottom:8px}
+dialog .dialog-fields {display:grid;grid-template-columns:1fr 1fr;gap:8px}
+dialog .dialog-fields label {display:grid;gap:4px;font-size:12px;font-weight:650}
+dialog input {width:100%;min-width:0;padding:6px;border:1px solid var(--border);border-radius:6px}
+dialog footer {display:flex;justify-content:flex-end;gap:7px;margin-top:10px}
+[data-guide-frame] {display:block;width:100%;height:620px;border:1px solid var(--border);border-radius:9px;margin:10px auto 0;background:var(--canvas)}
+[data-guide-frame].phone {width:min(100%,390px);height:650px}
+.motion-sample {display:inline-flex;width:13px;height:13px;border-radius:50%;background:#7657a5;margin-inline:8px}
+.nav-note {font-size:12px;color:var(--muted);margin-top:7px}
+@keyframes reveal {from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:translateY(0)}}
+.demo-popover:not([hidden]),dialog[open] {animation:reveal var(--motion-standard) var(--motion-ease) both}
+.action,.rail a {transition:background-color var(--motion-quick) ease,color var(--motion-quick) ease}
+@media(max-width:825px) {
+  .shell {grid-template-columns:170px minmax(0,1fr)}
+  .rail {padding-inline:10px}
+}
+@media(max-width:640px) {
+  .shell {display:block}
+  .rail {height:auto;position:static;overflow:visible;gap:8px;padding:10px 11px}
+  .rail nav {display:flex;overflow:auto}
+  .rail a {white-space:nowrap;font-size:11px}
+  .rail .back {display:none}
+  .bar {min-height:46px}
+  main {padding-top:13px}
+  .split {grid-template-columns:1fr}
+  .hero,.section {padding:13px}
+  .scope {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .scope span:last-child {grid-column:1/-1}
+}
+@media(prefers-reduced-motion:reduce) {
+  .demo-popover:not([hidden]),dialog[open] {animation:none}
+  .action,.rail a {transition:none}
+}
+ .guide-actions {display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.guide-theme {display:inline-flex;gap:6px;align-items:center;font-size:12px;font-weight:650}
+.bar {flex-wrap:wrap}
+.dark-source {margin:7px 0 0;font-size:12px;color:var(--muted)}
+</style>
+</head>
+<body>
+<a class="skip" href="#guide">Skip to design guide</a>
+<div class="shell">
+  <aside class="rail">
+    <div class="brand"><span class="mark" aria-hidden="true">TB</span>Trend Buddy</div>
+    <nav aria-label="Design guide sections">
+      <a href="#foundations">Foundations</a>
+      <a href="#dark-palette">Dark palette</a>
+      <a href="#layout">Layout and navigation</a>
+      <a href="#components">Components</a>
+      <a href="#data">Financial data and charts</a>
+      <a href="#filters">Filters and states</a>
+      <a href="#motion">Motion and accessibility</a>
+      <a href="#preview">Live dashboard</a>
+    </nav>
+    <a class="back" href="./dashboard.html">Open dashboard</a>
+  </aside>
+  <div class="workspace">
+    <header class="bar"><span class="path">Workspace / <strong>Design guide</strong></span><div class="guide-actions"><label class="guide-theme">Appearance <select data-theme-select><option value="light">Light</option><option value="dark">Dark</option><option value="system">System</option></select></label><a href="./dashboard.html">Open dashboard</a></div></header>
+    <main id="guide" tabindex="-1">
+      <header class="hero">
+        <h1>UI &amp; UX design guide</h1>
+        <p>The finalized Trend Buddy dashboard is the reference for new screens. Keep financial context, data scope, and the next available action clear.</p>
+      </header>
+
+      <section class="section" id="foundations" aria-labelledby="foundations-title">
+        <h2 id="foundations-title">Foundations</h2>
+        <h3>Light palette</h3>
+        <div class="swatches" aria-label="Dashboard color tokens">
+          <div class="swatch-card"><div class="swatch-fill" style="--swatch:#252138"></div><strong>Sidebar</strong><span>#252138</span></div>
+          <div class="swatch-card"><div class="swatch-fill" style="--swatch:#f5f4fa"></div><strong>Workspace</strong><span>#F5F4FA</span></div>
+          <div class="swatch-card"><div class="swatch-fill" style="--swatch:#ffffff"></div><strong>Card surface</strong><span>#FFFFFF</span></div>
+          <div class="swatch-card"><div class="swatch-fill" style="--swatch:#e6e1ee"></div><strong>Border</strong><span>#E6E1EE</span></div>
+          <div class="swatch-card"><div class="swatch-fill" style="--swatch:#242239"></div><strong>Primary text</strong><span>#242239</span></div>
+          <div class="swatch-card"><div class="swatch-fill" style="--swatch:#5e5a72"></div><strong>Muted text</strong><span>#5E5A72</span></div>
+          <div class="swatch-card"><div class="swatch-fill" style="--swatch:#59408e"></div><strong>Accent</strong><span>#59408E</span></div>
+          <div class="swatch-card"><div class="swatch-fill" style="--swatch:#eee7f8"></div><strong>Selected / paper</strong><span>#EEE7F8</span></div>
+          <div class="swatch-card"><div class="swatch-fill" style="--swatch:#e2f1e9"></div><strong>Balance / positive</strong><span>#E2F1E9</span></div>
+          <div class="swatch-card"><div class="swatch-fill" style="--swatch:#fae9dc"></div><strong>Attention</strong><span>#FAE9DC</span></div>
+          <div class="swatch-card"><div class="swatch-fill" style="--swatch:#e8edf9"></div><strong>Information</strong><span>#E8EDF9</span></div>
+        </div>
+        <ul class="rule-list">
+          <li>Use soft tints for selected controls, account summaries, and attention states. Pair semantic color with a label or sign.</li>
+          <li>Use proportional Inter with Avenir Next and system sans-serif as fallbacks. Set financial amounts in tabular numerals for alignment.</li>
+          <li>Use 14 px dashboard card gaps, 17 px card padding, and a 13 px card radius. The Holdings panel uses compact 10 px gaps and 12 px tile padding.</li>
+        </ul>
+        <div class="split">
+          <div class="tile"><h3>Typography</h3><p>Page title 28–44 px · Card title 17 px · List title 13 px · Supporting text 12 px · Status 11 px.</p></div>
+          <div class="tile"><h3>Amount example</h3><p class="type-note">Current portfolio value</p><span class="type-value amount">₹12,48,500</span></div>
+        </div>
+      </section>
+
+      <section class="section" id="dark-palette" aria-labelledby="dark-title">
+        <h2 id="dark-title">Dark palette</h2>
+        <p>Ink and Iris extends the established Trend Buddy colors into a darker range. Use a warm violet-gray for the workspace and move up one surface tone for cards, navigation, and overlays.</p>
+        <div class="swatches" aria-label="Dark palette tokens">
+          <div class="swatch-card"><div class="swatch-fill" style="--swatch:#16141B"></div><strong>Surface</strong><span>#16141B · Workspace background</span></div>
+          <div class="swatch-card"><div class="swatch-fill" style="--swatch:#201D27"></div><strong>Surface container low</strong><span>#201D27 · Portfolio totals and cards</span></div>
+          <div class="swatch-card"><div class="swatch-fill" style="--swatch:#25212D"></div><strong>Surface container</strong><span>#25212D · Navigation and chart cards</span></div>
+          <div class="swatch-card"><div class="swatch-fill" style="--swatch:#302A3B"></div><strong>Surface container high</strong><span>#302A3B · Menus and dialogs</span></div>
+          <div class="swatch-card"><div class="swatch-fill" style="--swatch:#F0E9F5"></div><strong>Primary text</strong><span>#F0E9F5 · Main labels and figures</span></div>
+          <div class="swatch-card"><div class="swatch-fill" style="--swatch:#C5BECE"></div><strong>Muted text</strong><span>#C5BECE · Secondary labels</span></div>
+          <div class="swatch-card"><div class="swatch-fill" style="--swatch:#C3ACFF"></div><strong>Iris</strong><span>#C3ACFF · Accent and primary actions</span></div>
+          <div class="swatch-card"><div class="swatch-fill" style="--swatch:#8BE0BB"></div><strong>Mint</strong><span>#8BE0BB · Positive and confirmed</span></div>
+          <div class="swatch-card"><div class="swatch-fill" style="--swatch:#F4BF88"></div><strong>Amber</strong><span>#F4BF88 · Attention and review</span></div>
+          <div class="swatch-card"><div class="swatch-fill" style="--swatch:#A9C9FF"></div><strong>Sky</strong><span>#A9C9FF · Informational status</span></div>
+          <div class="swatch-card"><div class="swatch-fill" style="--swatch:#898098"></div><strong>Control border</strong><span>#898098 · Interactive boundaries</span></div>
+        </div>
+        <div class="split">
+          <div class="tile">
+            <h3>Surface hierarchy</h3>
+            <p>Use separation in tone first. Use Surface for the canvas, Surface Container Low for totals and cards, Surface Container for navigation, and Surface Container High for menus and dialogs.</p>
+            <p class="dark-source"><a href="https://m3.material.io/styles/color/the-color-system/">Material 3 color roles</a> · <a href="https://www.carbondesignsystem.com/building-blocks/foundations/color/guidelines">IBM Carbon color guidelines</a></p>
+          </div>
+          <div class="tile">
+            <h3>Roles carry across themes</h3>
+            <p>Iris marks actions and selection. Use mint text for positive P&amp;L on a neutral surface, amber for attention, and sky for information. Total balances use the same neutral text as other key figures.</p>
+            <p class="dark-source"><a href="https://primer.style/product/getting-started/foundations/color-usage/">GitHub Primer color usage</a> · <a href="https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum">WCAG text contrast</a></p>
+          </div>
+        </div>
+        <div class="example"><h3>Dark theme in context</h3>
+          <div class="flex"><button class="action primary" type="button" id="try-dark">Try Dark</button><button class="action" type="button" id="try-light">Switch to Light</button><a class="link-action" href="./dashboard.html?theme=dark">Open dark dashboard ›</a></div>
+          <p>Both themes keep the same chart categories. Lighter ring colors preserve separation from dark surfaces, and the legends carry the exact names and percentages.</p>
+        </div>
+      </section>
+
+      <section class="section" id="layout" aria-labelledby="layout-title">
+        <h2 id="layout-title">Layout and navigation</h2>
+        <ul class="rule-list">
+          <li>Desktop uses a 212 px dark sidebar and a white top bar. The bottom toggle collapses the sidebar to an icon rail with accessible labels.</li>
+          <li>Place workspace context on the left of the top bar. Keep trading mode, broker status, Notifications, and Settings on the right.</li>
+          <li>Size dashboard cards by the information they carry. Start the dashboard with portfolio totals, then Holdings breakdown, deployed strategies, and Order Book.</li>
+          <li>Keep both charts beside one vertical summary stack on wide layouts. At 1,000 px and below, the charts share a row and the stack moves underneath. At 560 px and below, each chart gets its own row.</li>
+          <li>At 720 px and below, the sidebar becomes a compact top navigation strip. Keep status labels, icon actions, and dashboard content legible at phone widths.</li>
+        </ul>
+        <div class="example">
+          <h3>Holdings breakdown on desktop</h3>
+          <div class="scope"><span>Stocks chart</span><span>Sectors chart</span><span>Asset allocation<br>Concentration</span></div>
+          <p>Default focus is the holdings data. Asset allocation starts open. Opening Concentration closes it.</p>
+        </div>
+      </section>
+
+      <section class="section" id="components" aria-labelledby="components-title">
+        <h2 id="components-title">Components</h2>
+        <ul class="rule-list">
+          <li>Use a filled purple button for the primary action. Use an outline for Reset or Cancel and a text action for row-level navigation such as “Order details”.</li>
+          <li>Use labeled pills for passive status. Keep trading mode and broker connection independent. Label a connected broker only when the broker status confirms it.</li>
+          <li>Use anchored dropdowns for top-bar Notifications and Settings. Allow one dropdown at a time. Outside click and <kbd>Esc</kbd> dismiss it. Settings contains only the Dark mode switch. The first visit follows the system appearance, and a manual choice persists locally.</li>
+          <li>Use a native dialog for multi-field filters and order details. Keep Apply and Cancel explicit. The sidebar collapse control lives at the bottom of the sidebar, and its state persists locally.</li>
+        </ul>
+        <div class="split">
+          <div class="tile">
+            <h3>Actions and status</h3>
+            <div class="flex" style="margin-top:7px"><button class="action primary" data-open-order type="button">Filter orders</button><a class="link-action" href="./dashboard.html#orders">Open Order Book ›</a></div>
+            <div class="flex" style="margin-top:8px"><span class="pill dot paper">Paper mode</span><span class="pill dot">Broker disconnected</span><span class="pill green">Filled</span><span class="pill amber">Needs review</span></div>
+          </div>
+          <div class="tile">
+            <h3>Dropdown example</h3>
+            <div class="demo-drop" id="demo-drop">
+              <button class="action" id="notifications-button" type="button" aria-expanded="false" aria-controls="notifications-example">Notifications <span aria-hidden="true">⌄</span></button>
+              <section class="demo-popover" id="notifications-example" aria-label="Notifications example" hidden>
+                <header><strong>Notifications</strong><span class="pill amber" id="demo-unread">1 unread</span></header>
+                <p>Paper run #17 needs review.</p>
+                <button class="action" type="button" id="demo-mark-read">Mark as read</button>
+              </section>
+            </div>
+            <p>Open, dismiss, or mark the sample notification as read.</p>
+          </div>
+          <div class="tile">
+            <h3>Exclusive disclosures</h3>
+            <div class="group" style="margin-top:7px">
+              <details name="guide-holdings" open><summary>Asset allocation</summary><dl><div><dt>Equity</dt><dd>50%</dd></div><div><dt>Mutual funds</dt><dd>30%</dd></div><div><dt>Debt</dt><dd>15%</dd></div><div><dt>Cash</dt><dd>5%</dd></div></dl></details>
+              <details name="guide-holdings"><summary>Concentration</summary><dl><div><dt>Largest position</dt><dd>18%</dd></div><div><dt>Top five positions</dt><dd>67.83%</dd></div></dl></details>
+            </div>
+          </div>
+          <div class="tile">
+            <h3>Financial list row</h3>
+            <div class="demo-order" style="margin-top:7px"><div><strong>INFY · Buy 8</strong><p>#204 · 10:42 IST · Run #18</p></div><span class="pill green">Filled</span></div>
+            <p>Put the instrument and action first. Keep identifiers and time secondary. Right-align numeric values or status actions.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="data" aria-labelledby="data-title">
+        <h2 id="data-title">Financial data and charts</h2>
+        <ul class="rule-list">
+          <li>Show the valuation date, unit, and scope. Format rupees with Indian digit grouping and show a sign for P&amp;L. Label deployed strategy P&amp;L as before fees where applicable.</li>
+          <li>Keep actual portfolio data, simulated paper activity, and sample data clearly identified. Separate snapshot dates from the paper order session.</li>
+          <li>Use only the approved pair of holdings charts. Stocks uses an inner ring for market-cap groups and an outer ring for individual stocks. Sectors uses one ring.</li>
+          <li>Use a shared denominator of included stock exposure for both chart breakdowns. Use filtered holdings as the denominator for asset allocation and largest positions. Label the largest sector as a share of stock exposure.</li>
+          <li>Keep the chart center labeled “Stocks” or “Sectors” at rest. Hover or keyboard focus lifts a segment and shows its name and percentage. Click or tap pins it, and <kbd>Esc</kbd> clears it. Keep the same values in a readable legend or stock list.</li>
+        </ul>
+        <div class="example">
+          <h3>Market-cap colors</h3>
+          <div class="flex" aria-label="Stocks inner ring colors">
+            <span class="pill" style="color:white;background:#7154a3">Large cap</span>
+            <span class="pill" style="color:white;background:#347b75">Mid cap</span>
+            <span class="pill"><span aria-hidden="true" style="width:7px;height:7px;border-radius:50%;background:#b76e45"></span>Small cap</span>
+          </div>
+          <p>Use different shades of the parent cap color for its individual stocks. Use both labels and percentages so the chart remains readable without color.</p>
+        </div>
+      </section>
+
+      <section class="section" id="filters" aria-labelledby="filters-title">
+        <h2 id="filters-title">Filters, forms, and data states</h2>
+        <ul class="rule-list">
+          <li>Keep holdings controls inside Holdings breakdown. Snapshot, asset type, term, and allocation basis affect its four views only. Portfolio totals, deployed strategies, and paper orders stay separate.</li>
+          <li>Use chips for quick multi-select asset filters and a dialog for the full set of filters. Use radio groups for a single term selection and for Current versus Invested. Use a checkbox for mutual fund stock exposure.</li>
+          <li>For fund look-through, add the underlying stock exposure once. Keep the fund itself in the asset allocation. Apply the position’s horizon before expanding any holdings within it.</li>
+          <li>Order Book defaults to the latest available session. Filter the list with inclusive From and To dates. Show the active date range and keep order timestamps in IST.</li>
+          <li>Preserve visible selections until Apply. Cancel keeps the previously applied filters. Validate end dates and show a clear empty state for a range with no results.</li>
+        </ul>
+        <div class="split">
+          <div class="tile">
+            <h3>Holdings controls example</h3>
+            <div class="flex" style="margin:7px 0">
+              <button type="button" class="action filter-chip" aria-pressed="true">Equity</button>
+              <button type="button" class="action filter-chip" aria-pressed="true">Debt</button>
+              <button type="button" class="action filter-chip" aria-pressed="false">Mutual funds</button>
+            </div>
+            <fieldset><legend>Allocation basis</legend><div class="control-line"><label><input type="radio" name="demo-basis" value="Current" checked> Current</label><label><input type="radio" name="demo-basis" value="Invested"> Invested</label></div></fieldset>
+            <label class="checkbox" style="font-size:12px;margin-top:5px"><input type="checkbox" id="demo-funds"> Include stocks from mutual funds</label>
+            <p id="basis-sample" role="status">Current values · Equity, debt · Direct stocks only</p>
+          </div>
+          <div class="tile">
+            <h3>Order Book filter example</h3>
+            <p id="demo-order-range" role="status"></p>
+            <button class="action" type="button" data-open-order style="margin-top:7px">Choose date range</button>
+            <div id="demo-order-rows" style="margin-top:7px"></div>
+          </div>
+        </div>
+        <div class="example">
+          <h3>Copy for data states</h3>
+          <div class="state-list">
+            <div><strong>Empty:</strong> No paper orders in this date range.</div>
+            <div class="error"><strong>Validation:</strong> The end date must be on or after the start date.</div>
+            <div><strong>Loading:</strong> Loading orders…</div>
+            <div class="error"><strong>Load error:</strong> Orders couldn’t load. Retry.</div>
+          </div>
+          <p>For data-backed screens, keep the chosen filters visible while loading and place recovery next to the affected section.</p>
+        </div>
+      </section>
+
+      <section class="section" id="motion" aria-labelledby="motion-title">
+        <h2 id="motion-title">Motion, accessibility, and writing</h2>
+        <table class="spec">
+          <thead><tr><th scope="col">Pattern</th><th scope="col">Rule</th></tr></thead>
+          <tbody>
+            <tr><td>Control feedback</td><td>120 ms color transitions. Focus remains visible when using the keyboard.</td></tr>
+            <tr><td>Dropdown, sidebar, disclosure</td><td>About 170 ms. Dropdowns fade in and move 4 px. Disclosure sizing animates where supported.</td></tr>
+            <tr><td>Chart highlight</td><td>About 130 ms to lift a selected segment. Keep the slice’s hit area stationary.</td></tr>
+            <tr><td>Filtered data</td><td>150 ms opacity transition for changed charts and order rows. Keep initial data rendering stable.</td></tr>
+            <tr><td>Reduced motion</td><td>Honor the system preference for both CSS and scripted animations. The final state remains the same.</td></tr>
+          </tbody>
+        </table>
+        <ul class="rule-list">
+          <li>Give icon-only buttons accessible names. Use native radio buttons, checkboxes, dates, disclosures, and dialog controls. Preserve keyboard focus on dismissal.</li>
+          <li>Keep the visible focus outline. Verify navigation, dropdowns, chart legends, and filters with <kbd>Tab</kbd>, <kbd>Enter</kbd>, <kbd>Space</kbd>, and <kbd>Esc</kbd>.</li>
+          <li>Use sentence case and concrete action labels. Tell users what changed and where to act. Example: “Review order #203 before resuming this run.”</li>
+          <li>Before shipping a screen, check phone widths, reduced motion, keyboard use, contrast, filter scope, empty states, and a clear distinction between paper and live data.</li>
+        </ul>
+        <div class="example">
+          <h3>Motion example</h3>
+          <div class="flex"><button class="action" id="motion-button" type="button">Replay refresh</button><span class="motion-sample" id="motion-sample" aria-hidden="true"></span><span id="motion-status" class="type-note" role="status">150 ms fade</span></div>
+        </div>
+      </section>
+
+      <section class="section" id="preview" aria-labelledby="preview-title">
+        <h2 id="preview-title">Live dashboard</h2>
+        <p>Use the finalized preview to try chart hover and touch selection, both groups of filters, or the sidebar and top-bar controls.</p>
+        <div class="flex" style="margin-top:8px" aria-label="Preview width">
+          <button class="action current" id="full-view" type="button" aria-pressed="true">Available width</button>
+          <button class="action" id="phone-view" type="button" aria-pressed="false">390 px phone</button>
+          <a class="link-action" href="./dashboard.html">Open full dashboard ›</a>
+        </div>
+        <iframe src="./dashboard.html#dashboard" data-guide-frame loading="lazy" title="Finalized Trend Buddy dashboard preview"></iframe>
+        <p class="nav-note">The embedded dashboard uses its real responsive breakpoints. Use the full dashboard for the wide desktop layout.</p>
+      </section>
+    </main>
+  </div>
+</div>
+<dialog id="demo-order-dialog" aria-labelledby="demo-order-title">
+  <form id="demo-order-form">
+    <h2 id="demo-order-title">Filter orders by date</h2>
+    <div class="dialog-fields">
+      <label>From <input id="demo-from" type="date" required></label>
+      <label>To <input id="demo-to" type="date" required></label>
+    </div>
+    <footer><button class="action" type="button" id="demo-cancel-order">Cancel</button><button class="action primary" type="submit">Apply</button></footer>
+  </form>
+</dialog>
+<script>
+const element=id=>document.getElementById(id);
+const dropdown=element("notifications-example");
+const notifications=element("notifications-button");
+function showNotifications(open) {
+  dropdown.hidden=!open;
+  notifications.setAttribute("aria-expanded",String(open));
+}
+notifications.addEventListener("click",()=>showNotifications(dropdown.hidden));
+document.addEventListener("click",event=>{
+  if (!event.target.closest("#demo-drop")) showNotifications(false);
+});
+document.addEventListener("keydown",event=>{
+  if (event.key==="Escape"&&!dropdown.hidden) {
+    showNotifications(false);
+    notifications.focus();
+  }
+});
+element("demo-mark-read").addEventListener("click",()=>{
+  element("demo-unread").textContent="Read";
+  element("demo-unread").classList.remove("amber");
+  element("demo-mark-read").hidden=true;
+  notifications.focus();
+});
+function syncBasisExample() {
+  const assetLabels=[...document.querySelectorAll(".filter-chip[aria-pressed=true]")].map(chip=>chip.textContent.toLowerCase());
+  const basis=document.querySelector('[name="demo-basis"]:checked').value;
+  const stocks=element("demo-funds").checked?"Fund stocks included":"Direct stocks only";
+  element("basis-sample").textContent=basis+" values · "+(assetLabels.join(", ")||"No assets selected")+" · "+stocks;
+}
+for(const chip of document.querySelectorAll(".filter-chip")) {
+  chip.addEventListener("click",()=>{
+    chip.setAttribute("aria-pressed",String(chip.getAttribute("aria-pressed")!=="true"));
+    syncBasisExample();
+  });
+}
+for(const radio of document.querySelectorAll('[name="demo-basis"]')) radio.addEventListener("change",syncBasisExample);
+element("demo-funds").addEventListener("change",syncBasisExample);
+const sampleOrders=[
+  {id:204,day:"2026-11-12",title:"INFY · Buy 8",status:"Filled"},
+  {id:203,day:"2026-11-12",title:"INFY · Buy 5",status:"Needs review"},
+  {id:201,day:"2026-11-11",title:"INFY · Sell 2",status:"Filled"}
+];
+let demoRange={from:"2026-11-12",to:"2026-11-12"};
+const dateText=new Intl.DateTimeFormat("en-IN",{day:"numeric",month:"short",year:"numeric",timeZone:"UTC"});
+const dateLabel=day=>dateText.format(new Date(day+"T00:00:00Z"));
+function syncOrderExample() {
+  const {from,to}=demoRange;
+  const range=from===to?dateLabel(from):dateLabel(from)+" – "+dateLabel(to);
+  element("demo-order-range").textContent="Paper orders · "+range+" · IST";
+  const orders=sampleOrders.filter(order=>order.day>=from&&order.day<=to);
+  element("demo-order-rows").innerHTML=orders.length?orders.map(order=>'<div class="demo-order"><div><strong>'+order.title+'</strong><p>#'+order.id+' · '+dateLabel(order.day)+'</p></div><span class="pill '+(order.status==="Filled"?"green":"amber")+'">'+order.status+'</span></div>').join(""):"<p>No paper orders in this date range.</p>";
+}
+for(const button of document.querySelectorAll("[data-open-order]")) {
+  button.addEventListener("click",()=>{
+    element("demo-from").value=demoRange.from;
+    element("demo-to").value=demoRange.to;
+    element("demo-to").setCustomValidity("");
+    element("demo-order-dialog").showModal();
+  });
+}
+element("demo-order-form").addEventListener("input",()=>element("demo-to").setCustomValidity(""));
+element("demo-order-form").addEventListener("submit",event=>{
+  event.preventDefault();
+  const from=element("demo-from").value;
+  const to=element("demo-to");
+  if (from>to.value) {
+    to.setCustomValidity("The end date must be on or after the start date.");
+    to.reportValidity();
+    return;
+  }
+  demoRange={from,to:to.value};
+  element("demo-order-dialog").close();
+  syncOrderExample();
+});
+element("demo-cancel-order").addEventListener("click",()=>element("demo-order-dialog").close());
+const preview=document.querySelector("[data-guide-frame]");
+function syncPreviewTheme() {
+  try {
+    preview.contentWindow?.TrendBuddyTheme?.showInPreview(window.TrendBuddyTheme.get());
+  } catch {}
+}
+preview.addEventListener("load",syncPreviewTheme);
+window.addEventListener("trend-buddy-theme-change",syncPreviewTheme);
+element("try-dark").addEventListener("click",()=>window.TrendBuddyTheme.set("dark"));
+element("try-light").addEventListener("click",()=>window.TrendBuddyTheme.set("light"));
+syncPreviewTheme();
+function setPhone(phone) {
+  preview.classList.toggle("phone",phone);
+  for(const [id,active] of [["full-view",!phone],["phone-view",phone]]) {
+    element(id).setAttribute("aria-pressed",String(active));
+    element(id).classList.toggle("current",active);
+  }
+}
+element("full-view").addEventListener("click",()=>setPhone(false));
+element("phone-view").addEventListener("click",()=>setPhone(true));
+element("motion-button").addEventListener("click",()=>{
+  const sample=element("motion-sample");
+  const reduced=matchMedia("(prefers-reduced-motion: reduce)").matches;
+  element("motion-status").textContent=reduced?"Reduced motion is enabled":"150 ms fade";
+  if (reduced||!sample.animate) return;
+  sample.getAnimations().forEach(animation=>animation.cancel());
+  sample.animate([{opacity:.25},{opacity:1}],{duration:150,easing:"ease-out"});
+});
+syncBasisExample();
+syncOrderExample();
+</script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Trend Buddy</title>
+  <script>
+    const page = location.hash === "#portfolio" ? "portfolio.html" : "dashboard.html";
+    const section = page === "dashboard.html" ? location.hash : "";
+    location.replace("./" + page + location.search + section);
+  </script>
+</head>
+<body>
+  <a href="./dashboard.html">Open the Trend Buddy dashboard</a>
+</body>
+</html>
