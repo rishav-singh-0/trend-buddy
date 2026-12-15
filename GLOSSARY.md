@@ -61,6 +61,22 @@ The simulated **trading account** dedicated to one **backtest**.
 **Holding account**:
 The account where the trader records investments held outside active strategies. Its cash and shares are unavailable to strategies.
 
+**Portfolio snapshot**:
+A dated record of holdings in the **holding account**, with their invested amounts and values as of that date.
+_Avoid_: Snapshot revision
+
+**Holding horizon**:
+The intended holding period attached to a holding. The dashboard recognizes long, mid, and short term and treats holdings with no period as untagged.
+
+**Allocation basis**:
+The amount used to weight holdings within a **portfolio snapshot**, either invested capital or value as of the snapshot date.
+
+**Fund look-through**:
+Attribution of part of a mutual fund holding to its underlying stocks using constituent weights.
+
+**Stock exposure**:
+The amount attributable to a stock through direct holdings and any included **fund look-through**.
+
 **Trading account**:
 An account that holds cash and records the positions of its **strategy runs**. A **paper account** and a **replay account** are both trading accounts.
 
@@ -105,6 +121,12 @@ Zerodha's equity delivery product, also called CNC. The trader pays for purchase
 
 **Sector weight**:
 The share of total portfolio value held in a given sector. A portfolio worth ₹10 lakh with ₹3 lakh in bank shares has a 30% weight in banks.
+
+**Sector heatmap**:
+The Insights view that uses tiles to show how NSE sectors moved over a selected period.
+
+**Report brief**:
+The trader's saved instructions for what future Insights reports should cover. The trader can revise the brief through conversation.
 
 **Scenario loss**:
 The estimated drop in portfolio value under a stated assumption about prices. One example is a 10% fall in bank shares while other holdings stay flat.

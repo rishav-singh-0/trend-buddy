@@ -138,7 +138,7 @@ function chartMarkup(title,segments,legend,footer="") {
   const visible = segments.map(s=>'<path data-drawn="'+s.key+'" data-x="'+s.x+'" data-y="'+s.y+'" d="'+s.path+'" fill="'+s.color+'" class="chart-segment"/>').join("");
   const hitAreas = segments.map(s=>'<path d="'+s.path+'" class="chart-target" fill="transparent" aria-hidden="true" data-segment="'+s.key+'"/>').join("");
   const controls = legend.map(s=>'<button class="chart-legend-row" type="button" data-segment="'+s.key+'" data-name="'+s.name+'" data-percent="'+s.percent+'" aria-pressed="false"><span class="swatch" style="--swatch:'+s.color+'"></span><span>'+s.name+'</span><strong>'+s.percent+'</strong></button>').join("");
-  return '<div class="chart-interactive" data-chart-title="'+title+'"><div class="chart-body"><div class="chart-graphic"><svg viewBox="0 0 240 240" aria-hidden="true">'+visible+hitAreas+'</svg>'+
+  return '<div class="chart-interactive" data-chart-title="'+title+'"><div class="chart-body"><div class="chart-graphic"><svg viewBox="0 0 240 240" aria-hidden="true" focusable="false">'+visible+hitAreas+'</svg>'+
     '<div class="chart-center" aria-hidden="true"><span data-chart-value></span><span data-chart-name>'+title+'</span></div></div><div class="chart-legend" aria-label="'+title+' breakdown">'+controls+'</div></div>'+footer+'</div>';
 }
 function renderStocks(view,withFunds) {
@@ -193,9 +193,11 @@ function bindChart(container) {
     const key=target.dataset.segment;
     target.addEventListener("pointerenter",event=>{if(event.pointerType!=="touch"){hovered=key;paint();}});
     target.addEventListener("pointerleave",()=>{hovered=null;paint();});
-    target.addEventListener("focus",()=>{focused=key;paint();});
-    target.addEventListener("blur",()=>{focused=null;paint();});
     target.addEventListener("click",()=>select(key));
+  }
+  for (const button of buttons) {
+    button.addEventListener("focus",()=>{focused=button.dataset.segment;paint();});
+    button.addEventListener("blur",()=>{focused=null;paint();});
   }
   container.addEventListener("keydown",event=>{
     if(event.key==="Escape"){pinned=null;hovered=null;focused=null;paint();}

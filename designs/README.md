@@ -1,6 +1,6 @@
 # Trend Buddy design system
 
-The design preview uses static HTML, CSS, and native JavaScript modules. The dashboard uses sample data. Python 3 is the only requirement for serving it locally.
+The design preview uses static HTML, CSS, and native JavaScript modules. The dashboard uses sample data and is the visual reference for the [Dashboard frontend specification](../docs/DASHBOARD-SPEC.md). Python 3 is the only requirement for serving it locally.
 
 ## Run locally
 
@@ -34,3 +34,5 @@ Open [the dashboard](http://localhost:8766/), [the design guide](http://localhos
 - [dashboard.css](dashboard.css) and [dashboard.js](dashboard.js) contain the dashboard-specific layout, holdings charts, sample data, and filters.
 
 Use one of the blank pages as a template for new content. Keep the `<main>` inside `<trend-shell>` and put page-specific styles or scripts in separate files.
+
+The [connected broker preview](http://localhost:8766/dashboard.html?broker=Zerodha) shows the sample `Broker: Zerodha` state. Set `connected-broker` on `<trend-shell>` when a connection is confirmed, and remove the attribute on disconnect.

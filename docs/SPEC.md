@@ -16,6 +16,18 @@ Simulated orders follow Zerodha cash-and-carry rules. The trader pays for purcha
 
 The final release includes private historical backtesting, live candlestick charts, and paper trading on a permitted live feed. Historical backtesting is the first implementation priority. The [implementation layers](TECHNICAL-SPEC.md#implementation-layers) provide verification checkpoints for the full release.
 
+### Dashboard
+
+Open Dashboard to review the latest holding account totals, explore holdings by portfolio snapshot, and inspect deployed paper strategies and their orders. The dashboard also surfaces paper runs and orders that need attention and keeps recent backtests accessible. The [Dashboard frontend specification](DASHBOARD-SPEC.md) defines the approved layout, calculations, controls, and states.
+
+### Insights
+
+Open **Insights** from the workspace navigation to see a heatmap for a fixed set of NSE sector indices. Select **Day**, **Week**, or **Month** to compare rolling returns over 1, 5, or 21 trading sessions. Tiles show the sector name and signed percentage change. Tile area reflects the magnitude of the move, and color shows its direction. Show the market data timestamp and distinguish missing coverage from a flat return.
+
+Use a conversation to tell the AI what to cover in future Insights reports. The trader chooses the topics in their own words and can add, revise, or remove instructions whenever they want. Show the saved report brief so the trader can confirm what future reports will cover. Generate a report when Insights first loads usable data, whenever its market data changes, or when the trader requests a new report after editing the brief. Show when the current report was generated and the period and data it used.
+
+Opening or reloading Insights within one hour of the last successful market data refresh reuses the cached data. An open page checks when that hour expires. While Insights is closed, automatic refresh and reporting wait for the next visit. If the trader returns the following day, the page requests fresh data. Show when cached data is stale and when a refresh fails. The market data timestamp reflects the actual observations, including when the market is closed.
+
 ### Strategy inputs and accounts
 
 The selected stocks form the replay's stock pool. A strategy can trade a fixed stock, evaluate stocks independently, or change which stocks it trades during the run. For example, it can select several stocks in the morning and replace one when its rule triggers. It can use only inputs available at that point in the replay.
@@ -129,7 +141,7 @@ When a trader expects a trade, they can open the strategy decision from the run'
 
 | A trader wants to… | Observable outcome |
 |---|---|
-| Open Trend Buddy | The dashboard opens first and shows issues requiring attention, then recent work. Each running strategy shows its current limit, cash available to trade, blocked cash, and P&L after charges. Selecting a strategy opens its signals, orders, and fills. Link in-app alerts to the affected run and order activity. |
+| Open Trend Buddy | The dashboard opens first. Review portfolio totals and holdings exposure, see deployed paper strategies and review their orders, and open recent backtests. Each running strategy shows its current limit, cash available to trade, blocked cash, and P&L after charges. Selecting a strategy opens its signals, orders, and fills. Link in-app alerts to the affected run and order activity. |
 | Import my historical candles | Before starting a replay, inspect the recognized stock, date range, candle interval, and gaps for each imported series. |
 | Inspect a market | Select an instrument, venue, timeframe, and range. View historical OHLCV candles and distinguish a missing interval from a quiet or closed market. Re-importing an overlapping range preserves a single candle for each interval. |
 | Add my own strategy | The trader supplies the rules. The replay supplies historical prices, volume, and indicators derived from them. Show a plain-language summary, required inputs, and declared parameters. Show units and defaults where applicable and validate the values before starting. Save and duplicate named presets for the version, or restore its defaults. Declared controls can include lookbacks, sizing, session windows, stops, targets, and cooldowns. Earlier runs remain attributable to their original version. |
@@ -142,4 +154,4 @@ When a trader expects a trade, they can open the strategy decision from the run'
 
 ## Outside the product scope
 
-Holdings and sector-risk analysis for existing investments, watchlists, broker account views, real-money execution, MCP, derivatives, news and external-event strategies, browser-based or AI strategy authoring, and external alert channels are outside the confirmed end-product scope.
+Portfolio risk analysis beyond the dashboard's holdings breakdown, watchlists, broker account views, real-money execution, MCP, derivatives, news and external-event strategies, browser-based or AI strategy authoring, and external alert channels are outside the confirmed end-product scope.

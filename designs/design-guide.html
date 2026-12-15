@@ -243,7 +243,7 @@ dialog footer {display:flex;justify-content:flex-end;gap:7px;margin-top:10px}
         <h2 id="components-title">Components</h2>
         <ul class="rule-list">
           <li>Use a filled purple button for the primary action. Use an outline for Reset or Cancel and a text action for row-level navigation such as “Order details”.</li>
-          <li>Use labeled pills for passive status. Keep trading mode and broker connection independent. Label a connected broker only when the broker status confirms it.</li>
+          <li>Use labeled pills for passive status. Keep trading mode and broker connection independent. For a confirmed connection, show “Broker: Name” with a green dot. Otherwise, show “Broker disconnected”.</li>
           <li>Use anchored dropdowns for top-bar Notifications and Settings. Allow one dropdown at a time. Outside click and <kbd>Esc</kbd> dismiss it. Settings contains only the Dark mode switch. The first visit follows the system appearance, and a manual choice persists locally.</li>
           <li>Use a native dialog for multi-field filters and order details. Keep Apply and Cancel explicit. The sidebar collapse control lives at the bottom of the sidebar, and its state persists locally.</li>
         </ul>
@@ -252,6 +252,7 @@ dialog footer {display:flex;justify-content:flex-end;gap:7px;margin-top:10px}
             <h3>Actions and status</h3>
             <div class="flex" style="margin-top:7px"><button class="action primary" data-open-order type="button">Filter orders</button><a class="link-action" href="./dashboard.html#orders">Open Order Book ›</a></div>
             <div class="flex" style="margin-top:8px"><span class="pill dot paper">Paper mode</span><span class="pill dot">Broker disconnected</span><span class="pill green">Filled</span><span class="pill amber">Needs review</span></div>
+            <div class="flex" style="margin-top:8px"><span class="pill dot broker-connected">Broker: Zerodha</span><a class="link-action" href="./dashboard.html?broker=Zerodha">Try connected broker preview ›</a></div>
           </div>
           <div class="tile">
             <h3>Dropdown example</h3>

@@ -4,7 +4,7 @@ This spec describes how to build and host private historical replay and live pap
 
 ## Current implementation
 
-- Dashboard summarizes saved backtests and paper status. Market Data reads the snapshot revision and session chosen for inspection. [Screen inventory](DESIGN.md#screen-inventory)
+- Dashboard shows portfolio totals, a filterable holdings breakdown, deployed paper strategies, the Order Book, and recent backtests. Market Data reads the snapshot revision and session chosen for inspection. [Dashboard frontend specification](DASHBOARD-SPEC.md) · [Screen inventory](DESIGN.md#screen-inventory)
 - Local Compose runs PostgreSQL 17 with TimescaleDB Community Edition. The retained migration defines the candle-series catalog, snapshot revisions and historical candles, and the live candle hypertable. App startup applies the migration to fresh databases and retains existing revision IDs. [Candle migration](../backend/migrations/0001_candle_storage.sql)
 - The local NSE sample loader reads cached one-minute candles and instrument metadata. It writes snapshot revisions directly to PostgreSQL and reuses identical revisions on reruns. [Local NSE candle sample](../README.md#local-nse-candle-sample)
 - The private workspace supports GitHub sign-in with one configured numeric account ID. Local Compose can run on loopback without GitHub configuration for development. Session expiry or logout also ends authenticated streams.
@@ -116,6 +116,20 @@ Version the charge schedule, daily rounding, and NSE settlement calendar. Pin th
 Select a feed that satisfies the [paper operation requirements](SPEC.md#paper-operation) and choose the first supported NSE instrument. The paper worker design and recovery contracts remain open, including order arrival time, outstanding orders after a restart, and recovered fills. Design for quote and quantity freshness. Database health and feed readiness are separate signals.
 
 ## Shared contracts
+
+### API documentation
+
+Serve Swagger UI at `/api/docs` and its OpenAPI document at `/api/openapi.json` from Axum. Both use the existing workspace session middleware and local development access. Keep the document tied to the Rust routes and request and response types. Cover the application API's request bodies, errors, session requirements, and SSE response types. Interactive requests use the same origin and access rules as the app. Verify that signed-out production requests for the UI and document receive the same authorization response as other private API routes.
+
+### Insights data and reports
+
+Use an Insights market data source that covers a fixed set of NSE sector indices. Store observations with their source and market timestamp. Compute each rolling return in Rust using the latest usable index level and the closing level 1, 5, or 21 exchange sessions earlier. Count back from the current session when it has a usable observation and otherwise from the latest completed session with usable data. Expose the source, period, timestamps, and coverage to the UI. The existing replay snapshots and recorded paper feed are insufficient for a current sector heatmap.
+
+Keep a server-side market data cache shared across visits. Measure its one-hour lifetime from the last successful refresh. Have the page check at cache expiry while open and check on entry or reload. Coalesce simultaneous requests for stale data into one refresh. A failed refresh leaves the last successful result available with a stale status and preserves its original timestamps. Keep the last successful fetch time distinct from the latest market observation time.
+
+Persist the report brief and the brief revision used for each generated report. On initial usable data or a change to the data, automatically generate one report for that market data revision and the current brief. A successful refresh that returns the same observations reuses the latest report. Editing the brief saves it for the next automatic report and lets the trader explicitly request a report using the current data. Coalesce duplicate generation requests for the same market data and brief revisions. Give the generator the available observations and computed figures alongside the brief revision. Store the completed report with its input references and generation time. Keep report generation status independent of market data freshness so the page can show a fresh heatmap while a report is pending or failed.
+
+### Domain records
 
 - Key candles by instrument, interval, and timestamp within a snapshot revision. Store OHLCV, source, classification, and exact price and quantity precision. Instruments identify the symbol, venue, asset class, currencies, tick size, and lot size. Keep UTC conversion consistent and support range and latest-candle reads.
 - Keep strategy versions, order intents, broker statuses, fills, positions, and portfolio snapshots distinct. Retain account, instrument, run, and event timestamps for attribution and reconstruction.

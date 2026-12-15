@@ -10,9 +10,13 @@ const pages = [
 ];
 
 function pageHref(id) {
-  const theme = new URL(location.href).searchParams.get("theme");
-  const query = ["light","dark","system"].includes(theme) ? "?theme="+theme : "";
-  return "./"+id+".html"+query;
+  const {searchParams} = new URL(location.href);
+  const query = new URLSearchParams();
+  const theme = searchParams.get("theme");
+  const broker = searchParams.get("broker")?.trim();
+  if (["light","dark","system"].includes(theme)) query.set("theme",theme);
+  if (broker) query.set("broker",broker);
+  return "./"+id+".html"+(query.size?"?"+query:"");
 }
 
 export function showDetail(title, copy) {
@@ -56,7 +60,7 @@ function shellMarkup(page) {
       <span class="crumb">Workspace / <strong>${page.title}</strong></span>
       <div class="top-right">
         <div class="top-status" aria-label="Trading status">
-          <span class="sample">Sample data</span><span class="pill dot paper">Paper mode</span><span class="pill dot">Broker disconnected</span>
+          <span class="sample">Sample data</span><span class="pill dot paper">Paper mode</span><span class="pill dot" role="status" data-broker-status>Broker disconnected</span>
         </div>
         <div class="top-tools">
           <button class="icon-button" type="button" id="notifications" aria-controls="notifications-dropdown" aria-expanded="false" aria-label="Notifications, 1 unread" title="Notifications"><svg class="icon" aria-hidden="true"><use href="#i-bell"/></svg><span class="unread" id="unread-dot" aria-hidden="true"></span></button>
@@ -86,6 +90,20 @@ function shellMarkup(page) {
 }
 
 class TrendShell extends HTMLElement {
+  static observedAttributes = ["connected-broker"];
+
+  attributeChangedCallback(_name,_previous,broker) {
+    this.renderBrokerStatus(broker);
+  }
+
+  renderBrokerStatus(broker) {
+    const status = this.querySelector("[data-broker-status]");
+    if (!status) return;
+    const name = broker?.trim();
+    status.textContent = name ? "Broker: "+name : "Broker disconnected";
+    status.classList.toggle("broker-connected",Boolean(name));
+  }
+
   connectedCallback() {
     if (this.querySelector(".app")) return;
     const page = pages.find(item => item.id === this.getAttribute("page")) || pages[0];
@@ -94,6 +112,7 @@ class TrendShell extends HTMLElement {
     template.innerHTML = shellMarkup(page);
     template.content.querySelector(".workspace").append(...content);
     this.replaceChildren(template.content);
+    this.renderBrokerStatus(this.getAttribute("connected-broker") ?? new URL(location.href).searchParams.get("broker"));
     bindShell();
     window.addEventListener("trend-buddy-theme-change",()=>{
       this.querySelectorAll("[data-shell-page]").forEach(link => {
