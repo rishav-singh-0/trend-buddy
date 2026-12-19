@@ -28,13 +28,55 @@ Use a conversation to tell the AI what to cover in future Insights reports. The 
 
 Opening or reloading Insights within one hour of the last successful market data refresh reuses the cached data. An open page checks when that hour expires. While Insights is closed, automatic refresh and reporting wait for the next visit. If the trader returns the following day, the page requests fresh data. Show when cached data is stale and when a refresh fails. The market data timestamp reflects the actual observations, including when the market is closed.
 
+### Strategy library
+
+The library shows one card per strategy. A card opens a configuration dialog for choosing a strategy version, selecting or editing a preset, and choosing symbols. The version selector stays available while configuring the strategy. Changing versions shows the selected version's settings and presets; it does not move or reinterpret an existing preset. To reuse values on another version, explicitly copy them and review the target version's settings before saving. A favorite belongs to the strategy. Deleting a preset does not delete its strategy or historical runs.
+
+For a fresh configuration, default to the newest runnable version and let the trader select an older available version. When opening a preset or rerunning a result that refers to an unavailable version or build, identify what is unavailable instead of silently substituting it. Backtest setup and the saved result identify the exact compiled build.
+
+The first release configures existing compiled Rust strategies; it does not author new rules in the browser. Each strategy version declares the inputs and settings it supports. Show advanced settings only when the selected version supports them. See the [strategy authoring decision](adr/0003-rust-strategies-for-replay.md).
+
+**Continue to backtest** creates a draft with the selected strategy version, effective parameters, and resolved symbols. Backtest setup owns the historical dates, candle snapshot revisions, starting capital, and execution costs. Keep the draft when the trader visits Market Data or when setup fails. Later changes to a preset or basket do not silently change the draft; the trader can explicitly reload those inputs. The trader reviews and starts the backtest in Backtest setup. Starting a paper run remains a separate workflow and is not part of this first release.
+
+Changing parameters for a backtest does not update a saved preset. **Update preset** and **Save as new preset** are separate, explicit actions.
+
+Choose symbols individually or from a reusable symbol basket. A basket can be used with different strategies; a strategy preset stores parameter values, not basket membership. Advanced options may use inputs declared by the selected strategy version. Dependencies on signals from other strategies are out of scope for the first release.
+
+### Generate a strategy
+
+As an extension to the compiled Strategies library, **Generate** accepts a description of the behavior the trader wants. If an available strategy can express it through settings alone, show why it matches, the suggested settings, and any limitations. **Use this strategy** opens configuration with those values. It does not save a preset or change the library.
+
+If no strategy fits, or the trader explicitly asks for new rules, **Generate** adds the new strategy to the library immediately and starts the repository-backed build workflow without a separate approval or **Add strategy** step. The card shows the proposal's rules, required data and symbols, parameters, assumptions, and build status. The strategy is not runnable until the deployed catalog contains its verified build. If generation or verification fails, keep the draft and show what needs fixing. Generation does not start a backtest or deploy a paper run.
+
+If the requested rules need capabilities the runtime does not support, show the missing requirements and keep the proposal blocked. Let the trader revise it without silently replacing the requested rules, adding providers, or extending the execution runtime.
+
+Generate from the library recommends an existing strategy or creates a new one. **Generate a new version** on an existing strategy adds a draft revision on the same card. The previous verified version stays runnable while its replacement builds, and presets stay attached to the versions they were saved for.
+
+Show **Building**, **Awaiting deployment**, **Ready to backtest**, or the reason a build failed or is blocked on the strategy card. **Retry** starts a new attempt for that proposal without making another card. Repeated submissions of the same generation request must not create duplicate cards or build jobs.
+
+### Screener and symbol baskets
+
+The first Strategies release supports manually created baskets without depending on Screener. When Screener is available, its **Save selected as basket** action creates the same kind of basket. Strategies uses the same picker either way and does not execute the filter.
+
+Use **Screener** to filter symbols and select some or all matches to save as a new symbol basket. Save the filter criteria alongside the chosen symbols, so the trader can reopen, edit, and rerun the filter without rebuilding it. Rerunning shows which saved symbols still match, which no longer match, and which matches are new. The existing basket membership changes only when the trader explicitly saves their selection.
+
+The first Screener uses completed daily candles for price, volume, and a small set of technical indicators. Show the data date and missing coverage. Fundamental filters follow once a reliable source and the availability time of each value are established.
+
+For interaction references, see [Screener.in's saved queries](https://www.screener.in/guides/creating-screens/) and [Chartink's scanner guide](https://chartink.com/articles/scanner/scanner-user-guide/).
+
 ### Strategy inputs and accounts
 
 The selected stocks form the replay's stock pool. A strategy can trade a fixed stock, evaluate stocks independently, or change which stocks it trades during the run. For example, it can select several stocks in the morning and replace one when its rule triggers. It can use only inputs available at that point in the replay.
 
+When a backtest starts, record the selected strategy version and exact compiled build, effective parameter values, ordered stock pool, candle snapshot revision per symbol, dates, starting capital, and execution costs. Later edits to presets, baskets, or cost profiles do not change that backtest. If an original input needed to reproduce it is unavailable, show which input is missing rather than substituting a newer one.
+
+A basket selected after the backtest start date can be used as a fixed stock pool for an exploratory backtest. Identify that timing in setup and on the saved result. Do not present it as a historical test of the screen, which would require evaluating the filter using only information available at each historical selection date.
+
 Changing the selection leaves existing shares and open orders in place unless the strategy requests a sale, cancellation, or amendment. The run records each selection decision with its timestamp, previous and resulting selection, and input values, including decisions that produce no order.
 
 If a strategy allows a partial pool, it can evaluate the available stocks. The run records each excluded stock and the input it lacked. If the rule cannot run without an input, record a skipped evaluation.
+
+Before launch, show which selected stocks lack a snapshot revision covering the requested dates. The trader can import data, change dates, or remove stocks from this draft without changing the source basket. Offer **Run with available symbols** only when the version declares partial-pool support and the remaining pool meets its requirements. Never drop a stock silently. Missing candles inside a selected snapshot are handled by the [replay execution rules](#replay-execution).
 
 Each backtest starts with its own replay account, the selected starting cash, and no positions or orders. Strategies in the same backtest share that account.
 

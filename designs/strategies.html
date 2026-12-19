@@ -9,12 +9,113 @@
   <link rel="stylesheet" href="./components.css">
   <link rel="stylesheet" href="./shell.css">
   <link rel="stylesheet" href="./trend-buddy-theme.css">
+  <link rel="stylesheet" href="./strategy-prototype.css">
   <script type="module" src="./components.js"></script>
+  <script type="module" src="./strategy-prototype.js"></script>
 </head>
 <body>
   <trend-shell page="strategies">
-    <main class="content" id="strategies" aria-labelledby="page-title">
-      <h1 id="page-title">Strategies</h1>
+    <!-- Throwaway Strategy library prototype. -->
+    <main class="content strategy-preview" id="strategies" aria-labelledby="page-title">
+      <header class="strategy-heading">
+        <div>
+          <h1 id="page-title">Strategies</h1>
+          <p>Choose a strategy, then configure a version and stock pool for your backtest.</p>
+        </div>
+        <button class="action primary" id="open-generate" type="button" aria-haspopup="dialog">Generate strategy</button>
+      </header>
+      <div class="library-tools">
+        <div class="library-filters" role="group" aria-label="Filter strategies">
+          <button type="button" data-scope="all" aria-pressed="true">All</button>
+          <button type="button" data-scope="favorite" aria-pressed="false">Favorites</button>
+        </div>
+        <input id="strategy-search" type="search" aria-label="Search strategies" placeholder="Search strategies…">
+      </div>
+      <div id="strategy-view"></div>
+      <p class="visually-hidden" id="library-announcement" role="status"></p>
+      <dialog class="dialog" id="generate-dialog" aria-labelledby="generate-title">
+        <form id="generate-form">
+          <header class="preset-dialog-head">
+            <div>
+              <h2 id="generate-title">Generate strategy</h2>
+              <p>Try a sample outcome. No AI request or build is sent.</p>
+            </div>
+            <button class="action dialog-close" type="button" id="close-generate" aria-label="Close dialog">×</button>
+          </header>
+          <label>Preview outcome
+            <select id="generate-scenario">
+              <option value="match">Recommend an existing strategy</option>
+              <option value="new">Create a strategy</option>
+              <option value="failure">Create a strategy with a build failure</option>
+              <option value="blocked">Request an unsupported strategy</option>
+            </select>
+          </label>
+          <label>Trading rules or idea
+            <textarea id="generate-prompt" rows="3" maxlength="500" required></textarea>
+          </label>
+          <section id="generate-match" class="generation-panel" aria-labelledby="match-title" hidden>
+            <h3 id="match-title">SMA crossover</h3>
+            <p>Matches a fast/slow moving-average crossover. Suggested lookbacks: 10 and 30 candles.</p>
+            <p>This match does not add any new entry or exit rules.</p>
+            <button class="action" id="use-recommendation" type="button">Use this strategy</button>
+          </section>
+          <footer><button class="action primary" type="submit">Generate</button></footer>
+        </form>
+      </dialog>
+      <dialog class="dialog" id="preset-dialog" aria-labelledby="preset-title">
+        <form novalidate>
+          <header class="preset-dialog-head">
+            <div><h2 id="preset-title"></h2><p id="preset-context"></p></div>
+            <button class="action" type="button" id="close-preset" aria-label="Close dialog">×</button>
+          </header>
+          <section id="generation-detail" class="generation-panel" hidden>
+            <h3 id="generation-state"></h3>
+            <p id="generation-rules"></p>
+            <p id="generation-inputs"></p>
+            <p id="generation-message" role="status"></p>
+            <button class="action" id="retry-generation" type="button" hidden>Retry build</button>
+            <button class="action" id="revise-generation" type="button" hidden>Revise request</button>
+          </section>
+          <div id="configuration-content">
+            <div class="version-tools">
+              <button class="text-action" id="generate-new-version" type="button">Generate a new version</button>
+            </div>
+            <div class="preset-periods">
+              <label>Strategy version <select id="strategy-version"></select></label>
+              <label>Preset <select id="strategy-preset"></select></label>
+            </div>
+            <section class="preset-section" aria-labelledby="market-heading">
+              <h3 id="market-heading">Symbols</h3>
+              <label>Select from <select id="symbol-source"><option value="symbols">Individual symbols</option><option value="group">Saved symbol basket</option></select></label>
+              <fieldset id="symbol-choices"><legend>Available symbols</legend></fieldset>
+              <label id="symbol-group-field">Basket <select id="symbol-group"></select></label>
+              <p id="symbol-summary" aria-live="polite"></p>
+            </section>
+            <section class="preset-section" aria-labelledby="config-heading">
+              <h3 id="config-heading">Configuration</h3>
+              <div class="preset-periods" id="preset-parameters"></div>
+            </section>
+            <details class="preset-section" id="advanced-options" hidden>
+              <summary>Advanced options</summary>
+              <div id="advanced-fields"></div>
+            </details>
+            <p id="backtest-note" role="status" hidden></p>
+            <label id="preset-name-field" hidden>Preset name <input name="presetName" maxlength="80" required disabled></label>
+            <div id="delete-confirm" hidden>
+              <p>Delete this preset from the preview?</p>
+              <button class="action" type="button" id="cancel-delete">Keep preset</button>
+              <button class="action" type="button" id="confirm-delete">Delete preset</button>
+            </div>
+            <footer>
+              <button class="action" type="button" id="delete-preset">Delete</button>
+              <button class="action" type="button" id="update-preset">Update preset</button>
+              <button class="action" type="button" id="duplicate-preset">Save as new preset</button>
+              <button class="action" type="button" id="cancel-preset-save" hidden>Cancel</button>
+              <button class="action primary" type="submit">Continue to backtest</button>
+            </footer>
+          </div>
+        </form>
+      </dialog>
     </main>
   </trend-shell>
 </body>

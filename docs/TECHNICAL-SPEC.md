@@ -25,6 +25,21 @@ For a multi-session backtest, select one immutable snapshot revision per symbol 
 5. Select the live feed in parallel with replay development. Add live candle streaming and paper workflows once the feed and recovery contracts are ready. Test run state and cash reservations through order rejections, partial fills, reconnects, and failed writes.
 6. Verify the integrated product on a private, single-instance deployment with GitHub sign-in. Run the app, paper worker, and TimescaleDB on one continuously available host independent of the trader's laptop. Exercise a fresh workspace with an empty data catalog, then import data and run a backtest. Verify live charts, paper operation, and paper-worker recovery. Restore an off-host backup onto a replacement host and verify saved backtests and paper account state. Use local Compose for development and integration checks. [Production deployment decision](adr/0006-single-host-production-with-off-host-backups.md)
 
+## Strategy library rollout
+
+Strategies and Backtest setup render configuration from the backend's [version-specific strategy definitions](adr/0007-backend-owned-strategy-definitions.md). Preserve existing SMA preset names and values on their original strategy version, and leave saved backtest records unchanged.
+
+1. Route the existing compiled SMA strategy through the generic library, Backtest setup, and a saved result. Verify that existing presets still work, symbol baskets resolve to a fixed draft, and the Market Data round trip preserves that draft.
+2. Run a second compiled strategy with different parameter fields, such as Bollinger mean reversion, through the same API and frontend without adding strategy-specific form code. This is the acceptance check for the generic path. The rotation and pairs examples in the prototype are not runnable strategies in this rollout.
+
+### Generated strategy authoring
+
+Keep a version-controlled Markdown authoring guide under the backend. It explains the NautilusTrader strategy contract, Rust source placement, versioned inputs and parameters, compiled build registration, and required replay fixtures. The generator uses this guide for authoring; the typed strategy definitions and verified worker artifacts remain the source of truth for runtime availability. Editing Markdown does not register a strategy.
+
+Use the [repository build and deployment path](adr/0008-build-generated-strategies-outside-the-app.md) for generated strategies. The Strategies UI shows a generated card without a second approval step; this does not make the worker runnable before verification and deployment.
+
+First add Generate to the reference design and write the backend authoring guide. The reference design uses mock data to demonstrate a recommendation, immediate library addition, build status, and a retryable failure. The guide distinguishes the implemented replay contract from the proposed NautilusTrader integration. Connect real generation only after two compiled strategies have been registered and exercised through the generic Strategies and Backtest setup path.
+
 ## Tools and ownership
 
 | Purpose | Proposed technology | Product responsibility |

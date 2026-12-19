@@ -1,0 +1,3 @@
+# Build generated strategies outside the running app
+
+Generate adds a strategy to the library immediately and starts the repository build workflow without a separate in-app approval step. Authoring produces a reviewable source change; the running app does not compile or load generated Rust directly. Require compilation and replay fixtures that check expected decisions, holds, and missing inputs, then mark the strategy runnable only when its verified build appears in the deployed catalog. This preserves the existing compiled-worker and pinned-build model without introducing an in-app build pipeline or making a pending strategy executable.

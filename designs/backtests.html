@@ -15,7 +15,41 @@
   <trend-shell page="backtests">
     <main class="content" id="backtests" aria-labelledby="page-title">
       <h1 id="page-title">Backtests</h1>
+      <section class="card" id="strategy-draft" aria-labelledby="draft-title" hidden>
+        <header class="card-head">
+          <div>
+            <h2 id="draft-title">Draft from Strategies</h2>
+            <p>Dates, data revisions, capital, and costs are configured in Backtest setup. This preview shows the handoff only.</p>
+          </div>
+        </header>
+        <dl class="allocation" id="draft-fields"></dl>
+        <div class="card-actions"><a class="action" href="./strategies.html" id="back-to-strategies">Back to Strategies</a></div>
+      </section>
     </main>
   </trend-shell>
+  <script type="module">
+    const draft = new URLSearchParams(location.search);
+    if (draft.has('strategy') && draft.has('build') && draft.has('symbols')) {
+      document.querySelector('#page-title').textContent = 'Backtest setup';
+      document.querySelector('#strategy-draft').hidden = false;
+      const back = new URL('./strategies.html', location.href);
+      if (draft.has('theme')) back.searchParams.set('theme', draft.get('theme'));
+      document.querySelector('#back-to-strategies').href = back.href;
+      const fields = ['Strategy', 'Version', 'Build', 'Symbols'].map(label => [label, draft.get(label.toLowerCase())]);
+      for (const setting of draft.getAll('setting')) {
+        const separator = setting.lastIndexOf(': ');
+        if (separator >= 0) fields.push([setting.slice(0, separator), setting.slice(separator + 2)]);
+      }
+      for (const [label, value] of fields) {
+        const row = document.createElement('div');
+        const term = document.createElement('dt');
+        const description = document.createElement('dd');
+        term.textContent = label;
+        description.textContent = value;
+        row.append(term, description);
+        document.querySelector('#draft-fields').append(row);
+      }
+    }
+  </script>
 </body>
 </html>

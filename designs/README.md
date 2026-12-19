@@ -18,8 +18,8 @@ Open [the dashboard](http://localhost:8766/), [the design guide](http://localhos
 | --- | --- |
 | [dashboard.html](dashboard.html) | Finalized dashboard |
 | [portfolio.html](portfolio.html) | Portfolio placeholder |
-| [strategies.html](strategies.html) | Strategies placeholder |
-| [backtests.html](backtests.html) | Backtests placeholder |
+| [strategies.html](strategies.html) | One card per sample strategy, with versions, presets, baskets, and advanced options. **Generate strategy** previews a recommendation, direct library addition, and build states including failure, retry, and blocked requests. No AI, builds, or backtests execute. See the [Strategy library specification](../docs/SPEC.md#strategy-library) for production scope. |
+| [backtests.html](backtests.html) | Backtests placeholder with a read-only preview of a draft handed off from Strategies |
 | [market-data.html](market-data.html) | Market Data placeholder |
 | [paper.html](paper.html) | Paper placeholder |
 | [design-guide.html](design-guide.html) | Design rules, component examples, and a live dashboard |

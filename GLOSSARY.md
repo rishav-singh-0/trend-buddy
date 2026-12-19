@@ -8,13 +8,22 @@ Trend Buddy lets traders test strategies and see which run placed an order or ho
 The trader's rules for evaluating inputs and deciding when to trade.
 
 **Stock pool**:
-The stocks the trader makes available to a **backtest** or **paper run**.
+The stocks made available to one **backtest** or **paper run**, selected individually or from a **symbol basket**.
+
+**Symbol basket**:
+A named, reusable set of symbols. A basket created through the **screener** keeps the filter criteria alongside the symbols the trader chose to include.
+
+**Screener**:
+The workspace where a trader filters symbols by selected criteria and chooses which matches to save in a **symbol basket**.
 
 **Strategy version**:
 A particular revision of a **strategy** that defines its rules, required inputs, and supported parameters.
 
 **Strategy preset**:
 A named, reusable set of parameter values for one **strategy version**.
+
+**Strategy proposal**:
+A draft of trading rules, required inputs, parameters, and assumptions for a new **strategy** or a new revision of an existing one. A proposal is not runnable.
 
 **Strategy run**:
 One execution of a **strategy version**, with its own history and performance record.
