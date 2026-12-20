@@ -29,13 +29,10 @@ A draft of trading rules, required inputs, parameters, and assumptions for a new
 One execution of a **strategy version**, with its own history and performance record.
 
 **Backtest**:
-A simulation of one or more **strategy runs** over historical market data under recorded fill assumptions. A trader can inspect it through **interactive replay** or launch a **strategy backtest**.
+A simulation of one or more **strategy runs** over a selected historical period under recorded fill assumptions. It runs to completion without **Replay** and produces a saved result.
 
-**Interactive replay**:
-A **backtest** the trader can advance through historical market time and inspect at the **replay cursor**.
-
-**Strategy backtest**:
-A **backtest** that runs a selected **strategy version** across a **stock pool** for a chosen historical period and presents the completed result. Orders across the pool draw on one starting cash balance.
+**Replay**:
+The separate interactive workflow for moving through historical market time and inspecting candles and available events at the **replay cursor**.
 
 **Candle series**:
 The candles for one instrument from a given data source at a given interval and adjustment policy.
@@ -50,7 +47,7 @@ The candle interval used as input by a **backtest**.
 The candle interval displayed on the chart. It can differ from the **backtest timeframe**.
 
 **Replay cursor**:
-The point in market time through which a **backtest** is being viewed.
+The point in historical market time currently shown in **Replay**.
 
 **Paper run**:
 A **strategy run** that consumes incoming market data and simulates order execution in a **paper account**.
@@ -64,7 +61,7 @@ A rule evaluation that stops before a **strategy decision** because a required i
 **Paper account**:
 The persistent **trading account** shared by **paper runs**, with simulated cash and holdings tracked by strategy and run.
 
-**Replay account**:
+**Backtest account**:
 The simulated **trading account** dedicated to one **backtest**.
 
 **Holding account**:
@@ -87,7 +84,7 @@ Attribution of part of a mutual fund holding to its underlying stocks using cons
 The amount attributable to a stock through direct holdings and any included **fund look-through**.
 
 **Trading account**:
-An account that holds cash and records the positions of its **strategy runs**. A **paper account** and a **replay account** are both trading accounts.
+An account that holds cash and records the positions of its **strategy runs**. A **paper account** and a **backtest account** are both trading accounts.
 
 **Trading quota**:
 The starting cash the trader allocates to the **trading account**.

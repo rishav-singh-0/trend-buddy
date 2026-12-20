@@ -8,13 +8,13 @@ Trend Buddy is an open-source tool for traders who write their own strategies. I
 
 ## End-product scope
 
-Trend Buddy is a private, desktop-first browser app for one configured GitHub user who writes strategies in Rust. The trader can replay one or more strategies against historical NSE cash equities and operate strategies on paper with live candlestick charts. Paper operation requires a suitable market data feed. Show the execution mode on every result.
+Trend Buddy is a private, desktop-first browser app for one configured GitHub user who writes strategies in Rust. The trader can backtest strategies against historical NSE cash equities, explore historical market time in Replay, and operate strategies on paper with live candlestick charts. Paper operation requires a suitable market data feed. Show the execution mode on every result.
 
 The trader chooses an NSE candle snapshot and one or more sessions for a backtest. The moving-average strategy evaluates the crossover at each candle close. The trader can inspect holds, skipped evaluations, and next-open fills, then change a lookback and run it again.
 
 Simulated orders follow Zerodha cash-and-carry rules. The trader pays for purchases in full and can hold shares overnight. Zerodha applies intraday brokerage when the trader buys and sells the same shares on the same day. [Zerodha product definitions](https://support.zerodha.com/category/trading-and-markets/charts-and-orders/order/articles/what-does-cnc-mis-and-nrml-mean)
 
-The final release includes private historical backtesting, live candlestick charts, and paper trading on a permitted live feed. Historical backtesting is the first implementation priority. The [implementation layers](TECHNICAL-SPEC.md#implementation-layers) provide verification checkpoints for the full release.
+The final release includes private historical backtesting, interactive Replay, live candlestick charts, and paper trading on a permitted live feed. Historical backtesting is the first implementation priority. The [implementation layers](TECHNICAL-SPEC.md#implementation-layers) provide verification checkpoints for the full release.
 
 ### Dashboard
 
@@ -64,9 +64,13 @@ The first Screener uses completed daily candles for price, volume, and a small s
 
 For interaction references, see [Screener.in's saved queries](https://www.screener.in/guides/creating-screens/) and [Chartink's scanner guide](https://chartink.com/articles/scanner/scanner-user-guide/).
 
+### Backtesting
+
+Backtesting and Replay are separate features. Backtesting runs a configured strategy simulation over a historical range to completion without requiring the trader to step through market time. Open **Backtests** to see running and previously run backtests. Open a completed run to see its saved statistics and benchmark comparison without entering Replay.
+
 ### Strategy inputs and accounts
 
-The selected stocks form the replay's stock pool. A strategy can trade a fixed stock, evaluate stocks independently, or change which stocks it trades during the run. For example, it can select several stocks in the morning and replace one when its rule triggers. It can use only inputs available at that point in the replay.
+The selected stocks form the backtest's stock pool. A strategy can trade a fixed stock, evaluate stocks independently, or change which stocks it trades during the run. For example, it can select several stocks in the morning and replace one when its rule triggers. It can use only inputs available at that point in the simulation.
 
 When a backtest starts, record the selected strategy version and exact compiled build, effective parameter values, ordered stock pool, candle snapshot revision per symbol, dates, starting capital, and execution costs. Later edits to presets, baskets, or cost profiles do not change that backtest. If an original input needed to reproduce it is unavailable, show which input is missing rather than substituting a newer one.
 
@@ -76,21 +80,27 @@ Changing the selection leaves existing shares and open orders in place unless th
 
 If a strategy allows a partial pool, it can evaluate the available stocks. The run records each excluded stock and the input it lacked. If the rule cannot run without an input, record a skipped evaluation.
 
-Before launch, show which selected stocks lack a snapshot revision covering the requested dates. The trader can import data, change dates, or remove stocks from this draft without changing the source basket. Offer **Run with available symbols** only when the version declares partial-pool support and the remaining pool meets its requirements. Never drop a stock silently. Missing candles inside a selected snapshot are handled by the [replay execution rules](#replay-execution).
+Before launch, show which selected stocks lack a snapshot revision covering the requested dates. The trader can import data, change dates, or remove stocks from this draft without changing the source basket. Offer **Run with available symbols** only when the version declares partial-pool support and the remaining pool meets its requirements. Never drop a stock silently. Missing candles inside a selected snapshot are handled by the [historical simulation rules](#historical-simulation-rules).
 
-Each backtest starts with its own replay account, the selected starting cash, and no positions or orders. Strategies in the same backtest share that account.
+Each backtest starts with its own simulated backtest account, the selected starting cash, and no positions or orders. Strategies in the same backtest share that account.
+
+### Replay
+
+Replay is the separate interactive workflow for stepping through historical market time and inspecting candles and available events at a chosen point. Moving the replay cursor does not start or rerun a backtest or change a saved backtest result.
 
 ### Replay navigation
 
 Support chart timeframes of 1 minute, 5 minutes, 15 minutes, 1 hour, 1 day, and 1 week. Changing timeframe preserves the replay cursor, strategy inputs, fills, and results. Aggregate larger candles using data at or before the cursor, including for unfinished candles. Use finer source data when available. Mark unsupported intervals as unavailable. For example, daily candles cannot supply one-minute prices.
 
-Step forward or backward by one backtest interval. Next event moves to the next recorded strategy or execution event. Stepping backward restores the earlier chart, events, balances, and positions. Stepping and skipping to the end with the same inputs produce the same trades and statistics.
+Step forward or backward by one playback interval. Next event moves to the next recorded strategy or execution event. Stepping backward restores the earlier chart, events, balances, and positions. When Replay is inspecting recorded events, stepping and skipping to the same time show the same recorded state.
 
-### Replay execution
+<a id="replay-execution"></a>
+
+### Historical simulation rules
 
 A market order triggered at a candle close fills at the next scheduled candle open with the recorded slippage when that candle is present. Keep order and fill timestamps, price, quantity, charges, and the matching assumption available for inspection. Label generated liquidity as simulated. A one-minute candle contains aggregate prices and volume and cannot establish the spread or available quantity at order arrival.
 
-At the end of the selected range, cancel outstanding orders before squaring off the shares actually held. A signal on the final candle stays visible with the reason it could not fill. Price each forced sale at the last available candle's close adjusted for slippage. Show the candle time, label the sale as an end-of-replay square-off, and include the sale and its charges in final P&L.
+At the end of the selected range, cancel outstanding orders before squaring off the shares actually held. A signal on the final candle stays visible with the reason it could not fill. Price each forced sale at the last available candle's close adjusted for slippage. Show the candle time, label the sale as an end-of-backtest square-off, and include the sale and its charges in final P&L.
 
 If the next expected candle within a trading session is missing, a market order due at its open expires unfilled. Record the missing interval as the reason.
 
@@ -98,9 +108,9 @@ If a market order from an earlier session is due at the first scheduled open of 
 
 For a buy limit already open when a candle begins, use the open adjusted for slippage if it opens below the limit. Cap the fill price at the limit. Otherwise, fill at the limit only if the low falls strictly below it. For sells, an open above the limit uses the open adjusted for slippage, with the limit as a floor. Otherwise, fill at the limit only if the high exceeds it. A touch alone leaves the order open. Label these fills as simulated.
 
-The labeled synthetic Infosys gap fixture has 362 one-minute candles on 27 November 2026. The timestamps jump from 15:15 to 15:29 IST. The replay can finish with that gap. For each stock and candle interval, log the expected, observed, and missing candle counts over the selected range, using scheduled trading intervals. List the first and last missing timestamp and count for each gap. In the fixture, 13 one-minute candles are missing from 15:16 through 15:28 IST inclusive. Record the time and required input for each skipped evaluation so the trader can distinguish missing candles from decisions affected. Decisions with complete inputs continue. A rule that needs five consecutive one-minute candles waits until it has five again before evaluating.
+The labeled synthetic Infosys gap fixture has 362 one-minute candles on 27 November 2026. The timestamps jump from 15:15 to 15:29 IST. The backtest can finish with that gap. For each stock and candle interval, log the expected, observed, and missing candle counts over the selected range, using scheduled trading intervals. List the first and last missing timestamp and count for each gap. In the fixture, 13 one-minute candles are missing from 15:16 through 15:28 IST inclusive. Record the time and required input for each skipped evaluation so the trader can distinguish missing candles from decisions affected. Decisions with complete inputs continue. A rule that needs five consecutive one-minute candles waits until it has five again before evaluating.
 
-Zerodha is the reference for order behaviour and charges. Historical replay simulates market and limit orders under the recorded fill assumptions. Paper runs use incoming bids, offers, and trade updates. For each simulated fill, the trader can inspect the time, quantity, price, charges, and market data behind it. The simulator also shows partially filled, open, and rejected orders. [Zerodha charges](https://zerodha.com/charges/)
+Zerodha is the reference for order behaviour and charges. Historical backtesting simulates market and limit orders under the recorded fill assumptions. Paper runs use incoming bids, offers, and trade updates. For each simulated fill, the trader can inspect the time, quantity, price, charges, and market data behind it. The simulator also shows partially filled, open, and rejected orders. [Zerodha charges](https://zerodha.com/charges/)
 
 ### Cash and position rules
 
@@ -112,7 +122,7 @@ Show settled cash, eligible broker buying credit, and blocked funds separately. 
 
 The trader sets each strategy's starting allocation. Each strategy can reinvest its own settled profits. Trading losses, brokerage, transaction taxes, and other charges reduce that strategy's buying power. Each charge counts once. For example, A starts with ₹30,000 and B with ₹20,000. A closes a trade with ₹5,200 in gross profit and ₹200 in total charges. Once the proceeds settle, with no other positions or orders, A can use ₹35,000 and B can still use ₹20,000. An unrealized gain adds no spendable cash.
 
-For an account-day charge shared by multiple runs, split it among the contributing fills in proportion to their applicable transaction values. Apply a consistent rounding rule and reconcile the attributed amounts to the original account charge. When a backtest date has no verified tariff, require the trader to choose a named simulation cost profile for a costed replay. Show that profile with the saved result.
+For an account-day charge shared by multiple runs, split it among the contributing fills in proportion to their applicable transaction values. Apply a consistent rounding rule and reconcile the attributed amounts to the original account charge. When a backtest date has no verified tariff, require the trader to choose a named simulation cost profile for a costed backtest. Show that profile with the saved result.
 
 A buy, including estimated charges, must fit both the unused portion of the strategy's current limit and the account's available buying power. The risk management engine checks both balances and reserves the amount in one operation before sending the order to the simulator. Reserve a queued market buy at the signal close with recorded adverse slippage and estimated charges. At the due open, recheck the full order cost before matching. Reject the full order if the account or strategy cannot pay, record the reason, and release its reservation on terminal confirmation.
 
@@ -159,13 +169,13 @@ For the 100-share buy with 20 filled, both modes cancel the remaining 80. If no 
 
 ## Product workflows and acceptance criteria
 
-### Reading a replay result
+### Reading a backtest result
 
 A strategy can use candles before the selected start time to warm up its indicators. Orders and P&L begin inside the selected range. If history is insufficient, show the first candle on which the strategy had enough data to act, or indicate that it never did.
 
-For a single-stock replay, show the strategy's net return and largest drawdown alongside buying and holding the same stock over the same dates, with the same starting cash, slippage, and charge rules.
+For a single-stock backtest, show the strategy's net return and largest drawdown alongside buying and holding the same stock over the same dates, with the same starting cash, slippage, and charge rules.
 
-For multi-stock replays, compare the strategy with buying and holding the original stock pool. Split starting cash equally among the selected stocks, even if the strategy later trades only a subset. For each stock, buy as many whole shares as its budget covers at the first available open in the range, including slippage and charges. Keep the remaining cash and sell at the strategy's replay cutoff.
+For multi-stock backtests, compare the strategy with buying and holding the original stock pool. Split starting cash equally among the selected stocks, even if the strategy later trades only a subset. For each stock, buy as many whole shares as its budget covers at the first available open in the range, including slippage and charges. Keep the remaining cash and sell at the backtest cutoff.
 
 Label the measure "drawdown at candle closes". At each close, value cash and open positions together. Report the largest percentage decline from a preceding peak for both the strategy and the benchmark.
 
@@ -173,7 +183,7 @@ For win rate, count one trade from a run's first buy through its sale of the las
 
 Report wins and closed trades for two groups: trades closed by the strategy, and all closed trades including forced square-offs. If four strategy exits earned money and a forced exit lost money, show 4 of 4 and 4 of 5 respectively. Final net P&L includes every trade and its charges. Show win rate as unavailable when there are no closed trades.
 
-A trader can rerun a saved result with its original strategy version, settings, and historical data, including warm-up candles and gaps. A replay using corrected history creates a separate result.
+A trader can rerun a saved result with its original strategy version, settings, and historical data, including warm-up candles and gaps. A backtest using corrected history creates a separate result.
 
 "Run again with changes" starts from the saved run's data and settings. Save the new result separately and show the changed settings alongside both results.
 
@@ -184,15 +194,15 @@ When a trader expects a trade, they can open the strategy decision from the run'
 | A trader wants to… | Observable outcome |
 |---|---|
 | Open Trend Buddy | The dashboard opens first. Review portfolio totals and holdings exposure, see deployed paper strategies and review their orders, and open recent backtests. Each running strategy shows its current limit, cash available to trade, blocked cash, and P&L after charges. Selecting a strategy opens its signals, orders, and fills. Link in-app alerts to the affected run and order activity. |
-| Import my historical candles | Before starting a replay, inspect the recognized stock, date range, candle interval, and gaps for each imported series. |
+| Import my historical candles | Before starting a backtest or opening Replay, inspect the recognized stock, date range, candle interval, and gaps for each imported series. |
 | Inspect a market | Select an instrument, venue, timeframe, and range. View historical OHLCV candles and distinguish a missing interval from a quiet or closed market. Re-importing an overlapping range preserves a single candle for each interval. |
-| Add my own strategy | The trader supplies the rules. The replay supplies historical prices, volume, and indicators derived from them. Show a plain-language summary, required inputs, and declared parameters. Show units and defaults where applicable and validate the values before starting. Save and duplicate named presets for the version, or restore its defaults. Declared controls can include lookbacks, sizing, session windows, stops, targets, and cooldowns. Earlier runs remain attributable to their original version. |
-| Test an idea | Select one or more compiled strategy versions, one or more stocks, timeframe, date range, starting capital, fees, and slippage. Inspect simulated fills, trade history, equity over time, P&L, drawdown, and win rate. Replaying fixed inputs and assumptions produces the same result. |
+| Add my own strategy | The trader supplies the rules. The historical simulation supplies historical prices, volume, and indicators derived from them. Show a plain-language summary, required inputs, and declared parameters. Show units and defaults where applicable and validate the values before starting. Save and duplicate named presets for the version, or restore its defaults. Declared controls can include lookbacks, sizing, session windows, stops, targets, and cooldowns. Earlier runs remain attributable to their original version. |
+| Test an idea | Select one or more compiled strategy versions, one or more stocks, timeframe, date range, starting capital, fees, and slippage. Inspect simulated fills, trade history, equity over time, P&L, drawdown, and win rate. Rerunning a backtest with fixed inputs and assumptions produces the same result. |
 | Review a strategy's runs | Select a strategy and see each run's version, mode, dates, and status. Open any run to see its signals, orders, fills, charges, and performance figures, including P&L after charges, equity over time, drawdown, and win rate when there are closed trades. Starting another run of the same version preserves the earlier run's history and statistics. |
 | Compare two runs | Show their settings, trades, charges, net P&L, and largest drawdown side by side. Highlight differences in date range and starting capital. |
 | Operate a paper run when the feed is available | Start a compiled strategy version in paper mode after reviewing its effective settings. While it runs, Trend Buddy places and amends orders without per-order approval. The trader can inspect status and logs, pause the run, or stop it with a square-off close or a soft close. Follow a signal through execution, including rejection, partial fill, or cancellation. After a feed interruption, the runner reconciles outstanding work and waits for the trader to resume. |
 | Run strategies together | The trader allocates ₹30,000 to A and ₹20,000 to B. With ₹50,000 available in the account and no prior commitments, the engine rejects B's ₹25,000 buy including charges. A can fund a ₹25,000 buy. Both can hold the same stock, and each can sell only its own shares. Stopping one run cancels only that run's outstanding orders. Break down each strategy's net P&L by stock after charges, including stocks it previously traded. The contributions sum to the strategy's net P&L. Show each strategy's allocation and net P&L alongside the combined account P&L. Calculate account return on all starting cash, including unallocated cash. |
-| Review an account | Inspect orders, fills, run positions, available and blocked cash, and realized and unrealized P&L for the selected replay or paper account. Identify the valuation time and attribute orders and positions to their runs. |
+| Review an account | Inspect orders, fills, run positions, available and blocked cash, and realized and unrealized P&L for the selected backtest or paper account. Identify the valuation time and attribute orders and positions to their runs. |
 
 ## Outside the product scope
 

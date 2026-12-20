@@ -9,12 +9,24 @@
   <link rel="stylesheet" href="./components.css">
   <link rel="stylesheet" href="./shell.css">
   <link rel="stylesheet" href="./trend-buddy-theme.css">
+  <link rel="stylesheet" href="./backtests-prototype.css">
   <script type="module" src="./components.js"></script>
+  <script type="module" src="./backtests-prototype.js"></script>
 </head>
 <body>
   <trend-shell page="backtests">
     <main class="content" id="backtests" aria-labelledby="page-title">
-      <h1 id="page-title">Backtests</h1>
+      <header class="bt-heading">
+        <h1 id="page-title">Backtests</h1>
+        <a class="action primary" id="new-backtest" href="./strategies.html">+ New backtest</a>
+      </header>
+      <div id="backtest-prototype" hidden>
+        <div id="run-layout"></div>
+        <dialog class="dialog" id="run-dialog" aria-labelledby="run-dialog-title">
+          <div id="run-dialog-content"></div>
+          <footer><form method="dialog"><button class="action">Close</button></form></footer>
+        </dialog>
+      </div>
       <section class="card" id="strategy-draft" aria-labelledby="draft-title" hidden>
         <header class="card-head">
           <div>
@@ -31,6 +43,7 @@
     const draft = new URLSearchParams(location.search);
     if (draft.has('strategy') && draft.has('build') && draft.has('symbols')) {
       document.querySelector('#page-title').textContent = 'Backtest setup';
+      document.querySelector('#new-backtest').hidden = true;
       document.querySelector('#strategy-draft').hidden = false;
       const back = new URL('./strategies.html', location.href);
       if (draft.has('theme')) back.searchParams.set('theme', draft.get('theme'));

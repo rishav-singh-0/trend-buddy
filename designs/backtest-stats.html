@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Trend Buddy | Backtest stats</title>
+  <script src="./trend-buddy-theme.js"></script>
+  <link rel="stylesheet" href="./components.css">
+  <link rel="stylesheet" href="./shell.css">
+  <link rel="stylesheet" href="./trend-buddy-theme.css">
+  <link rel="stylesheet" href="./backtest-stats.css">
+  <link rel="stylesheet" href="./backtest-trades-prototype.css">
+  <script type="module" src="./components.js"></script>
+  <script type="module" src="./backtest-stats.js"></script>
+</head>
+<body>
+  <trend-shell page="backtests">
+    <main class="content stats" id="stats">
+      <a class="text-action stats-back" id="stats-back" href="./backtests.html">← Back to Backtests</a>
+      <div id="stats-report"></div>
+      <noscript>Enable JavaScript to view the sample report.</noscript>
+    </main>
+  </trend-shell>
+</body>
+</html>

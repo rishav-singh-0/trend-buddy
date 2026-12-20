@@ -19,7 +19,8 @@ Open [the dashboard](http://localhost:8766/), [the design guide](http://localhos
 | [dashboard.html](dashboard.html) | Finalized dashboard |
 | [portfolio.html](portfolio.html) | Portfolio placeholder |
 | [strategies.html](strategies.html) | One card per sample strategy, with versions, presets, baskets, and advanced options. **Generate strategy** previews a recommendation, direct library addition, and build states including failure, retry, and blocked requests. No AI, builds, or backtests execute. See the [Strategy library specification](../docs/SPEC.md#strategy-library) for production scope. |
-| [backtests.html](backtests.html) | Backtests placeholder with a read-only preview of a draft handed off from Strategies |
+| [backtests.html](backtests.html) | Run ledger for running and saved backtests, with a read-only draft handoff from Strategies |
+| [backtest-stats.html](backtest-stats.html) | Portfolio stats and a [multi-symbol trade explorer](http://localhost:8766/backtest-stats.html?run=109&view=trades). The explorer uses Lightweight Charts loaded from a CDN. Both views use sample data, not live backtest results. |
 | [market-data.html](market-data.html) | Market Data placeholder |
 | [paper.html](paper.html) | Paper placeholder |
 | [design-guide.html](design-guide.html) | Design rules, component examples, and a live dashboard |
