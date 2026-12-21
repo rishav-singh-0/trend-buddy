@@ -17,11 +17,10 @@ Open [the dashboard](http://localhost:8766/), [the design guide](http://localhos
 | File | Purpose |
 | --- | --- |
 | [dashboard.html](dashboard.html) | Finalized dashboard |
-| [portfolio.html](portfolio.html) | Portfolio placeholder |
+| [portfolio.html](portfolio.html) | The same interactive Holdings breakdown as Dashboard |
 | [strategies.html](strategies.html) | One card per sample strategy, with versions, presets, baskets, and advanced options. **Generate strategy** previews a recommendation, direct library addition, and build states including failure, retry, and blocked requests. No AI, builds, or backtests execute. See the [Strategy library specification](../docs/SPEC.md#strategy-library) for production scope. |
 | [backtests.html](backtests.html) | Run ledger for running and saved backtests, with a read-only draft handoff from Strategies |
 | [backtest-stats.html](backtest-stats.html) | Portfolio stats and a [multi-symbol trade explorer](http://localhost:8766/backtest-stats.html?run=109&view=trades). The explorer uses Lightweight Charts loaded from a CDN. Both views use sample data, not live backtest results. |
-| [market-data.html](market-data.html) | Market Data placeholder |
 | [deploy.html](deploy.html) | Paper account, ten sample strategies, account-wide Orderbook, and [run detail](deploy.html?run=42) with Overview, Stats, and a run Orderbook. Short selling, derivatives, news, and transcript examples are illustrative, not capabilities of the working app. Pause, resume, and close sample paper runs; reload to reset them. The Live market view sends no orders. |
 | [design-guide.html](design-guide.html) | Design rules, component examples, and a live dashboard |
 | [index.html](index.html) | Redirects the preview root to the dashboard |
@@ -32,7 +31,7 @@ Open [the dashboard](http://localhost:8766/), [the design guide](http://localhos
 - [components.css](components.css) defines the base tokens and styles for cards, controls, dialogs, grids, and lists.
 - [shell.css](shell.css) styles the shared sidebar, page navigation, top bar, and dropdowns.
 - [trend-buddy-theme.css](trend-buddy-theme.css) contains the dark theme and shared chart colors. [trend-buddy-theme.js](trend-buddy-theme.js) handles system appearance and saved preferences.
-- [dashboard.css](dashboard.css) and [dashboard.js](dashboard.js) contain the dashboard-specific layout, holdings charts, sample data, and filters.
+- [dashboard.css](dashboard.css) and [dashboard.js](dashboard.js) contain the shared Holdings breakdown and the Dashboard-only totals and activity.
 
 Use one of the blank pages as a template for new content. Keep the `<main>` inside `<trend-shell>` and put page-specific styles or scripts in separate files.
 

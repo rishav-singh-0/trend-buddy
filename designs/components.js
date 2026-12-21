@@ -5,7 +5,6 @@ const pages = [
   {id:"portfolio", title:"Portfolio", icon:"portfolio"},
   {id:"strategies", title:"Strategies", icon:"strategies"},
   {id:"backtests", title:"Backtests", icon:"backtests"},
-  {id:"market-data", title:"Market Data", icon:"market"},
   {id:"deploy", title:"Deploy", icon:"paper"}
 ];
 
@@ -39,7 +38,6 @@ function shellMarkup(page) {
   <symbol id="i-dashboard" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
   <symbol id="i-strategies" viewBox="0 0 24 24"><path d="M5 5v14m7-14v14m7-14v14M3 9h4m3 6h4m3-6h4"/></symbol>
   <symbol id="i-backtests" viewBox="0 0 24 24"><path d="M7 7H3V3m0 4a9 9 0 1 1 1 12m8-11v5l3 2"/></symbol>
-  <symbol id="i-market" viewBox="0 0 24 24"><path d="M5 19V9m7 10V5m7 14v-7M3 21h18"/></symbol>
   <symbol id="i-filter" viewBox="0 0 24 24"><path d="M5 4v6m0 4v6m7-16v10m0 4v2m7-16v2m0 4v10M2 10h6m1 4h6m1-8h6"/></symbol>
   <symbol id="i-portfolio" viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="14" rx="2"/><path d="M8 7V5a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2M3 13h18m-10 0v2h2v-2"/></symbol>
   <symbol id="i-paper" viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="13" rx="2"/><path d="M3 10h18m-6 5h3"/></symbol>
@@ -52,7 +50,7 @@ function shellMarkup(page) {
     <nav aria-label="Workspace navigation" id="workspace-nav">
       ${navigation}
     </nav>
-    <div class="rail-bottom"><div class="rail-footer"><strong>NSE cash equity</strong><small>Recorded market data</small></div>
+    <div class="rail-bottom"><div class="rail-footer"><strong>NSE cash equity</strong></div>
       <button class="icon-button" type="button" id="collapse" aria-controls="workspace-nav" aria-expanded="true" aria-label="Collapse sidebar" title="Collapse sidebar"><svg class="icon collapse-icon" aria-hidden="true"><use href="#i-collapse"/></svg></button>
     </div>
   </aside>

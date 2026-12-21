@@ -36,7 +36,7 @@ For a fresh configuration, default to the newest runnable version and let the tr
 
 The first release configures existing compiled Rust strategies; it does not author new rules in the browser. Each strategy version declares the inputs and settings it supports. Show advanced settings only when the selected version supports them. See the [strategy authoring decision](adr/0003-rust-strategies-for-replay.md).
 
-**Continue to backtest** creates a draft with the selected strategy version, effective parameters, and resolved symbols. Backtest setup owns the historical dates, candle snapshot revisions, starting capital, and execution costs. Keep the draft when the trader visits Market Data or when setup fails. Later changes to a preset or basket do not silently change the draft; the trader can explicitly reload those inputs. The trader reviews and starts the backtest in Backtest setup. Starting a paper run remains a separate workflow and is not part of this first release.
+**Continue to backtest** creates a draft with the selected strategy version, effective parameters, and resolved symbols. Backtest setup owns the historical dates, candle snapshot revisions, starting capital, and execution costs. Keep the draft while the trader imports candles or when setup fails. Later changes to a preset or basket do not silently change the draft; the trader can explicitly reload those inputs. The trader reviews and starts the backtest in Backtest setup. Starting a paper run remains a separate workflow and is not part of this first release.
 
 Changing parameters for a backtest does not update a saved preset. **Update preset** and **Save as new preset** are separate, explicit actions.
 

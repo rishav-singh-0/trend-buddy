@@ -7,14 +7,17 @@
   <title>Trend Buddy | Portfolio</title>
   <script src="./trend-buddy-theme.js"></script>
   <link rel="stylesheet" href="./components.css">
-  <link rel="stylesheet" href="./shell.css">
+  <link rel="stylesheet" href="./shell.css?v=3">
+  <link rel="stylesheet" href="./dashboard.css?v=chart-focus">
   <link rel="stylesheet" href="./trend-buddy-theme.css">
-  <script type="module" src="./components.js"></script>
+  <script type="module" src="./dashboard.js?v=shared-holdings-3"></script>
 </head>
 <body>
   <trend-shell page="portfolio">
     <main class="content" id="portfolio" aria-labelledby="page-title">
       <h1 id="page-title">Portfolio</h1>
+      <div id="holdings-breakdown"></div>
+      <noscript>Enable JavaScript to filter the sample holdings.</noscript>
     </main>
   </trend-shell>
 </body>

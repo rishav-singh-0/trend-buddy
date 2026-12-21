@@ -29,7 +29,7 @@ For a multi-session backtest, select one immutable snapshot revision per symbol 
 
 Strategies and Backtest setup render configuration from the backend's [version-specific strategy definitions](adr/0007-backend-owned-strategy-definitions.md). Preserve existing SMA preset names and values on their original strategy version, and leave saved backtest records unchanged.
 
-1. Route the existing compiled SMA strategy through the generic library, Backtest setup, and a saved result. Verify that existing presets still work, symbol baskets resolve to a fixed draft, and the Market Data round trip preserves that draft.
+1. Route the existing compiled SMA strategy through the generic library, Backtest setup, and a saved result. Verify that existing presets still work and symbol baskets resolve to a fixed draft. When candle import moves into setup, verify that importing preserves the draft.
 2. Run a second compiled strategy with different parameter fields, such as Bollinger mean reversion, through the same API and frontend without adding strategy-specific form code. This is the acceptance check for the generic path. The rotation and pairs examples in the prototype are not runnable strategies in this rollout.
 
 ### Generated strategy authoring

@@ -1,4 +1,4 @@
-import {actions, allocation, byId, card, clearState, entries, entry, label, link, panelHeading, showDetail, value} from "./components.js";
+import {actions, allocation, byId, card, clearState, entries, entry, label, link, panelHeading, showDetail, value} from "./components.js?v=6";
 
 const snapshots = {dec:"13 Dec 2026",nov:"12 Nov 2026"};
 const assets = {equity:"Equity",debt:"Debt",fund:"Mutual funds",cash:"Cash"};
@@ -279,6 +279,67 @@ function populateFilters(form) {
   form.querySelectorAll('[name="asset"]').forEach(input=>input.checked=filters.assets.includes(input.value));
   form.querySelectorAll('[name="horizon"]').forEach(input=>input.checked=input.value===filters.horizon);
 }
+byId("holdings-breakdown").outerHTML = `
+<section class="insights" aria-labelledby="insights-title">
+  <div class="insights-heading">
+    <h2 id="insights-title">Holdings breakdown</h2>
+  <div class="filter-bar" aria-label="Holdings filters">
+    <button class="filter-chip active" id="snapshot-chip" type="button" data-open-filters aria-haspopup="dialog"></button>
+    <button class="filter-chip" type="button" data-asset-chip="equity" aria-pressed="true">Equity</button>
+    <button class="filter-chip" type="button" data-asset-chip="debt" aria-pressed="true">Debt</button>
+    <button class="filter-chip" type="button" id="more-assets" data-open-filters aria-haspopup="dialog"></button>
+    <button class="filter-chip" type="button" data-open-filters aria-haspopup="dialog"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4v6m0 4v6m7-16v10m0 4v2m7-16v2m0 4v10M2 10h6m1 4h6m1-8h6"/></svg>Filter</button>
+  </div>
+  </div>
+  <p class="filter-caption" id="filter-caption" role="status"></p>
+    <div class="basis-tools">
+      <fieldset>
+        <legend>Allocation basis</legend>
+        <label><input name="basis" type="radio" value="current" checked> Current</label>
+        <label><input name="basis" type="radio" value="invested"> Invested</label>
+      </fieldset>
+      <label class="look-through"><input type="checkbox" id="include-funds"> <span>Include stocks from mutual funds</span></label>
+      <span class="valuation-label" id="basis-note"></span>
+    </div>
+  <div class="grid analysis-grid">
+    <div class="card" id="cap-panel"></div>
+    <div class="card" id="sector-panel"></div>
+    <div class="summary-stack">
+      <details class="card compact-card lavender" id="asset-panel" name="holdings-summaries" open>
+        <summary>Asset allocation</summary>
+        <div id="asset-content" class="compact-content"></div>
+      </details>
+      <details class="card compact-card peach" id="risk-panel" name="holdings-summaries">
+        <summary>Concentration</summary>
+        <div id="risk-content" class="compact-content"></div>
+      </details>
+    </div>
+  </div>
+</section>
+<dialog class="dialog" id="holdings-filter-dialog" aria-labelledby="holdings-filter-title">
+  <header><h2 id="holdings-filter-title">Filter holdings</h2></header>
+  <form id="holdings-filter">
+    <div class="filter-fields">
+      <label>Snapshot <select name="snapshot"><option value="dec">13 Dec 2026</option><option value="nov">12 Nov 2026</option></select></label>
+      <fieldset><legend>Asset types</legend><div>
+        <label><input type="checkbox" name="asset" value="equity" checked> Equity</label>
+        <label><input type="checkbox" name="asset" value="debt" checked> Debt</label>
+        <label><input type="checkbox" name="asset" value="fund" checked> Mutual funds</label>
+        <label><input type="checkbox" name="asset" value="cash" checked> Cash</label>
+      </div></fieldset>
+      <fieldset><legend>Holding horizon</legend><div>
+        <label><input type="radio" name="horizon" value="all" checked> All terms</label>
+        <label><input type="radio" name="horizon" value="long"> Long term</label>
+        <label><input type="radio" name="horizon" value="mid"> Mid term</label>
+        <label><input type="radio" name="horizon" value="short"> Short term</label>
+        <label><input type="radio" name="horizon" value="untagged"> Untagged</label>
+      </div></fieldset>
+    </div>
+    <div class="filter-footer"><button class="action" type="button" id="reset-filters">Reset</button><button class="action" type="button" id="cancel-filters">Cancel</button><button class="action primary" type="submit">Apply filters</button></div>
+  </form>
+</dialog>
+`;
+
 byId("holdings-filter").addEventListener("submit",event=>{
   event.preventDefault();
   const values = new FormData(event.currentTarget);
@@ -311,28 +372,31 @@ document.addEventListener("click",event=>{
     showDetail(...details[trigger.dataset.preview]);
   }
 });
-byId("layout").innerHTML = cards.strategies(5)+cards.orders(7);
-byId("order-filter-toggle").addEventListener("click",()=>{
-  setOrderDateInputs(orderDates);
-  byId("order-filter-dialog").showModal();
-});
-byId("reset-order-dates").addEventListener("click",()=>setOrderDateInputs({from:latestOrderDate,to:latestOrderDate}));
-byId("cancel-order-filter").addEventListener("click",()=>byId("order-filter-dialog").close());
-byId("order-filter").addEventListener("input",()=>byId("order-to").setCustomValidity(""));
-byId("order-filter").addEventListener("submit",event=>{
-  event.preventDefault();
-  const from=byId("order-from").value;
-  const toInput=byId("order-to");
-  const to=toInput.value;
-  if (from>to) {
-    toInput.setCustomValidity("The end date must be on or after the start date.");
-    toInput.reportValidity();
-    return;
-  }
-  orderDates={from,to};
-  byId("order-filter-dialog").close();
-  renderOrders(true);
-});
-renderOrders();
-renderOverview();
 renderHoldings();
+
+if (byId("layout")) {
+  byId("layout").innerHTML = cards.strategies(5)+cards.orders(7);
+  byId("order-filter-toggle").addEventListener("click",()=>{
+    setOrderDateInputs(orderDates);
+    byId("order-filter-dialog").showModal();
+  });
+  byId("reset-order-dates").addEventListener("click",()=>setOrderDateInputs({from:latestOrderDate,to:latestOrderDate}));
+  byId("cancel-order-filter").addEventListener("click",()=>byId("order-filter-dialog").close());
+  byId("order-filter").addEventListener("input",()=>byId("order-to").setCustomValidity(""));
+  byId("order-filter").addEventListener("submit",event=>{
+    event.preventDefault();
+    const from=byId("order-from").value;
+    const toInput=byId("order-to");
+    const to=toInput.value;
+    if (from>to) {
+      toInput.setCustomValidity("The end date must be on or after the start date.");
+      toInput.reportValidity();
+      return;
+    }
+    orderDates={from,to};
+    byId("order-filter-dialog").close();
+    renderOrders(true);
+  });
+  renderOrders();
+  renderOverview();
+}
