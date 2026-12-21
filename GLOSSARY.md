@@ -49,8 +49,11 @@ The candle interval displayed on the chart. It can differ from the **backtest ti
 **Replay cursor**:
 The point in historical market time currently shown in **Replay**.
 
+**Deployment**:
+A **strategy run** that operates on incoming market data rather than replaying historical data. A **paper run** is a deployment with simulated execution.
+
 **Paper run**:
-A **strategy run** that consumes incoming market data and simulates order execution in a **paper account**.
+A **deployment** that simulates order execution in a **paper account**.
 
 **Strategy decision**:
 The outcome of a rule evaluation in a **strategy run**, including the reason and the input values the rule used. Holding is a decision even when the strategy places no order.

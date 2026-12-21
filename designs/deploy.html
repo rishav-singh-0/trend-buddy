@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Trend Buddy | Deploy</title>
+  <script src="./trend-buddy-theme.js"></script>
+  <link rel="stylesheet" href="./components.css">
+  <link rel="stylesheet" href="./shell.css">
+  <link rel="stylesheet" href="./trend-buddy-theme.css">
+  <link rel="stylesheet" href="./backtest-stats.css">
+  <link rel="stylesheet" href="./deploy-design.css?v=6">
+  <script type="module" src="./components.js?v=4"></script>
+  <script type="module" src="./deploy-design.js?v=7"></script>
+</head>
+<body>
+  <trend-shell page="deploy">
+    <main class="content deploy-preview" aria-labelledby="page-title">
+      <header class="deploy-heading">
+        <div><a class="text-action" id="deploy-back" href="./deploy.html" hidden>← Back to Deploy</a><h1 id="page-title">Deploy</h1><p id="deploy-context">Paper trading · Sample strategies and orders</p></div>
+        <fieldset class="deploy-mode">
+          <legend class="sr-only">Trading environment</legend>
+          <label><input class="sr-only" type="radio" name="market-mode" value="paper" checked><span>Paper</span></label>
+          <label><input class="sr-only" type="radio" name="market-mode" value="live"><span>Live market</span></label>
+        </fieldset>
+      </header>
+      <p id="deploy-message" class="result-count" role="status" hidden></p>
+      <div class="deploy-tabs" role="tablist" aria-label="Deploy views">
+        <button id="deployments-tab" role="tab" aria-selected="true" aria-controls="deployments">Deployed strategies</button>
+        <button id="orderbook-tab" role="tab" aria-selected="false" aria-controls="orderbook" tabindex="-1">Orderbook</button>
+      </div>
+      <div class="deploy-tabs" role="tablist" id="detail-tabs" aria-label="Deployment detail views" hidden>
+        <button id="overview-tab" role="tab" aria-selected="false" aria-controls="deployment-overview" tabindex="-1">Overview</button>
+        <button id="stats-tab" role="tab" aria-selected="false" aria-controls="deployment-stats" tabindex="-1">Stats</button>
+        <button id="run-orders-tab" role="tab" aria-selected="false" aria-controls="orderbook" tabindex="-1">Orderbook</button>
+      </div>
+      <section id="deployments" role="tabpanel" aria-labelledby="deployments-tab" tabindex="0">
+        <section id="paper-account" class="card" aria-labelledby="paper-account-title" hidden></section>
+        <div id="run-summary" class="run-summary"></div>
+        <div id="run-results"></div>
+        <div id="retained-runs"></div>
+      </section>
+      <section id="orderbook" role="tabpanel" aria-labelledby="orderbook-tab" tabindex="0" hidden>
+        <div class="order-layout">
+          <form id="order-filters" class="card order-filters">
+            <label>Time <select name="time">
+              <option value="all">All dates</option><option value="session">Latest session · 18 Dec</option>
+              <option value="week">Last 7 days · to 18 Dec</option>
+            </select></label>
+            <div class="order-choice">
+              <span id="strategy-label">Strategy</span>
+              <button class="order-choice-trigger" type="button" popovertarget="strategy-options" aria-labelledby="strategy-label strategy-value"><span id="strategy-value">All strategies</span></button>
+              <input type="hidden" name="strategy">
+              <div class="order-choice-popover" id="strategy-options" popover role="group" aria-labelledby="strategy-label">
+                <input type="search" aria-label="Search strategies" placeholder="Search strategies" autofocus>
+                <div class="order-choice-list"></div>
+                <p role="status"></p>
+              </div>
+            </div>
+            <div class="order-choice">
+              <span id="tag-label">Tag</span>
+              <button class="order-choice-trigger" type="button" popovertarget="tag-options" aria-labelledby="tag-label tag-value"><span id="tag-value">All tags</span></button>
+              <input type="hidden" name="tag">
+              <div class="order-choice-popover" id="tag-options" popover role="group" aria-labelledby="tag-label">
+                <input type="search" aria-label="Search tags" placeholder="Search tags" autofocus>
+                <div class="order-choice-list"></div>
+                <p role="status"></p>
+              </div>
+            </div>
+            <button type="button" id="clear-order-filters" class="action">Clear filters</button>
+          </form>
+          <div class="order-results">
+            <p id="order-count" class="result-count" role="status"></p>
+            <div id="order-results"></div>
+          </div>
+        </div>
+      </section>
+      <section id="deployment-overview" role="tabpanel" aria-labelledby="overview-tab" tabindex="0" hidden></section>
+      <section id="deployment-stats" role="tabpanel" aria-labelledby="stats-tab" tabindex="0" hidden></section>
+      <dialog id="deploy-confirm" class="card" aria-labelledby="confirm-title">
+        <form method="dialog">
+          <h2 id="confirm-title"></h2>
+          <p id="confirm-copy"></p>
+          <div class="deploy-actions">
+            <button class="action" value="cancel" autofocus>Back</button>
+            <button class="action primary" value="confirm" id="confirm-action"></button>
+          </div>
+        </form>
+      </dialog>
+    </main>
+  </trend-shell>
+</body>
+</html>

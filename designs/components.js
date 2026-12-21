@@ -6,7 +6,7 @@ const pages = [
   {id:"strategies", title:"Strategies", icon:"strategies"},
   {id:"backtests", title:"Backtests", icon:"backtests"},
   {id:"market-data", title:"Market Data", icon:"market"},
-  {id:"paper", title:"Paper", icon:"paper"}
+  {id:"deploy", title:"Deploy", icon:"paper"}
 ];
 
 function pageHref(id) {
@@ -27,6 +27,7 @@ export function showDetail(title, copy) {
 
 function shellMarkup(page) {
   const dashboardHref = pageHref("dashboard");
+  const live = page.id === "deploy" && new URLSearchParams(location.search).get("mode") === "live";
   const navigation = pages.map(item => `
     <a class="nav-link" href="${pageHref(item.id)}" data-shell-page="${item.id}" title="${item.title}"${item===page?' aria-current="page"':""}>
       <svg class="icon" aria-hidden="true"><use href="#i-${item.icon}"/></svg><span class="nav-label">${item.title}</span>
@@ -60,7 +61,7 @@ function shellMarkup(page) {
       <span class="crumb">Workspace / <strong>${page.title}</strong></span>
       <div class="top-right">
         <div class="top-status" aria-label="Trading status">
-          <span class="sample">Sample data</span><span class="pill dot paper">Paper mode</span><span class="pill dot" role="status" data-broker-status>Broker disconnected</span>
+          <span class="sample">Sample data</span><span class="pill dot ${live ? "amber" : "paper"}">${live ? "Live market" : "Paper mode"}</span><span class="pill dot" role="status" data-broker-status>Broker disconnected</span>
         </div>
         <div class="top-tools">
           <button class="icon-button" type="button" id="notifications" aria-controls="notifications-dropdown" aria-expanded="false" aria-label="Notifications, 1 unread" title="Notifications"><svg class="icon" aria-hidden="true"><use href="#i-bell"/></svg><span class="unread" id="unread-dot" aria-hidden="true"></span></button>

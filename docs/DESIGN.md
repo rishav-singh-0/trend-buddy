@@ -14,6 +14,19 @@ Open Dashboard to review portfolio totals, holdings exposure, paper activity, an
 - **Saved results.** Open a completed backtest’s stats from Backtests without entering Replay. Restore the last committed view after a disconnect. Let the trader inspect the original settings or choose **Run again with changes** to open a prefilled draft. Show changed settings beside the results. Flag differences in starting cash or date range.
 - **Paper operation.** Show the last usable market-data time and valuation time beside the account and run status. Link issues to affected runs and orders. Explain why a run cannot start and link to the active run if one already exists. For each close choice, show what happens to orders, cash, and shares. Update progress as cancellations and fills are confirmed.
 
+### Deploy preview
+
+**Deploy** opens on deployments that need monitoring or action. Prioritize runs that need attention, active runs, and closed runs that still hold shares. Completed runs and the account-wide order book stay accessible but secondary. Each row represents one deployment, not one strategy: a soft-closed paper run with retained shares stays separate from a newer active run of the same strategy.
+
+- **Trading environment.** Default to **Paper**. The **Paper / Live market** switch scopes both the deployment ledger and the account-wide Orderbook. Label Live market as preview-only; switching views never starts a deployment or sends an order.
+- **Ledger filters.** Put **Needs attention** first and reserve it for conditions the trader should review. Select it on entry if there are affected runs; otherwise select **Active**, with retained positions still visible nearby. Don't change the selected filter as statuses update. A running deployment waiting for an entry signal shows that activity without changing its run status. Distinguish soft-closed runs with shares from completed runs with no exposure.
+- **Paper account controls.** Show feed health and shared balances in a compact summary. Keep **Pause all** secondary and require confirmation. Run setup and fund management belong to the individual strategy, not the Deploy ledger. Put individual run controls on **Overview**.
+- **Run detail.** Open active runs and runs that still hold shares on **Overview**, with status, positions, open orders, and relevant controls. Open completed runs with no exposure on **Stats**. Explicit links to **Stats** or **Orderbook** take precedence over those defaults. Show recorded P&L and counts when available, label figures **before fees** when charges aren't included, and distinguish an unavailable metric from zero. Show charts and analyses only when there's enough history for them.
+- **Orderbook.** Use the same order columns in the account and run views. Keep **Time**, **Strategy**, and **Tag** at account level; keep only **Time** on a run. Following an account-wide order link opens the exact run, overrides any run Time filter that would hide the order, and highlights the order. Going back restores the account filters.
+
+The navigation and layout are being refined in the design preview first. These decisions do not change the working app's Paper navigation or routes.
+The preview lets readers try pausing, resuming, soft-closing, and squaring off sample paper runs. Sample changes survive navigation within the preview but reset on reload. Live market stays read-only.
+
 ## Screen inventory
 
 | Screen | Approved layout and primary content | States to cover |

@@ -22,7 +22,7 @@ Open [the dashboard](http://localhost:8766/), [the design guide](http://localhos
 | [backtests.html](backtests.html) | Run ledger for running and saved backtests, with a read-only draft handoff from Strategies |
 | [backtest-stats.html](backtest-stats.html) | Portfolio stats and a [multi-symbol trade explorer](http://localhost:8766/backtest-stats.html?run=109&view=trades). The explorer uses Lightweight Charts loaded from a CDN. Both views use sample data, not live backtest results. |
 | [market-data.html](market-data.html) | Market Data placeholder |
-| [paper.html](paper.html) | Paper placeholder |
+| [deploy.html](deploy.html) | Paper account, ten sample strategies, account-wide Orderbook, and [run detail](deploy.html?run=42) with Overview, Stats, and a run Orderbook. Short selling, derivatives, news, and transcript examples are illustrative, not capabilities of the working app. Pause, resume, and close sample paper runs; reload to reset them. The Live market view sends no orders. |
 | [design-guide.html](design-guide.html) | Design rules, component examples, and a live dashboard |
 | [index.html](index.html) | Redirects the preview root to the dashboard |
 
