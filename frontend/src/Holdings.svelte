@@ -1,0 +1,193 @@
+<script lang="ts">
+  import { onMount } from 'svelte'
+  import HoldingsChart from './HoldingsChart.svelte'
+  import { assets, horizons, holdingsView, type Asset, type Basis, type Filters, type PortfolioSnapshot } from './holdings'
+  import { marketDate } from './market-data'
+
+  let { totals = false, onSignedOut }: { totals?: boolean; onSignedOut: () => void } = $props()
+  type BrokerHoldings = {
+    fetchedAt: string
+    holdings: { symbol: string; quantity: number; t1Quantity: number; usedQuantity: number; averagePrice: number; lastPrice: number }[]
+  }
+  const assetKeys = Object.keys(assets) as Asset[]
+  const money = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0 })
+  const signed = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0, signDisplay: 'exceptZero' })
+  const percent = new Intl.NumberFormat('en-IN', { style: 'percent', maximumFractionDigits: 2 })
+  const dateIST = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' })
+  const tones = ['large', 'mid', 'small', 'sector-4', 'sector-5', 'sector-6', 'sector-7'].map(name => `var(--chart-${name})`)
+  let snapshot = $state.raw<PortfolioSnapshot>()
+  let pending = $state(true)
+  let unavailable = $state('')
+  let basis = $state<Basis>('current')
+  let lookThrough = $state(false)
+  let constituentsOpen = $state(false)
+  let dialog: HTMLDialogElement
+  const initialFilters = (date = ''): Filters => ({ date, assets: [...assetKeys], horizon: 'all' })
+  let filters = $state(initialFilters())
+  let draft = $state(initialFilters())
+  let view = $derived(holdingsView(snapshot, filters, basis, lookThrough))
+  let more = $derived(filters.assets.filter(asset => asset === 'fund' || asset === 'cash').length)
+  let invested = $derived(snapshot?.holdings.reduce((sum, row) => sum + row.invested, 0) ?? 0)
+  let current = $derived(snapshot?.holdings.reduce((sum, row) => sum + row.current, 0) ?? 0)
+  let pnl = $derived(current - invested)
+  let groups = $derived(['Large cap', 'Mid cap', 'Small cap', 'Unclassified'].map((name, index) => {
+    const stocks = view.stocks.filter(stock => stock.cap === name)
+    return { name, stocks, value: stocks.reduce((sum, stock) => sum + stock.value, 0), color: tones[index] }
+  }))
+  const lifecycle = new AbortController()
+
+  async function load() {
+    pending = true
+    unavailable = ''
+    try {
+      const response = await fetch('/api/broker/zerodha/holdings', { cache: 'no-store', signal: lifecycle.signal })
+      if (response.status === 401) onSignedOut()
+      if (response.status === 409 || response.status === 503) {
+        unavailable = 'A portfolio snapshot is not available. Connect Zerodha in Settings to load your current holdings.'
+        return
+      }
+      if (!response.ok) throw new Error()
+      const result: BrokerHoldings = await response.json()
+      if (lifecycle.signal.aborted) return
+      const date = dateIST.format(new Date(result.fetchedAt))
+      snapshot = {
+        date,
+        holdings: result.holdings.flatMap(row => {
+          const quantity = row.quantity + row.t1Quantity - row.usedQuantity
+          return quantity > 0 ? [{
+            symbol: row.symbol, asset: 'equity', horizon: 'untagged',
+            invested: quantity * row.averagePrice, current: quantity * row.lastPrice,
+          }] : []
+        }),
+      }
+      filters = { ...filters, date }
+    } catch {
+      if (!lifecycle.signal.aborted) unavailable = 'Could not load the portfolio snapshot.'
+    } finally {
+      pending = false
+    }
+  }
+
+  onMount(() => {
+    void load()
+    return () => lifecycle.abort()
+  })
+
+  function openFilters() {
+    draft = { ...filters, assets: [...filters.assets] }
+    dialog.showModal()
+  }
+  function toggle(asset: Asset) {
+    filters.assets = filters.assets.includes(asset) ? filters.assets.filter(item => item !== asset) : [...filters.assets, asset]
+  }
+</script>
+
+{#if totals}
+  <section class="card mint holdings-summary" aria-label="Total portfolio value">
+    <p class="overview-label">Portfolio totals{snapshot ? ' · ' + marketDate(snapshot.date) : ''}</p>
+    <dl class="total-row">
+      <div><dt>Invested</dt><dd class="amount">{snapshot ? money.format(invested) : '—'}</dd></div>
+      <div><dt>Current</dt><dd class="amount">{snapshot ? money.format(current) : '—'}</dd></div>
+      <div><dt>P&amp;L</dt><dd class="amount" class:profit={pnl > 0} class:loss={pnl < 0}>{snapshot ? signed.format(pnl) : '—'}{#if invested > 0}<small> ({percent.format(pnl / invested)})</small>{/if}</dd></div>
+    </dl>
+  </section>
+{/if}
+
+<section class="insights" aria-labelledby="holdings-title">
+  <div class="insights-heading">
+    <h2 id="holdings-title">Holdings breakdown</h2>
+    {#if snapshot}
+      <div class="filter-bar" aria-label="Holdings filters">
+        <button class="filter-chip active" type="button" aria-haspopup="dialog" onclick={openFilters}>{marketDate(filters.date)}</button>
+        {#each ['equity', 'debt'] as asset}
+          <button class="filter-chip" type="button" aria-pressed={filters.assets.includes(asset as Asset)} onclick={() => toggle(asset as Asset)}>{assets[asset as Asset]}</button>
+        {/each}
+        <button class="filter-chip" type="button" aria-haspopup="dialog" aria-label={more ? `${more} additional asset types selected` : 'Choose more asset types'} onclick={openFilters}>{more ? '+' + more : 'More assets'}</button>
+        <button class="filter-chip" type="button" aria-haspopup="dialog" onclick={openFilters}><svg class="icon" aria-hidden="true"><use href="#i-filter" /></svg>Filter</button>
+      </div>
+    {/if}
+  </div>
+  {#if snapshot}
+    <p class="filter-caption" role="status">{view.count} {view.count === 1 ? 'holding' : 'holdings'} · {horizons[filters.horizon]} · {filters.assets.length === assetKeys.length ? 'All asset types' : filters.assets.map(asset => assets[asset]).join(', ') || 'No asset types selected'}</p>
+    <div class="basis-tools">
+      <fieldset>
+        <legend>Allocation basis</legend>
+        <label><input name="basis" type="radio" value="current" bind:group={basis} /> Current</label>
+        <label><input name="basis" type="radio" value="invested" bind:group={basis} /> Invested</label>
+      </fieldset>
+      <label class="look-through"><input type="checkbox" disabled={!view.hasFunds} bind:checked={lookThrough} /> <span>Include stocks from mutual funds</span></label>
+      <span class="valuation-label">Breakdowns by {basis} value</span>
+    </div>
+    <p class="filter-caption">Zerodha provides current securities holdings only. History, classifications and fund constituents are unavailable.</p>
+  {:else}
+    <p class="status-empty" role="status">{pending ? 'Loading portfolio snapshot…' : unavailable}</p>
+    {#if !pending}<button type="button" class="action" onclick={load}>Retry</button>{/if}
+  {/if}
+  <div class="grid analysis-grid">
+    <div class="card" id="cap-panel">
+      <div class="card-head"><div><h2>Stocks</h2><p>{lookThrough && view.hasFunds ? 'Includes stocks from selected mutual funds' : 'Direct equity by market cap'}</p></div></div>
+      {#if view.stockTotal}
+        <HoldingsChart title="Stocks" bind:expanded={constituentsOpen} rings={[
+          { items: groups, inside: 53, outside: 79 },
+          { items: groups.flatMap(group => group.stocks.map(stock => ({ ...stock, name: stock.symbol, color: group.color }))), inside: 81, outside: 103 },
+        ]} />
+      {:else}<p class="status-empty">{snapshot ? 'No stock exposure for these filters.' : 'Stock exposure unavailable.'}</p>{/if}
+    </div>
+    <div class="card" id="sector-panel">
+      <div class="card-head"><div><h2>Sectors</h2><p>{lookThrough && view.hasFunds ? 'Includes stocks from selected mutual funds' : 'Share of direct equity'}</p></div></div>
+      {#if view.sectors.some(([name]) => name !== 'Unclassified')}
+        <HoldingsChart title="Sectors" rings={[{ items: view.sectors.map(([name, value], index) => ({ name, value, color: tones[index % tones.length] })), inside: 60, outside: 103 }]} />
+      {:else}<p class="status-empty">{view.stockTotal ? 'Sector classifications unavailable.' : snapshot ? 'No stock exposure for these filters.' : 'Sector exposure unavailable.'}</p>{/if}
+    </div>
+    <div class="summary-stack">
+      <details class="card compact-card lavender" name="holdings-summaries" open>
+        <summary>Asset allocation</summary>
+        <div class="compact-content">
+          <p>Share of filtered holdings</p>
+          {#if view.total}
+            <dl class="allocation">
+              {#each view.allocation.filter(([, value]) => value > 0) as [name, value] (name)}
+                <div><dt>{name}</dt><dd>{percent.format(value / view.total)}</dd></div>
+              {/each}
+            </dl>
+          {:else}<p class="status-empty">{snapshot ? 'No holdings match these filters or have a usable value.' : 'Allocation unavailable.'}</p>{/if}
+        </div>
+      </details>
+      <details class="card compact-card peach" name="holdings-summaries">
+        <summary>Concentration</summary>
+        <div class="compact-content">
+          <p>Share of filtered holdings</p>
+          {#if view.total}
+            {@const largestSector = view.sectors.find(([name]) => name !== 'Unclassified')}
+            <dl class="allocation">
+              <div><dt>Largest position</dt><dd>{percent.format(view.largest / view.total)}</dd></div>
+              <div><dt>Top five positions</dt><dd>{percent.format(view.topFive / view.total)}</dd></div>
+              <div><dt>Largest stock sector</dt><dd>{largestSector ? percent.format(largestSector[1] / view.stockTotal) + ' of stocks' : '—'}</dd></div>
+            </dl>
+            <p class="card-note">Funds count as single positions in the first two measures.</p>
+          {:else}<p class="status-empty">{snapshot ? 'No holdings match these filters or have a usable value.' : 'Concentration unavailable.'}</p>{/if}
+        </div>
+      </details>
+    </div>
+  </div>
+</section>
+
+<dialog class="dialog" bind:this={dialog} aria-labelledby="holdings-filter-title">
+  <header><h2 id="holdings-filter-title">Filter holdings</h2></header>
+  <form onsubmit={event => { event.preventDefault(); filters = draft; dialog.close() }}>
+    <div class="filter-fields">
+      <label>Snapshot <select bind:value={draft.date}>{#if snapshot}<option value={snapshot.date}>{marketDate(snapshot.date)}</option>{/if}</select></label>
+      <fieldset><legend>Asset types</legend><div>
+        {#each assetKeys as asset}<label><input type="checkbox" value={asset} bind:group={draft.assets} /> {assets[asset]}</label>{/each}
+      </div></fieldset>
+      <fieldset><legend>Holding horizon</legend><div>
+        {#each Object.entries(horizons) as [value, label]}<label><input type="radio" {value} bind:group={draft.horizon} /> {label}</label>{/each}
+      </div></fieldset>
+    </div>
+    <div class="filter-footer">
+      <button class="action" type="button" onclick={() => { draft = initialFilters(snapshot?.date) }}>Reset</button>
+      <button class="action" type="button" onclick={() => dialog.close()}>Cancel</button>
+      <button class="action primary" type="submit">Apply filters</button>
+    </div>
+  </form>
+</dialog>

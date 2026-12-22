@@ -1,5 +1,15 @@
 import { mount } from 'svelte'
 import App from './App.svelte'
 import './app.css'
+import './design/components.css'
+import './design/shell.css'
+import './design/dashboard.css'
+import './design/backtests-prototype.css'
+import './design/backtest-stats.css'
+import './design/backtest-trades-prototype.css'
+import './design/strategy-prototype.css'
+import './design/deploy-design.css'
+import './design/trend-buddy-theme.css'
+import './design/compatibility.css'
 
 mount(App, { target: document.getElementById('app')! })

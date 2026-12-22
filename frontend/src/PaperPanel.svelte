@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte'
+  import PaperOrderbook from './PaperOrderbook.svelte'
   import { isActive, needsFeedReview, type FeedStatus, type PlaybackStatus, type RunStatus } from './paper-runs'
 
   type CloseAction = 'softClose' | 'squareOff'
@@ -83,12 +84,28 @@
   let { onSignedOut }: { onSignedOut: () => void } = $props()
   let overview = $state.raw<Overview>()
   let historicalRun = $state.raw<Run>()
-  let location = $state(window.location.pathname.replace(/\/$/, ''))
+  let location = $state(window.location.pathname.replace(/\/$/, '').replace(/^\/paper(?=\/|$)/, '/deploy'))
+  const query = new URLSearchParams(window.location.search)
+  const live = query.get('mode') === 'live'
+  let view = $state(query.get('view') ?? (window.location.hash.startsWith('#paper-order-') ? 'orders' : 'overview'))
+  const runFilters = ['Needs attention', 'Active', 'Retained shares', 'Completed', 'All deployments'] as const
+  type RunFilter = (typeof runFilters)[number]
+  let runFilter = $state<RunFilter>()
+  let appliedFilter = $derived(runFilter ?? (runs.some(needsAttention) ? 'Needs attention' : 'Active'))
+  let visibleRuns = $derived(runs.filter(run => matches(run, appliedFilter)))
+  let otherRetained = $derived(retainedRuns.filter(run => !visibleRuns.includes(run)))
+  function matches(run: Run, filter: RunFilter) {
+    if (filter === 'Needs attention') return needsAttention(run)
+    if (filter === 'Active') return isActive(run)
+    if (filter === 'Retained shares') return retainedRuns.includes(run)
+    if (filter === 'Completed') return completedRuns.includes(run)
+    return true
+  }
   let pauseDialog = $state<HTMLDialogElement>()
-  let selectedId = $derived(Number(/^\/paper\/runs\/(\d+)(?:\/close)?$/.exec(location)?.[1]))
-  let startPage = $derived(location === '/paper/start')
+  let selectedId = $derived(Number(/^\/deploy\/runs\/(\d+)(?:\/close)?$/.exec(location)?.[1]))
+  let startPage = $derived(location === '/deploy/start')
   let closePage = $derived(location.endsWith('/close'))
-  let accountPage = $derived(location === '/paper')
+  let accountPage = $derived(location === '/deploy')
   let heading = $state<HTMLHeadingElement>()
   let busy = $state('')
   let refreshing = $state(false)
@@ -266,14 +283,15 @@
   }
 
   function runPath(run: Run) {
-    return `/paper/runs/${run.id}`
+    return `/deploy/runs/${run.id}`
   }
 
   async function navigate(path: string, push = true) {
-    const pathname = path.replace(/\/$/, '')
+    const pathname = path.replace(/\/$/, '').replace(/^\/paper(?=\/|$)/, '/deploy')
     if (pathname === location) return
     if (push) window.history.pushState(null, '', pathname)
     location = pathname
+    view = 'overview'
     closeReview = undefined
     actionError = ''
     feedback = ''
@@ -381,17 +399,26 @@
   })
 </script>
 
-{#snippet runRow(run: Run)}
-  {@const orders = pendingOrders(run)}
-  <li class="row">
-    <div>
-      <h3>{strategies[run.strategy] ?? run.strategy} <span class="muted">#{run.id}</span></h3>
-      <p class="muted">{run.instrument} · {cash(run.allocationPaise)} allocated · {orders.length} open orders · {cash(run.blockedPaise)} reserved</p>
-      {#if run.positionShares}<p class="muted">{run.positionShares} shares {run.status === 'softClosed' ? 'retained' : 'held'}</p>{/if}
-      <a href={runPath(run)} onclick={follow} aria-label={`Open paper run ${run.id}`}>Open run</a>
+{#snippet runTable(title: string, items: Run[])}
+  {#if items.length}
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex (The table horizontally scrolls at narrow widths.) -->
+    <div class="table-frame" role="region" aria-label={title} tabindex="0">
+      <table>
+        <thead><tr><th scope="col">Strategy</th><th scope="col">Status</th><th scope="col">Instrument</th><th scope="col">Deployed (IST)</th><th scope="col">Tag</th><th scope="col">Activity</th></tr></thead>
+        <tbody>
+          {#each items as run (run.id)}
+            <tr>
+              <th scope="row"><a href={runPath(run)} onclick={follow}><span class="run-name">{strategies[run.strategy] ?? run.strategy}</span><small>Run #{run.id}</small></a></th>
+              <td><span class="pill" class:amber={needsAttention(run)} class:green={run.status === 'running'}>{runStatus(run)}</span></td>
+              <td>{run.instrument}</td><td>—</td><td>—</td>
+              <td>{run.positionShares} shares {run.status === 'softClosed' ? 'retained' : 'held'} · {pendingOrders(run).length} open orders
+                <small>{cash(run.allocationPaise)} allocated · {cash(run.blockedPaise)} reserved</small></td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
     </div>
-    <span class="status" class:warning={needsAttention(run)} class:positive={run.status === 'running'}>{runStatus(run)}</span>
-  </li>
+  {:else}<p class="card empty-orders">No deployments in this view.</p>{/if}
 {/snippet}
 
 {#snippet metric(label: string, value: string | number)}
@@ -411,9 +438,14 @@
   {/if}
 {/snippet}
 
+<div class="deploy-preview" data-mode={live ? 'live' : 'paper'}>
 {#if accountPage}
-  <header class="page-heading">
-    <div><h1 tabindex="-1" bind:this={heading}>Paper account</h1><p class="muted">Simulated account · NSE cash equities</p></div>
+  <header class="deploy-heading">
+    <div><h1 tabindex="-1" bind:this={heading}>Deploy</h1><p class="muted">{live ? 'Live market · NSE cash equities' : 'Paper trading · NSE cash equities'}</p></div>
+    <nav class="deploy-mode" aria-label="Trading environment">
+      <a class="action" class:current={!live} href="/deploy" aria-current={!live ? 'page' : undefined}>Paper</a>
+      <a class="action" class:current={live} href="/deploy?mode=live" aria-current={live ? 'page' : undefined}>Live market</a>
+    </nav>
   </header>
 {:else if startPage}
   <header class="page-heading"><h1 tabindex="-1" bind:this={heading}>Paper start review</h1></header>
@@ -425,7 +457,7 @@
   {@const run = selected}
   <header class="page-heading">
     <div>
-      <a href="/paper" onclick={follow}>Paper account</a>
+      <a href="/deploy" onclick={follow}>Paper account</a>
       <h1 tabindex="-1" bind:this={heading}>{strategies[run.strategy] ?? run.strategy}</h1>
       <p class="muted">Paper run #{run.id} · {run.instrument}</p>
     </div>
@@ -445,6 +477,14 @@
   </header>
 {/if}
 
+{#if accountPage || selected && !closePage}
+  <div class="deploy-tabs" role="group" aria-label={accountPage ? 'Deploy views' : 'Deployment detail views'}>
+    <button type="button" aria-pressed={view === 'overview'} onclick={() => { view = 'overview' }}>{accountPage ? 'Deployed strategies' : 'Overview'}</button>
+    {#if !accountPage}<button type="button" aria-pressed={view === 'stats'} onclick={() => { view = 'stats' }}>Stats</button>{/if}
+    <button type="button" aria-pressed={view === 'orders'} onclick={() => { view = 'orders' }}>Orderbook</button>
+  </div>
+{/if}
+
 {#if refreshError || actionError || busy || feedback}
   <div class="paper-feedback">
     {#if refreshError}
@@ -456,7 +496,11 @@
   </div>
 {/if}
 
-{#if !overview}
+{#if accountPage && live}
+  <section class="card"><h2>{view === 'orders' ? 'Orderbook' : 'Live deployments'}</h2>
+    <p>{view === 'orders' ? 'No Trend Buddy live orders are available.' : 'Live deployments are unavailable on this deployment.'} Paper runs do not place live orders.</p>
+  </section>
+{:else if !overview}
   {#if !refreshError}<p role="status" class="muted">Loading paper account…</p>{/if}
 {:else if startPage}
   <form class="panel start-review" onsubmit={start}>
@@ -504,7 +548,7 @@
         <p class="muted">Paper orders use simulated money. The run keeps these starting parameters.</p>
       {/if}
       <div class="actions">
-        <a href="/paper" onclick={follow}>Back to Paper</a>
+        <a href="/deploy" onclick={follow}>Back to Deploy</a>
         {#if activeStrategy}
           <a class="button" href={runPath(activeStrategy)} onclick={follow}>Open existing run</a>
         {:else}
@@ -606,6 +650,29 @@
         </footer>
       </div>
     {/if}
+  {:else if view === 'orders'}
+    <PaperOrderbook runs={[run]} />
+  {:else if view === 'stats'}
+    {@const totalPnl = run.realizedPnlPaise + run.unrealizedPnlPaise}
+    <div id="deployment-stats">
+      <h2>Paper run stats</h2>
+      <dl class="stats-kpis">
+        {@render metric('Total P&L before fees', cash(totalPnl))}
+        {@render metric('Total return before fees', 'Unavailable')}
+        {@render metric('Max drawdown', 'Unavailable')}
+        {@render metric('Realized P&L before fees', cash(run.realizedPnlPaise))}
+        {@render metric('Filled orders', run.orders.filter(order => order.status === 'filled').length)}
+      </dl>
+      <p class="card">Equity history is unavailable for this paper run.</p>
+      <section class="card stats-card"><h2>Run metrics</h2><dl class="deploy-facts">
+        {@render metric('Current allocation', cash(run.allocationPaise))}
+        {@render metric('Unrealized P&L before fees', cash(run.unrealizedPnlPaise))}
+        {@render metric('Orders placed', run.orders.length)}
+        {@render metric('Open orders', pendingOrders(run).length)}
+        {@render metric('Canceled orders', run.orders.filter(order => order.status === 'canceled').length)}
+        {@render metric('Filled turnover before fees', cash(fills.reduce((total, { fill }) => total + fill.pricePaise * fill.shares, 0)))}
+      </dl></section>
+    </div>
   {:else}
     <div class="run-layout">
       <section class="panel run-status body" aria-label="Run status">
@@ -719,7 +786,9 @@
   <p role="status" class="muted">Loading paper run…</p>
 {:else if !accountPage}
   <header class="page-heading"><h1 tabindex="-1" bind:this={heading}>Paper page unavailable</h1></header>
-  <p>{selectedId ? `Run #${selectedId} could not be found.` : 'This page could not be found.'} <a href="/paper" onclick={follow}>Back to Paper</a></p>
+  <p>{selectedId ? `Run #${selectedId} could not be found.` : 'This page could not be found.'} <a href="/deploy" onclick={follow}>Back to Deploy</a></p>
+{:else if view === 'orders'}
+  <PaperOrderbook {runs} />
 {:else}
   <div class="paper-layout">
     <section class="panel full">
@@ -740,41 +809,37 @@
             <button type="button" class="secondary" disabled={!!busy} onclick={startPlayback}>{overview.playback.status === 'ready' ? 'Start playback' : 'Restart playback'}</button>
           {/if}
           <button class="secondary" type="button" disabled={!!busy || refreshing} onclick={refresh}>Refresh account</button>
-          <a class="button" href="/paper/start" onclick={follow}>Review paper start</a>
+          <a class="button" href="/deploy/start" onclick={follow}>Review paper start</a>
         </div>
       </div>
     </section>
-    <section class="panel full">
-      <header class="panel-heading"><h2>Shared paper account</h2><span class="muted">Latest run valuation · {time(latestValuation)}</span></header>
-      <dl class="body balances account-balances">
-        {@render metric('Settled cash', cash(overview.account.cashPaise))}
-        {@render metric('Reserved for open buys', cash(overview.account.blockedPaise))}
-        {@render metric('Available to trade', cash(overview.account.availablePaise))}
-      </dl>
-    </section>
-    <section class="panel" id="active-runs">
-      <header class="panel-heading">
-        <h2>Active runs</h2>
-        {#if running}<button class="secondary" type="button" disabled={!!busy} onclick={() => {
+    <section class="card full" id="paper-account">
+      <div class="paper-account-heading">
+        <div><h2>Paper account</h2><p>Latest run valuation · {time(latestValuation)}</p></div>
+        <button class="action" type="button" disabled={!!busy || !running} onclick={() => {
           if (!pauseDialog) return
           pauseDialog.returnValue = 'cancel'
           pauseDialog.showModal()
-        }}>Pause all</button>{/if}
-      </header>
-      {#if activeRuns.length}
-        <ul class="rows">{#each activeRuns as run (run.id)}{@render runRow(run)}{/each}</ul>
-      {:else}<p class="body muted">No active paper runs.</p>{/if}
+        }}>Pause all</button>
+      </div>
+      <dl class="deploy-facts">
+        {@render metric('Cash', cash(overview.account.cashPaise))}
+        {@render metric('Blocked cash', cash(overview.account.blockedPaise))}
+        {@render metric('Available cash', cash(overview.account.availablePaise))}
+      </dl>
     </section>
-    <section class="panel">
-      <header class="panel-heading"><h2>Retained positions</h2></header>
-      {#if retainedRuns.length}
-        <ul class="rows">{#each retainedRuns as run (run.id)}{@render runRow(run)}{/each}</ul>
-      {:else}<p class="body muted">No retained positions.</p>{/if}
-    </section>
-    {#if completedRuns.length}
-      <section class="panel full">
-        <header class="panel-heading"><h2>Completed runs</h2></header>
-        <ul class="rows">{#each completedRuns as run (run.id)}{@render runRow(run)}{/each}</ul>
+    <div class="run-summary full" aria-label="Paper run counts">
+      {#each runFilters as filter (filter)}
+        <button class="metric" type="button" aria-pressed={appliedFilter === filter} onclick={() => { runFilter = filter }}>
+          <span>{filter}</span><strong>{runs.filter(run => matches(run, filter)).length}</strong>
+        </button>
+      {/each}
+    </div>
+    <div class="full">{@render runTable(appliedFilter, visibleRuns)}</div>
+    {#if otherRetained.length}
+      <section class="full" aria-label="Retained positions">
+        <h2>Retained positions</h2>
+        {@render runTable('Retained positions', otherRetained)}
       </section>
     {/if}
   </div>
@@ -788,6 +853,8 @@
     </form>
   </dialog>
 {/if}
+
+</div>
 
 <style>
   .page-heading, .actions, .paper-feedback, .row, .review-actions {
@@ -828,8 +895,6 @@
 
   .balances { display: grid; gap: 8px 12px; }
   .balances dd { font-size: 16px; }
-  .account-balances { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .account-balances dd { font-size: 18px; }
   .run-balances { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .run-status > p { margin-block-start: 4px; }
 
@@ -883,7 +948,4 @@
     .start-allocation, .close-group + .close-group + .close-group { border-inline-start: 0; border-top: 1px solid var(--grid); }
   }
 
-  @media (max-width: 420px) {
-    .account-balances { grid-template-columns: minmax(0, 1fr); }
-  }
 </style>

@@ -52,6 +52,15 @@ fn app(pool: PgPool, auth: auth::Auth) -> Router {
         .merge(auth.routes())
         .route_service("/strategies", ServeFile::new("public/index.html"))
         .route_service("/strategies/{slug}", ServeFile::new("public/index.html"))
+        .route_service("/portfolio", ServeFile::new("public/index.html"))
+        .route_service("/backtests/stats", ServeFile::new("public/index.html"))
+        .route_service("/deploy", ServeFile::new("public/index.html"))
+        .route_service("/deploy/start", ServeFile::new("public/index.html"))
+        .route_service("/deploy/runs/{id}", ServeFile::new("public/index.html"))
+        .route_service(
+            "/deploy/runs/{id}/close",
+            ServeFile::new("public/index.html"),
+        )
         .route_service("/backtests", ServeFile::new("public/index.html"))
         .route_service("/backtests/setup", ServeFile::new("public/index.html"))
         .route_service("/market-data", ServeFile::new("public/index.html"))

@@ -1,0 +1,31 @@
+/* Legacy paper controls and import forms use these aliases. */
+:root {
+  --page: var(--canvas);
+  --panel: var(--surface);
+  --shelf: var(--canvas);
+  --quiet: var(--muted);
+  --line: var(--border);
+  --grid: var(--border);
+  --active: var(--lavender);
+  --up: var(--green-text);
+  --down: var(--alert-text);
+  --warning: var(--alert-text);
+}
+:root[data-theme="dark"] :is(input, select, textarea) {
+  color-scheme: dark;
+  color: var(--ink);
+  background-color: var(--raised);
+}
+:root[data-theme="dark"] .rail :is(.brand, .nav-link) { color: var(--ink); }
+:root[data-theme="dark"] .secondary { background: var(--raised); }
+button:disabled { cursor: not-allowed; }
+.deploy-tabs button[aria-pressed="true"] { color: var(--accent); border-bottom-color: var(--accent); }
+.deploy-preview > :is(.page-heading, .paper-feedback, .order-layout, .run-layout, .paper-layout) { margin-block: 0 14px; }
+.workspace-content > :is(.holdings-summary, .insights) { margin-bottom: 0; }
+.strategy-preview { padding-inline: 0; }
+.workspace-content .stats { width: 100%; margin-inline: auto; }
+:root[data-theme="dark"] .topbar,
+:root[data-theme="dark"] .top-dropdown { color: var(--ink); }
+@media (max-width: 720px) {
+  .deploy-preview .run-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
