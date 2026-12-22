@@ -1,5 +1,7 @@
 # Private production host
 
+Starting with a fresh Ubuntu server? Follow the [VPS deployment guide](VPS-DEPLOYMENT.md) first.
+
 Run one app replica and TimescaleDB on the same always-on host. Axum starts the paper worker in the app process and launches replay workers as child processes. Use the standalone [production Compose file](../compose.production.yaml) for this deployment. [Hosting decision](adr/0006-single-host-production-with-off-host-backups.md)
 
 The app registers the deployed replay executable in PostgreSQL at startup. Keep the worker artifacts with database backups so unfinished replays can resume across compatible deployments. The app can run the installed binary for its current build. To resume an older build, it verifies the retained bytes and launches them from a private executable directory under the system temporary directory. The restore check should cover an unfinished run created before a deployment change. Database write access belongs to the trusted deployment boundary because retained artifacts are executable.

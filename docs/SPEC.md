@@ -20,6 +20,10 @@ The final release includes private historical backtesting, interactive Replay, l
 
 Open Dashboard to review the latest holding account totals, explore holdings by portfolio snapshot, and inspect deployed paper strategies and their orders. The dashboard also surfaces paper runs and orders that need attention and keeps recent backtests accessible. The [Dashboard frontend specification](DASHBOARD-SPEC.md) defines the approved layout, calculations, controls, and states.
 
+### Broker connection and market data
+
+The first real broker connection is Zerodha. The trader can connect it for holdings, market data, and order integration, and can select a different market data source without changing the connected broker. A broker connection does not turn a paper run into a live run. The app tracks only real orders it placed; orders placed manually at the broker or by another app do not appear in Trend Buddy's order book, counts, or run statistics. The initial order integration is read-only. Until Trend Buddy can place real orders, its live order book can be empty even when the broker account has activity. The scope of future real-money order actions remains open.
+
 ### Insights
 
 Open **Insights** from the workspace navigation to see a heatmap for a fixed set of NSE sector indices. Select **Day**, **Week**, or **Month** to compare rolling returns over 1, 5, or 21 trading sessions. Tiles show the sector name and signed percentage change. Tile area reflects the magnitude of the move, and color shows its direction. Show the market data timestamp and distinguish missing coverage from a flat return.
@@ -67,6 +71,10 @@ For interaction references, see [Screener.in's saved queries](https://www.screen
 ### Backtesting
 
 Backtesting and Replay are separate features. Backtesting runs a configured strategy simulation over a historical range to completion without requiring the trader to step through market time. Open **Backtests** to see running and previously run backtests. Open a completed run to see its saved statistics and benchmark comparison without entering Replay.
+
+Backtests have their own API, run lifecycle, and saved results. They process their inputs in batches on the server, without calling Replay endpoints, creating a Replay run, updating a Replay cursor, or waiting for an active Replay to finish. Judge backtest performance by start-to-result time on representative historical workloads, not by parity with Replay.
+
+The strategy library targets ten different kinds of strategies. Eligible execution modes depend on the version and its required inputs; not every strategy needs to support Replay or Backtesting. For example, a strategy that requires live news can run on incoming events without a Replay implementation. It is not eligible for historical backtesting unless its required inputs are available as of the historical decision times.
 
 ### Strategy inputs and accounts
 
@@ -140,6 +148,8 @@ Upstox lists private paper trading by an account holder as a permitted use of it
 
 Paper market orders are immediate-or-cancel against the fresh observed bid or offer. Use at most its remaining displayed quantity. Cancel any unmatched shares and release their reservations on confirmation. Keep the quote and matching outcome in the run record.
 
+When starting a paper run, explicitly select **Zerodha**, **Groww**, or **None**. **None** is the charge-free simulation option, not a default for a missing or unsupported tariff. The tariff is a simulation input, separate from the actual broker connection and the selected market data source. Pin the selected tariff version to the run. Apply its charges to cash and buying power and show net results; a costed run must not silently fall back to a gross-fill ledger.
+
 A new paper run starts with no shares, orders, or trades, and zero P&L, even if it uses the same strategy version. It uses the strategy's remaining buying power in the shared account. Starting it adds no cash. Only one run per strategy can be active at a time. Different strategies can run at the same time, and runs continue on the server after the browser closes.
 
 If run 1 kept 20 shares after a soft close and run 2 buys 5, the strategy holds 25 shares in total. Run 2 can sell at most 5. To sell the other 20, square off run 1.
@@ -206,4 +216,4 @@ When a trader expects a trade, they can open the strategy decision from the run'
 
 ## Outside the product scope
 
-Portfolio risk analysis beyond the dashboard's holdings breakdown, watchlists, broker account views, real-money execution, MCP, derivatives, news and external-event strategies, browser-based or AI strategy authoring, and external alert channels are outside the confirmed end-product scope.
+Portfolio risk analysis beyond the dashboard's holdings breakdown, watchlists, MCP, derivatives, and external alert channels are outside the confirmed end-product scope. Broker integration does not settle real-money execution scope. Live-news strategies do not imply historical news replay or backtesting support. In-app strategy authoring remains limited to the [repository-backed generation workflow](#generate-a-strategy).

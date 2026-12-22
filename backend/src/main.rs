@@ -13,6 +13,7 @@ use tokio::net::TcpListener;
 use tower_http::services::{ServeDir, ServeFile};
 
 mod auth;
+mod broker;
 mod compiled_replay;
 mod market_data;
 mod paper_matcher;
@@ -40,6 +41,7 @@ fn app(pool: PgPool, auth: auth::Auth) -> Router {
         .merge(replay_runs::routes(pool.clone()))
         .merge(replay_presets::routes(pool.clone()))
         .merge(paper_runs::routes(pool.clone()))
+        .merge(broker::routes())
         .merge(strategies::routes())
         .layer(from_fn_with_state(auth.clone(), auth::require_session));
 
@@ -86,6 +88,7 @@ async fn main() -> Result<()> {
         .context("PORT must be a valid port number")?;
     let bind_host = env::var("BIND_HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let auth = auth::Auth::from_env()?;
+    let broker = broker::Zerodha::from_env()?;
     let pool = PgPoolOptions::new()
         .acquire_timeout(Duration::from_secs(5))
         .connect(&database_url)
@@ -101,7 +104,11 @@ async fn main() -> Result<()> {
     let listener = TcpListener::bind((bind_host.as_str(), port))
         .await
         .context("Could not bind the HTTP listener")?;
-    axum::serve(listener, app(pool, auth).layer(Extension(compiled_build))).await?;
+    let mut router = app(pool, auth).layer(Extension(compiled_build));
+    if let Some(broker) = broker {
+        router = router.layer(Extension(broker));
+    }
+    axum::serve(listener, router).await?;
     Ok(())
 }
 

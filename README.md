@@ -7,7 +7,8 @@
 - [Design](docs/DESIGN.md) for approved screens and interface rules.
 - [Technical specification](docs/TECHNICAL-SPEC.md) for what runs today and what to build next.
 - [Architecture decisions](docs/adr/) and [research](docs/research/) for the reasoning behind the specs.
-- [Production runbook](docs/PRODUCTION.md) for the private host, health monitoring, and recovery.
+- [Deploy to an Ubuntu VPS](docs/VPS-DEPLOYMENT.md) for first-time setup, including Oracle Cloud networking.
+- [Production runbook](docs/PRODUCTION.md) for health monitoring, backups, and recovery.
 
 ## Product architecture
 
@@ -23,7 +24,7 @@ Start the app and PostgreSQL 17 with TimescaleDB Community Edition from the repo
 docker compose up -d --build
 ```
 
-The local app opens on [Dashboard](http://127.0.0.1:8080/) with workspace status and recent backtests. Open [Market Data](http://127.0.0.1:8080/market-data) to inspect a snapshot or [import candles](#upload-a-candle-snapshot).
+The local app opens on [Dashboard](http://127.0.0.1:8080/) with workspace status and recent backtests. Use **Backtests → New backtest** to [import candles](#upload-a-candle-snapshot) and check coverage.
 
 ### GitHub sign-in
 
@@ -40,15 +41,15 @@ With all four settings absent, local Compose opens the workspace directly on the
 
 ### Upload a candle snapshot
 
-1. Prepare a JSON file with one-minute candles you are authorized to use from a completed regular NSE cash-equity session. Open **Market Data**, then expand **JSON format** under **Import candles** for the file structure.
+1. Prepare a JSON file with one-minute candles you are authorized to use from a completed regular NSE cash-equity session. In **Backtest setup**, expand **JSON format** under **Import candles** for the file structure.
 2. For a symbol absent from the catalog, include an `instrument` object with `tickSize` (a positive plain decimal price increment, with up to six decimal places) and `lotSize` (a positive integer share count). Use values from your instrument data. The import registers the symbol as an NSE equity denominated in INR. For an existing symbol, you can omit `instrument` and the app retains its catalog values.
-3. Set the adjustment policy to `raw` or `unknown`. Use UTC epoch seconds for minute starts and decimal numbers or strings for prices. Choose the file and select **Import and open**. The app checks weekday and market hours, then opens the snapshot with its provenance and missing candles across the declared session. Regular-session status comes from the upload declaration.
+3. Set the adjustment policy to `raw` or `unknown`. Use UTC epoch seconds for minute starts and decimal numbers or strings for prices. Choose the file and select **Import snapshot**. The app checks weekday and market hours, then refreshes the symbol catalog. Add the imported revision to check coverage. Regular-session status comes from the upload declaration.
 
-An identical import opens the existing revision. A corrected upload is stored as a distinct revision. The page URL retains the selected hash so it can be reopened.
+An identical import reuses the existing revision. A corrected upload is stored as a distinct revision.
 
 ### Run a historical backtest
 
-In **Backtests → New backtest**, add symbols from the candle catalog and set one date range for the stock pool. You can also open a regular session in **Market Data** and choose **Use for backtest**.
+In **Backtests → New backtest**, add symbols from the candle catalog and set one date range for the stock pool.
 
 Choose lookbacks or save a named preset, then step through committed candles or finish the replay. For several sessions, [import a single range revision per equity](backend/README.md#import-multiple-sessions) and choose the start and end sessions in setup. Additional stocks must cover the same selected sessions and share one replay account.
 

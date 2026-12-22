@@ -32,6 +32,12 @@ Strategies and Backtest setup render configuration from the backend's [version-s
 1. Route the existing compiled SMA strategy through the generic library, Backtest setup, and a saved result. Verify that existing presets still work and symbol baskets resolve to a fixed draft. When candle import moves into setup, verify that importing preserves the draft.
 2. Run a second compiled strategy with different parameter fields, such as Bollinger mean reversion, through the same API and frontend without adding strategy-specific form code. This is the acceptance check for the generic path. The rotation and pairs examples in the prototype are not runnable strategies in this rollout.
 
+### Backtests and Replay
+
+Add more strategy implementations before choosing the first standalone Backtest API slice. Use those strategies' actual input and execution needs to define the launch contract; do not take the SMA request shape as the generic contract.
+
+The existing replay endpoints and saved records remain available. Implement Backtests behind their own command and result APIs, with a run lifecycle independent of Replay. Do not drive Replay's advance or finish actions to produce a backtest result. Measure backtest start-to-result time using representative workloads with a known strategy, symbol pool, date range, and candle count. Sharing candle storage or stateless calculations does not make Replay a prerequisite.
+
 ### Generated strategy authoring
 
 Keep a version-controlled Markdown authoring guide under the backend. It explains the NautilusTrader strategy contract, Rust source placement, versioned inputs and parameters, compiled build registration, and required replay fixtures. The generator uses this guide for authoring; the typed strategy definitions and verified worker artifacts remain the source of truth for runtime availability. Editing Markdown does not register a strategy.
@@ -129,6 +135,16 @@ Version the charge schedule, daily rounding, and NSE settlement calendar. Pin th
 ## Paper operation
 
 Select a feed that satisfies the [paper operation requirements](SPEC.md#paper-operation) and choose the first supported NSE instrument. The paper worker design and recovery contracts remain open, including order arrival time, outstanding orders after a restart, and recovered fills. Design for quote and quantity freshness. Database health and feed readiness are separate signals.
+
+Paper launch requires an explicit Zerodha, Groww, or None tariff. Persist the applied tariff version with the run and account for charges in reservations, fills, and net P&L. The recorded-feed gross-fill ledger is not a costed paper implementation.
+
+Zerodha is the first broker connection. Market data provider selection remains independent; connecting Zerodha does not select a paper feed. Scope broker order reads to persisted orders that Trend Buddy submitted, identified by broker connection and broker order ID. Never infer order ownership from symbol, side, quantity, or time alone. Broker holdings are a separate read and may include positions from outside Trend Buddy.
+
+### Zerodha connection and holdings
+
+Set both `ZERODHA_API_KEY` and `ZERODHA_API_SECRET` on the backend and register the origin followed by `/api/broker/zerodha/callback` as the Kite Connect redirect URL. Leave both unset to disable the integration. Do not log callback query strings; they carry a short-lived Kite request token. The access token stays in server memory: reconnect after an app restart or broker session expiry.
+
+The private API exposes `GET /api/broker/zerodha` for connection status, `POST /api/broker/zerodha/connect` to return the Kite login URL, and `DELETE /api/broker/zerodha` to revoke the session. Navigate to the returned URL from the signed-in workspace. `GET /api/broker/zerodha/holdings` returns the broker's current demat holdings and the fetch time, not a valuation timestamp or historical portfolio snapshot. The first slice does not place orders, pull market data, or synthesize missing classifications and fund weights.
 
 ## Shared contracts
 

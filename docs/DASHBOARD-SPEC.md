@@ -61,4 +61,4 @@ Default the order date range to the latest paper session with orders. The date f
 
 ## Data dependency
 
-Production needs a holding account snapshot source with dated holding amounts, asset types, horizon tags, stock classifications, and available fund constituent weights. The preview's fixtures establish the expected behavior. The provider and API contract for holdings remain open. Paper runs, orders, and backtests use their existing application records.
+Production needs a holding account snapshot source with dated holding amounts, asset types, horizon tags, stock classifications, and available fund constituent weights. Zerodha is the first connected broker for holdings; the connection does not require the app to use Zerodha for market data. The sources of historical snapshots, classifications, and constituent weights remain open. Paper runs, orders, and backtests use their own application records, not the connected broker's order history.

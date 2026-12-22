@@ -62,6 +62,12 @@ pub(crate) struct SessionLease {
 }
 
 impl SessionLease {
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        self.active.same_channel(&other.active)
+            && self.expires_at > Instant::now()
+            && self.active.has_changed().is_ok()
+    }
+
     pub(crate) async fn invalidated(mut self) {
         tokio::select! {
             _ = tokio::time::sleep_until(self.expires_at.into()) => {}
@@ -276,7 +282,7 @@ impl Github {
     }
 }
 
-fn setting(name: &str) -> Result<Option<String>> {
+pub(crate) fn setting(name: &str) -> Result<Option<String>> {
     match env::var(name) {
         Ok(value) if value.is_empty() => Ok(None),
         Ok(value) => Ok(Some(value)),
@@ -351,7 +357,7 @@ fn permits_local_request(request: &Request) -> bool {
         && url.port_or_known_default() == Some(authority.port_u16().unwrap_or(default_port))
 }
 
-fn random_secret() -> Result<String> {
+pub(crate) fn random_secret() -> Result<String> {
     let mut bytes = [0; 32];
     getrandom::fill(&mut bytes)
         .map_err(|_| anyhow::anyhow!("Could not generate a random secret"))?;
@@ -368,7 +374,7 @@ fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .find_map(|(key, value)| (key == name).then_some(value))
 }
 
-fn private(mut response: Response) -> Response {
+pub(crate) fn private(mut response: Response) -> Response {
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
