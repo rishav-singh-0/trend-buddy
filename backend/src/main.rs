@@ -41,7 +41,7 @@ fn app(pool: PgPool, auth: auth::Auth) -> Router {
         .merge(replay_runs::routes(pool.clone()))
         .merge(replay_presets::routes(pool.clone()))
         .merge(paper_runs::routes(pool.clone()))
-        .merge(broker::routes())
+        .merge(broker::routes(pool.clone()))
         .merge(strategies::routes())
         .layer(from_fn_with_state(auth.clone(), auth::require_session));
 

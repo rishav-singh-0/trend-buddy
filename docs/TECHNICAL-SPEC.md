@@ -144,7 +144,9 @@ Zerodha is the first broker connection. Market data provider selection remains i
 
 Set both `ZERODHA_API_KEY` and `ZERODHA_API_SECRET` on the backend and register the origin followed by `/api/broker/zerodha/callback` as the Kite Connect redirect URL. Leave both unset to disable the integration. Do not log callback query strings; they carry a short-lived Kite request token. The access token stays in server memory: reconnect after an app restart or broker session expiry.
 
-The private API exposes `GET /api/broker/zerodha` for connection status, `POST /api/broker/zerodha/connect` to return the Kite login URL, and `DELETE /api/broker/zerodha` to revoke the session. Navigate to the returned URL from the signed-in workspace. `GET /api/broker/zerodha/holdings` returns the broker's current demat holdings and the fetch time, not a valuation timestamp or historical portfolio snapshot. The first slice does not place orders, pull market data, or synthesize missing classifications and fund weights.
+The private API exposes `GET /api/broker/zerodha` for connection status, `POST /api/broker/zerodha/connect` to return the Kite login URL, and `DELETE /api/broker/zerodha` to revoke the session. Navigate to the returned URL from the signed-in workspace.
+
+`GET /api/broker/zerodha/holdings` persists the latest successful demat holdings fetch in the database, keyed by broker and broker account. The response includes the broker, fetch time (not a valuation timestamp), and whether the response uses saved data. An empty successful fetch replaces the previous holdings; a failed fetch does not. During a refresh failure, use only the connected account's saved holdings. With no session, return the most recently synced holdings for the broker, if any. Disconnect, session expiry, and restart do not delete saved holdings or imply that they are live. Do not persist broker tokens with holdings. This does not add historical snapshots, funds balances, open positions, broker orders, market data, classifications, or fund weights.
 
 ## Shared contracts
 

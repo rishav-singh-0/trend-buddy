@@ -6,7 +6,9 @@
 
   let { totals = false, onSignedOut }: { totals?: boolean; onSignedOut: () => void } = $props()
   type BrokerHoldings = {
+    broker: string
     fetchedAt: string
+    cached: boolean
     holdings: { symbol: string; quantity: number; t1Quantity: number; usedQuantity: number; averagePrice: number; lastPrice: number }[]
   }
   const assetKeys = Object.keys(assets) as Asset[]
@@ -14,8 +16,10 @@
   const signed = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0, signDisplay: 'exceptZero' })
   const percent = new Intl.NumberFormat('en-IN', { style: 'percent', maximumFractionDigits: 2 })
   const dateIST = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' })
+  const syncTime = new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' })
   const tones = ['large', 'mid', 'small', 'sector-4', 'sector-5', 'sector-6', 'sector-7'].map(name => `var(--chart-${name})`)
   let snapshot = $state.raw<PortfolioSnapshot>()
+  let source = $state.raw<Pick<BrokerHoldings, 'broker' | 'fetchedAt' | 'cached'>>()
   let pending = $state(true)
   let unavailable = $state('')
   let basis = $state<Basis>('current')
@@ -50,6 +54,7 @@
       const result: BrokerHoldings = await response.json()
       if (lifecycle.signal.aborted) return
       const date = dateIST.format(new Date(result.fetchedAt))
+      source = { broker: result.broker, fetchedAt: result.fetchedAt, cached: result.cached }
       snapshot = {
         date,
         holdings: result.holdings.flatMap(row => {
@@ -108,6 +113,11 @@
     {/if}
   </div>
   {#if snapshot}
+    {#if source}
+      <p class="filter-caption">
+        {source.broker} · Last synced <time datetime={source.fetchedAt}>{syncTime.format(new Date(source.fetchedAt))} IST</time>{source.cached ? ' · Saved snapshot' : ''}
+      </p>
+    {/if}
     <p class="filter-caption" role="status">{view.count} {view.count === 1 ? 'holding' : 'holdings'} · {horizons[filters.horizon]} · {filters.assets.length === assetKeys.length ? 'All asset types' : filters.assets.map(asset => assets[asset]).join(', ') || 'No asset types selected'}</p>
     <div class="basis-tools">
       <fieldset>
@@ -118,7 +128,7 @@
       <label class="look-through"><input type="checkbox" disabled={!view.hasFunds} bind:checked={lookThrough} /> <span>Include stocks from mutual funds</span></label>
       <span class="valuation-label">Breakdowns by {basis} value</span>
     </div>
-    <p class="filter-caption">Zerodha provides current securities holdings only. History, classifications and fund constituents are unavailable.</p>
+    <p class="filter-caption">Zerodha provides securities holdings only. History, classifications and fund constituents are unavailable.</p>
   {:else}
     <p class="status-empty" role="status">{pending ? 'Loading portfolio snapshot…' : unavailable}</p>
     {#if !pending}<button type="button" class="action" onclick={load}>Retry</button>{/if}

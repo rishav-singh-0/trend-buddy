@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Result, bail};
-use axum::extract::{Query, Request};
+use axum::extract::{Query, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{Next, from_fn};
 use axum::response::Redirect;
@@ -12,6 +12,7 @@ use chrono::{DateTime, Utc};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
+use sqlx::{PgPool, types::Json as DbJson};
 use tokio::sync::Mutex;
 
 use crate::auth::{SessionLease, private, random_secret, setting};
@@ -27,7 +28,7 @@ pub(crate) struct Zerodha {
 #[derive(Default)]
 struct Connection {
     pending: Option<Pending>,
-    token: Option<String>,
+    token: Option<Token>,
 }
 
 struct Pending {
@@ -55,19 +56,24 @@ struct KiteError {
 #[derive(Deserialize)]
 struct Token {
     access_token: String,
+    user_id: String,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all(serialize = "camelCase"))]
 struct Holding {
-    #[serde(rename(deserialize = "tradingsymbol"))]
+    #[serde(alias = "tradingsymbol")]
     symbol: String,
     exchange: String,
     isin: String,
     quantity: i64,
+    #[serde(alias = "t1Quantity")]
     t1_quantity: i64,
+    #[serde(alias = "usedQuantity")]
     used_quantity: i64,
+    #[serde(alias = "averagePrice")]
     average_price: f64,
+    #[serde(alias = "lastPrice")]
     last_price: f64,
 }
 
@@ -77,6 +83,7 @@ struct Holdings {
     broker: &'static str,
     currency: &'static str,
     fetched_at: DateTime<Utc>,
+    cached: bool,
     holdings: Vec<Holding>,
 }
 
@@ -119,7 +126,7 @@ impl Zerodha {
     }
 }
 
-pub(crate) fn routes() -> Router {
+pub(crate) fn routes(pool: PgPool) -> Router {
     Router::new()
         .route("/broker/zerodha", get(status).delete(disconnect))
         .route("/broker/zerodha/connect", axum::routing::post(connect))
@@ -128,6 +135,7 @@ pub(crate) fn routes() -> Router {
             get(callback).head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
         )
         .route("/broker/zerodha/holdings", get(holdings))
+        .with_state(pool)
         .layer(from_fn(|request: Request, next: Next| async move {
             private(next.run(request).await)
         }))
@@ -196,7 +204,7 @@ async fn callback(
     if !matches_lease(&pending, &lease) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    connection.token = Some(token.access_token);
+    connection.token = Some(token);
     Ok(Redirect::to("/"))
 }
 
@@ -221,14 +229,16 @@ async fn kite_data<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> Res
     Err(StatusCode::BAD_GATEWAY)
 }
 
-async fn read<T: DeserializeOwned>(broker: &Zerodha, path: &str) -> Result<T, StatusCode> {
-    let mut connection = broker.connection.lock().await;
-    let token = connection.token.as_deref().ok_or(StatusCode::CONFLICT)?;
-    let result = kite_data(
-        broker
-            .request(reqwest::Method::GET, path)
-            .header("Authorization", format!("token {}:{token}", broker.key)),
-    )
+async fn read<T: DeserializeOwned>(
+    broker: &Zerodha,
+    connection: &mut Connection,
+    path: &str,
+) -> Result<T, StatusCode> {
+    let token = connection.token.as_ref().ok_or(StatusCode::CONFLICT)?;
+    let result = kite_data(broker.request(reqwest::Method::GET, path).header(
+        "Authorization",
+        format!("token {}:{}", broker.key, token.access_token),
+    ))
     .await;
     if matches!(result, Err(StatusCode::CONFLICT)) {
         connection.token = None;
@@ -239,11 +249,14 @@ async fn read<T: DeserializeOwned>(broker: &Zerodha, path: &str) -> Result<T, St
 async fn status(broker: Broker) -> Result<Json<Status>, StatusCode> {
     let status = match broker {
         None => "unconfigured",
-        Some(Extension(broker)) => match read::<serde_json::Value>(&broker, "user/profile").await {
-            Ok(_) => "connected",
-            Err(StatusCode::CONFLICT) => "disconnected",
-            Err(error) => return Err(error),
-        },
+        Some(Extension(broker)) => {
+            let mut connection = broker.connection.lock().await;
+            match read::<serde_json::Value>(&broker, &mut connection, "user/profile").await {
+                Ok(_) => "connected",
+                Err(StatusCode::CONFLICT) => "disconnected",
+                Err(error) => return Err(error),
+            }
+        }
     };
     Ok(Json(Status {
         broker: "Zerodha",
@@ -251,26 +264,87 @@ async fn status(broker: Broker) -> Result<Json<Status>, StatusCode> {
     }))
 }
 
-async fn holdings(broker: Broker) -> Result<Json<Holdings>, StatusCode> {
-    let Extension(broker) = broker.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let holdings = read(&broker, "portfolio/holdings").await?;
-    Ok(Json(Holdings {
+async fn holdings(
+    State(pool): State<PgPool>,
+    broker: Broker,
+) -> Result<Json<Holdings>, StatusCode> {
+    if let Some(Extension(broker)) = broker {
+        let mut connection = broker.connection.lock().await;
+        if let Some(account) = connection.token.as_ref().map(|token| token.user_id.clone()) {
+            let error = match read::<Vec<Holding>>(&broker, &mut connection, "portfolio/holdings")
+                .await
+            {
+                Ok(holdings) => {
+                    let fetched_at: DateTime<Utc> = SystemTime::now().into();
+                    sqlx::query(
+                        "INSERT INTO broker_portfolio_snapshots (broker, broker_account, fetched_at, holdings)
+                         VALUES ('zerodha', $1, $2, $3)
+                         ON CONFLICT (broker, broker_account) DO UPDATE SET
+                             fetched_at = EXCLUDED.fetched_at, holdings = EXCLUDED.holdings
+                         WHERE broker_portfolio_snapshots.fetched_at <= EXCLUDED.fetched_at",
+                    )
+                    .bind(&account)
+                    .bind(fetched_at)
+                    .bind(DbJson(&holdings))
+                    .execute(&pool)
+                    .await
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    return Ok(holdings_response(fetched_at, false, holdings));
+                }
+                Err(error) => error,
+            };
+            return saved_holdings(&pool, Some(&account), error).await;
+        }
+        return saved_holdings(&pool, None, StatusCode::CONFLICT).await;
+    }
+    saved_holdings(&pool, None, StatusCode::SERVICE_UNAVAILABLE).await
+}
+
+async fn saved_holdings(
+    pool: &PgPool,
+    account: Option<&str>,
+    missing: StatusCode,
+) -> Result<Json<Holdings>, StatusCode> {
+    let (fetched_at, DbJson(holdings)) =
+        sqlx::query_as::<_, (DateTime<Utc>, DbJson<Vec<Holding>>)>(
+            "SELECT fetched_at, holdings FROM broker_portfolio_snapshots
+         WHERE broker = 'zerodha' AND ($1::text IS NULL OR broker_account = $1)
+         ORDER BY fetched_at DESC, broker_account LIMIT 1",
+        )
+        .bind(account)
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(missing)?;
+    Ok(holdings_response(fetched_at, true, holdings))
+}
+
+fn holdings_response(
+    fetched_at: DateTime<Utc>,
+    cached: bool,
+    holdings: Vec<Holding>,
+) -> Json<Holdings> {
+    Json(Holdings {
         broker: "Zerodha",
         currency: "INR",
-        fetched_at: SystemTime::now().into(),
+        fetched_at,
+        cached,
         holdings,
-    }))
+    })
 }
 
 async fn disconnect(broker: Broker) -> Result<StatusCode, StatusCode> {
     let Extension(broker) = broker.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let mut connection = broker.connection.lock().await;
     connection.pending = None;
-    if let Some(token) = connection.token.as_deref() {
+    if let Some(token) = connection.token.as_ref() {
         let result = kite_data::<bool>(
             broker
                 .request(reqwest::Method::DELETE, "session/token")
-                .query(&[("api_key", broker.key.as_str()), ("access_token", token)]),
+                .query(&[
+                    ("api_key", broker.key.as_str()),
+                    ("access_token", token.access_token.as_str()),
+                ]),
         )
         .await;
         if !matches!(result, Ok(true) | Err(StatusCode::CONFLICT)) {
@@ -290,10 +364,23 @@ mod tests {
     use axum::routing::post;
     use serde_json::{Value, json};
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU8, Ordering};
     use tokio::net::TcpListener;
 
     #[tokio::test]
     async fn exchanges_only_matching_state_and_revokes_the_holdings_session() {
+        broker_flow(None).await;
+    }
+
+    #[sqlx::test]
+    #[ignore = "requires a TimescaleDB DATABASE_URL with permission to create test databases"]
+    async fn holds_last_successful_snapshot_when_broker_is_unavailable(pool: PgPool) {
+        broker_flow(Some(pool)).await;
+    }
+
+    async fn broker_flow(pool: Option<PgPool>) {
+        let holdings_mode = Arc::new(AtomicU8::new(0));
+        let mock_mode = holdings_mode.clone();
         let kite = Router::new()
             .route(
                 "/session/token",
@@ -304,7 +391,7 @@ mod tests {
                         form["checksum"],
                         format!("{:x}", Sha256::digest(b"keyrequestsecret"))
                     );
-                    Json(json!({"data": {"access_token": "session-token"}}))
+                    Json(json!({"data": {"access_token": "session-token", "user_id": "account"}}))
                 })
                 .delete(
                     |Query(query): Query<HashMap<String, String>>| async move {
@@ -317,14 +404,20 @@ mod tests {
             .route("/user/profile", get(|| async { Json(json!({"data": {}})) }))
             .route(
                 "/portfolio/holdings",
-                get(|headers: HeaderMap| async move {
+                get(move |headers: HeaderMap| async move {
                     assert_eq!(headers["authorization"], "token key:session-token");
                     assert_eq!(headers["x-kite-version"], "3");
+                    match mock_mode.load(Ordering::SeqCst) {
+                        1 => return StatusCode::BAD_GATEWAY.into_response(),
+                        2 => return Json(json!({"data": []})).into_response(),
+                        _ => {}
+                    }
                     Json(json!({"data": [{
                         "tradingsymbol": "INFY", "exchange": "NSE", "isin": "INE009A01021",
                         "quantity": 2, "t1_quantity": 1, "used_quantity": 0,
                         "average_price": 1600.5, "last_price": 1650.75
                     }]}))
+                    .into_response()
                 }),
             );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -369,20 +462,66 @@ mod tests {
             "connected"
         );
 
+        let mut connection = broker.connection.lock().await;
+        let rows = read(&broker, &mut connection, "portfolio/holdings")
+            .await
+            .unwrap();
+        drop(connection);
         let body: Value =
-            serde_json::to_value(holdings(Some(Extension(broker.clone()))).await.unwrap().0)
+            serde_json::to_value(holdings_response(SystemTime::now().into(), false, rows).0)
                 .unwrap();
         assert_eq!(body["holdings"][0]["symbol"], "INFY");
         assert_eq!(body["holdings"][0]["t1Quantity"], 1);
         assert!(!body.to_string().contains("session-token"));
+        if let Some(pool) = &pool {
+            let fetch = || holdings(State(pool.clone()), Some(Extension(broker.clone())));
+            assert!(matches!(
+                holdings(State(pool.clone()), None).await,
+                Err(StatusCode::SERVICE_UNAVAILABLE)
+            ));
+            let live = fetch().await.unwrap().0;
+            assert!(!live.cached);
+            holdings_mode.store(1, Ordering::SeqCst);
+            let saved = fetch().await.unwrap().0;
+            assert!(saved.cached);
+            assert_eq!(
+                saved.fetched_at.timestamp_micros(),
+                live.fetched_at.timestamp_micros()
+            );
+            assert_eq!(saved.holdings[0].symbol, "INFY");
+            assert!(matches!(
+                saved_holdings(pool, Some("another-account"), StatusCode::BAD_GATEWAY).await,
+                Err(StatusCode::BAD_GATEWAY)
+            ));
+
+            holdings_mode.store(2, Ordering::SeqCst);
+            assert!(fetch().await.unwrap().0.holdings.is_empty());
+            let saved = holdings(State(pool.clone()), None).await.unwrap().0;
+            assert!(saved.cached);
+            assert!(saved.holdings.is_empty());
+
+            holdings_mode.store(0, Ordering::SeqCst);
+            assert!(!fetch().await.unwrap().0.cached);
+        }
         assert_eq!(
             disconnect(Some(Extension(broker.clone()))).await.unwrap(),
             StatusCode::NO_CONTENT
         );
         assert_eq!(
-            status(Some(Extension(broker))).await.unwrap().status,
+            status(Some(Extension(broker.clone())))
+                .await
+                .unwrap()
+                .status,
             "disconnected"
         );
+        if let Some(pool) = pool {
+            let saved = holdings(State(pool), Some(Extension(broker)))
+                .await
+                .unwrap()
+                .0;
+            assert!(saved.cached);
+            assert_eq!(saved.holdings[0].symbol, "INFY");
+        }
         server.abort();
     }
 }

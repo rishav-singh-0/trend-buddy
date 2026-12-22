@@ -17,6 +17,8 @@ Show the latest available portfolio snapshot date and the holding account's **In
 
 The totals always refer to the latest holding account snapshot. Holdings breakdown controls and order dates affect their own sections. Paper account cash and positions remain separate from holding account totals. While the snapshot is loading, show loading state. If the source is unavailable, show that state distinctly from a successfully loaded empty account.
 
+Dashboard and Portfolio show the broker name and last successful sync time for broker holdings. After disconnect, session expiry, app restart, or a failed refresh, continue showing the available saved holdings and their derived totals and breakdowns, labeled as a saved snapshot. Keep the broker connection indicator independent of snapshot availability. If no saved holdings exist, show the unavailable state rather than a zero-valued portfolio.
+
 ## Holdings breakdown
 
 The default view uses the latest portfolio snapshot, all asset types, all holding horizons, and the **Current** allocation basis. Fund look-through starts off.
