@@ -120,3 +120,12 @@ windows. Closed days have null bounds. Trader-declared calendars include
 reference and normalized schedule. Changes to the schedule, reference, or
 candles publish a new revision. Retrying the same normalized input reuses
 the existing revision.
+
+## Indian equity research strategies
+
+The backend exposes ten point-in-time strategy evaluators through the API and
+as standalone Cargo binaries. See the
+[strategy template and API contract](src/strategies/TEMPLATE.md) and the
+[original rules](../lab/indian-equity-strategies/README.md). These evaluators
+produce decisions from supplied inputs; they do not run through the SMA
+backtest worker or place live orders.

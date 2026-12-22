@@ -271,6 +271,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cash-futures-basis"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "trend-buddy-strategy-core",
+]
+
+[[package]]
 name = "cc"
 version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -313,6 +321,15 @@ dependencies = [
  "num-traits",
  "serde",
  "windows-link",
+]
+
+[[package]]
+name = "cointegrated-pairs"
+version = "0.1.0"
+dependencies = [
+ "libm",
+ "serde",
+ "trend-buddy-strategy-core",
 ]
 
 [[package]]
@@ -604,6 +621,14 @@ checksum = "5a23add41df1562121a9393cb065eab5146a1242410f23a644851e90cfd669d2"
 dependencies = [
  "parking",
  "pin-project-lite",
+]
+
+[[package]]
+name = "failed-gap-up-short"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "trend-buddy-strategy-core",
 ]
 
 [[package]]
@@ -1274,6 +1299,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
+name = "market-breadth"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "trend-buddy-strategy-core",
+]
+
+[[package]]
 name = "matchit"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1634,6 +1667,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nifty50-additions"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "trend-buddy-strategy-core",
+]
+
+[[package]]
 name = "ntapi"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1711,6 +1752,14 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+
+[[package]]
+name = "opening-range-breakout"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "trend-buddy-strategy-core",
+]
 
 [[package]]
 name = "papergrid"
@@ -1844,6 +1893,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "post-earnings-drift"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "trend-buddy-strategy-core",
+]
+
+[[package]]
 name = "potential_utf"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1887,6 +1944,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "quality-at-a-reasonable-price"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "trend-buddy-strategy-core",
 ]
 
 [[package]]
@@ -2148,6 +2213,14 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "risk-adjusted-momentum"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "trend-buddy-strategy-core",
 ]
 
 [[package]]
@@ -3030,10 +3103,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "trend-buddy-strategy-core"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
+
+[[package]]
+name = "turn-of-the-month"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "trend-buddy-strategy-core",
+]
 
 [[package]]
 name = "typenum"

@@ -1,0 +1,14 @@
+[package]
+name = "turn-of-the-month"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+trend-buddy-strategy-core = { path = "../core" }
+chrono.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

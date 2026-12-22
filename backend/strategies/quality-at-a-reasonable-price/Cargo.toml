@@ -1,0 +1,10 @@
+[package]
+name = "quality-at-a-reasonable-price"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+trend-buddy-strategy-core = { path = "../core" }

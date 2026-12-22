@@ -21,6 +21,7 @@ mod replay_engine;
 mod replay_presets;
 mod replay_runs;
 mod snapshot_import;
+mod strategies;
 
 fn app(pool: PgPool, auth: auth::Auth) -> Router {
     let api = Router::new()
@@ -39,6 +40,7 @@ fn app(pool: PgPool, auth: auth::Auth) -> Router {
         .merge(replay_runs::routes(pool.clone()))
         .merge(replay_presets::routes(pool.clone()))
         .merge(paper_runs::routes(pool.clone()))
+        .merge(strategies::routes())
         .layer(from_fn_with_state(auth.clone(), auth::require_session));
 
     Router::new()
