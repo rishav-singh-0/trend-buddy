@@ -109,7 +109,7 @@ sudo apt install -y certbot python3-certbot-nginx
 sudoedit /etc/nginx/sites-available/trend-buddy
 ```
 
-Paste this and replace the hostname. Keep proxy buffering off for replay streams.
+Paste this and replace the hostname. Keep proxy buffering off for event streams.
 
 ```nginx
 server {

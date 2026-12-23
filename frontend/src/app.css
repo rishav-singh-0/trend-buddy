@@ -102,20 +102,6 @@ a, summary { color: var(--accent); }
   padding: 16px 16px 28px;
 }
 
-.replay-footer {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px 16px;
-  color: var(--quiet);
-  font-size: 12px;
-}
-.replay-footer nav {
-  display: flex;
-  gap: 16px;
-}
-
 .page-heading {
   display: flex;
   flex-wrap: wrap;

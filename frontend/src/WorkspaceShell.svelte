@@ -16,6 +16,7 @@
     { name: 'Dashboard', href: '/', icon: 'dashboard' },
     { name: 'Portfolio', href: '/portfolio', icon: 'portfolio' },
     { name: 'Strategies', href: '/strategies', icon: 'strategies' },
+    { name: 'Market Data', href: '/market-data', icon: 'backtests' },
     { name: 'Backtests', href: '/backtests', icon: 'backtests' },
     { name: 'Deploy', href: '/deploy', icon: 'paper' },
   ]

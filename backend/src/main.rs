@@ -14,15 +14,12 @@ use tower_http::services::{ServeDir, ServeFile};
 
 mod auth;
 mod broker;
-mod compiled_replay;
 mod market_data;
 mod paper_matcher;
 mod paper_runs;
-mod replay_engine;
-mod replay_presets;
-mod replay_runs;
 mod snapshot_import;
 mod strategies;
+mod strategy_presets;
 
 fn app(pool: PgPool, auth: auth::Auth) -> Router {
     let api = Router::new()
@@ -38,8 +35,7 @@ fn app(pool: PgPool, auth: auth::Auth) -> Router {
         )
         .fallback(|| async { StatusCode::NOT_FOUND })
         .with_state(pool.clone())
-        .merge(replay_runs::routes(pool.clone()))
-        .merge(replay_presets::routes(pool.clone()))
+        .merge(strategy_presets::routes(pool.clone()))
         .merge(paper_runs::routes(pool.clone()))
         .merge(broker::routes(pool.clone()))
         .merge(strategies::routes())
@@ -64,8 +60,6 @@ fn app(pool: PgPool, auth: auth::Auth) -> Router {
         .route_service("/backtests", ServeFile::new("public/index.html"))
         .route_service("/backtests/setup", ServeFile::new("public/index.html"))
         .route_service("/market-data", ServeFile::new("public/index.html"))
-        .route_service("/replay", ServeFile::new("public/index.html"))
-        .route_service("/compare", ServeFile::new("public/index.html"))
         .route_service("/paper", ServeFile::new("public/index.html"))
         .route_service("/paper/start", ServeFile::new("public/index.html"))
         .route_service("/paper/runs/{id}", ServeFile::new("public/index.html"))
@@ -86,10 +80,6 @@ async fn database_readiness(State(pool): State<PgPool>) -> StatusCode {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    if env::args().nth(1).as_deref() == Some("--replay-worker") {
-        return replay_runs::run_worker().await;
-    }
-
     let database_url = env::var("DATABASE_URL").context("DATABASE_URL is required")?;
     let port: u16 = env::var("PORT")
         .unwrap_or_else(|_| "8080".into())
@@ -107,13 +97,12 @@ async fn main() -> Result<()> {
         .run(&pool)
         .await
         .context("Could not migrate the market data database")?;
-    let compiled_build = compiled_replay::register(&pool).await?;
     paper_runs::start_worker(pool.clone()).await?;
 
     let listener = TcpListener::bind((bind_host.as_str(), port))
         .await
         .context("Could not bind the HTTP listener")?;
-    let mut router = app(pool, auth).layer(Extension(compiled_build));
+    let mut router = app(pool, auth);
     if let Some(broker) = broker {
         router = router.layer(Extension(broker));
     }

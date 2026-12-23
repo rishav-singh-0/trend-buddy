@@ -1,4 +1,4 @@
-//! Synthetic one-minute Infosys candles for the 27 November 2026 replay scenario.
+//! Synthetic one-minute Infosys candles for the 27 November 2026 backtest scenario.
 //! The session and gap follow the product specification. Prices and volumes are generated.
 
 pub const SYMBOL: &str = "INFY";

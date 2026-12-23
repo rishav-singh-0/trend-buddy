@@ -2,9 +2,9 @@
 
 Starting with a fresh Ubuntu server? Follow the [VPS deployment guide](VPS-DEPLOYMENT.md) first.
 
-Run one app replica and TimescaleDB on the same always-on host. Axum starts the paper worker in the app process and launches replay workers as child processes. Use the standalone [production Compose file](../compose.production.yaml) for this deployment. [Hosting decision](adr/0006-single-host-production-with-off-host-backups.md)
+Run one app replica and TimescaleDB on the same always-on host. Axum starts the paper worker in the app process. Use the standalone [production Compose file](../compose.production.yaml) for this deployment. [Hosting decision](adr/0006-single-host-production-with-off-host-backups.md)
 
-The app registers the deployed replay executable in PostgreSQL at startup. Keep the worker artifacts with database backups so unfinished replays can resume across compatible deployments. The app can run the installed binary for its current build. To resume an older build, it verifies the retained bytes and launches them from a private executable directory under the system temporary directory. The restore check should cover an unfinished run created before a deployment change. Database write access belongs to the trusted deployment boundary because retained artifacts are executable.
+Legacy records and artifacts from the retired interactive workflow remain in database backups; the app no longer loads or executes them.
 
 ## Credentials and HTTPS
 
@@ -30,7 +30,7 @@ Probe the following URLs from the host with a client timeout longer than two sec
 | `http://127.0.0.1:8080/health/live` | Empty 200 when the HTTP process responds. |
 | `http://127.0.0.1:8080/health/ready` | Empty 200 when the app can query PostgreSQL. Empty 503 on query failure or after two seconds. |
 
-Check live-feed readiness separately before enabling live paper operation. The provider qualification and live charts and paper operation checks are pending production acceptance. Verify provider access during the NSE session, fresh quotes and candles, reconnect and interruption handling, and state recovery with open orders. Include historical replay, live charts, and paper operation in the final release check. [Paper operation requirements](SPEC.md#paper-operation) · [Integrated release check](TECHNICAL-SPEC.md#implementation-layers)
+Check live-feed readiness separately before enabling live paper operation. The provider qualification and live charts and paper operation checks are pending production acceptance. Verify provider access during the NSE session, fresh quotes and candles, reconnect and interruption handling, and state recovery with open orders. Include standalone backtesting, live charts, and paper operation in the final release check. [Paper operation requirements](SPEC.md#paper-operation) · [Integrated release check](TECHNICAL-SPEC.md#implementation-layers)
 
 ## Off-host backups
 

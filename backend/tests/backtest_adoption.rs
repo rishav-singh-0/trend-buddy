@@ -1,6 +1,6 @@
-mod native_replay;
+mod native_backtest;
 
-use native_replay::{
+use native_backtest::{
     Candle, MarketIntentOutcome, OrderRequest, Record, Trace, infosys_gap, minute_start, price,
     run, run_with_execution_quotes, step_with_execution_quotes,
 };
@@ -106,7 +106,7 @@ fn scheduled_market_intent_on_final_candle_remains_visible_and_unsubmitted() -> 
         minute_start(2),
     )?;
     trace.expect_signal(minute_start(2));
-    trace.expect_market_intent(minute_start(2), MarketIntentOutcome::ReplayCutoff);
+    trace.expect_market_intent(minute_start(2), MarketIntentOutcome::BacktestCutoff);
     assert_eq!(trace.order_events().count(), 0, "{}", trace.describe());
     Ok(())
 }

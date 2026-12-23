@@ -14,7 +14,7 @@
 
 ![Architecture showing the dashboard, backend, external dependencies, and database](docs/architecture.svg)
 
-Saved backtests pin snapshot revisions so live candle corrections preserve earlier run inputs. Axum launches the replay worker as a child process. The proposed NautilusTrader paper node shares one NSE feed connection across paper strategies, simulated execution, and live candles. Production hosting and the NSE feed provider remain open. [NautilusTrader integration proposal](docs/TECHNICAL-SPEC.md#nautilustrader-integration-proposal) · [Database decision](docs/adr/0004-local-timescaledb.md)
+Historical candle imports are pinned to immutable snapshot revisions. The proposed NautilusTrader paper node shares one NSE feed connection across paper strategies, simulated execution, and live candles. Production hosting and the NSE feed provider remain open. [NautilusTrader integration proposal](docs/TECHNICAL-SPEC.md#nautilustrader-integration-proposal) · [Database decision](docs/adr/0004-local-timescaledb.md)
 
 ## Local app
 
@@ -24,7 +24,7 @@ Start the app and PostgreSQL 17 with TimescaleDB Community Edition from the repo
 docker compose up -d --build
 ```
 
-The local app opens on [Dashboard](http://127.0.0.1:8080/) with workspace status and recent backtests. Use **Backtests → New backtest** to [import candles](#upload-a-candle-snapshot) and check coverage.
+The local app opens on [Dashboard](http://127.0.0.1:8080/) with workspace status. Use **Market Data** to [import candles](#upload-a-candle-snapshot) and check coverage.
 
 ### GitHub sign-in
 
@@ -41,19 +41,15 @@ With all four settings absent, local Compose opens the workspace directly on the
 
 ### Upload a candle snapshot
 
-1. Prepare a JSON file with one-minute candles you are authorized to use from a completed regular NSE cash-equity session. In **Backtest setup**, expand **JSON format** under **Import candles** for the file structure.
+1. Prepare a JSON file with one-minute candles you are authorized to use from a completed regular NSE cash-equity session. In **Market Data**, expand **JSON format** under **Import candles** for the file structure.
 2. For a symbol absent from the catalog, include an `instrument` object with `tickSize` (a positive plain decimal price increment, with up to six decimal places) and `lotSize` (a positive integer share count). Use values from your instrument data. The import registers the symbol as an NSE equity denominated in INR. For an existing symbol, you can omit `instrument` and the app retains its catalog values.
-3. Set the adjustment policy to `raw` or `unknown`. Use UTC epoch seconds for minute starts and decimal numbers or strings for prices. Choose the file and select **Import snapshot**. The app checks weekday and market hours, then refreshes the symbol catalog. Add the imported revision to check coverage. Regular-session status comes from the upload declaration.
+3. Set the adjustment policy to `raw` or `unknown`. Use UTC epoch seconds for minute starts and decimal numbers or strings for prices. Choose the file and select **Import snapshot**. The app checks weekday and market hours, then refreshes the symbol catalog. Select the imported revision to check coverage. Regular-session status comes from the upload declaration.
 
 An identical import reuses the existing revision. A corrected upload is stored as a distinct revision.
 
-### Run a historical backtest
+### Historical backtesting
 
-In **Backtests → New backtest**, add symbols from the candle catalog and set one date range for the stock pool.
-
-Choose lookbacks or save a named preset, then step through committed candles or finish the replay. For several sessions, [import a single range revision per equity](backend/README.md#import-multiple-sessions) and choose the start and end sessions in setup. Additional stocks must cover the same selected sessions and share one replay account.
-
-Under **Simulation cost profile**, choose zero costs, the built-in Zerodha or Groww tariff for resident individual NSE cash equity, or a named custom profile with separate per-order buy and sell charges and adverse slippage per share. Open a saved run from **Backtests** or choose **Compare backtests** to see its original inputs, cost profile, and results. The compiled SMA uses one share per order and ₹10,000 in starting cash.
+Standalone Backtests is not yet available. Use **Strategies** to manage SMA presets and **Market Data** to import candles and inspect coverage.
 
 ### Recorded paper trading
 

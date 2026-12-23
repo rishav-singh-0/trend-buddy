@@ -68,10 +68,11 @@ impl SessionLease {
             && self.active.has_changed().is_ok()
     }
 
-    pub(crate) async fn invalidated(mut self) {
+    #[cfg(test)]
+    async fn invalidated(mut self) {
         tokio::select! {
             _ = tokio::time::sleep_until(self.expires_at.into()) => {}
-            // Removing the session drops its only sender and wakes every open stream.
+            // Removing the session drops its only sender and wakes receivers.
             _ = self.active.changed() => {}
         }
     }

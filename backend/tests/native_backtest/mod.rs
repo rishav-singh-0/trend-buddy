@@ -138,7 +138,7 @@ pub enum Record {
 pub enum MarketIntentOutcome {
     SubmittedAtOpen,
     MissingOpen,
-    ReplayCutoff,
+    BacktestCutoff,
 }
 
 impl Trace {
@@ -293,7 +293,7 @@ impl Trace {
 }
 
 #[derive(Debug)]
-struct ReplayStrategy {
+struct FixtureStrategy {
     core: StrategyCore,
     bar_type: BarType,
     request: OrderRequest,
@@ -358,13 +358,13 @@ impl FillModel for QuoteFillModel {
     }
 }
 
-nautilus_strategy!(ReplayStrategy, {
+nautilus_strategy!(FixtureStrategy, {
     fn on_order_event(&mut self, event: OrderEventAny) {
         self.events.borrow_mut().push(Record::Order(event));
     }
 });
 
-impl DataActor for ReplayStrategy {
+impl DataActor for FixtureStrategy {
     fn on_start(&mut self) -> anyhow::Result<()> {
         self.subscribe_bars(self.bar_type, None, None);
         if let Some(schedule) = &self.schedule {
@@ -471,7 +471,7 @@ impl DataActor for ReplayStrategy {
                 && !matches!(self.request, OrderRequest::RestingLimit { .. })
             {
                 let outcome = if close_ns >= schedule.cutoff_ns {
-                    MarketIntentOutcome::ReplayCutoff
+                    MarketIntentOutcome::BacktestCutoff
                 } else if !schedule.present_opens.contains(&close_ns) {
                     MarketIntentOutcome::MissingOpen
                 } else {
@@ -512,7 +512,7 @@ impl DataActor for ReplayStrategy {
     }
 }
 
-impl ReplayStrategy {
+impl FixtureStrategy {
     fn skip_evaluation(&self, close_ns: u64) {
         self.events.borrow_mut().push(Record::Skipped {
             close_ns,
@@ -597,7 +597,7 @@ fn run_probe(
     )?;
     engine.add_instrument(&instrument.into_any())?;
     let events = Rc::new(RefCell::new(Vec::new()));
-    engine.add_strategy(ReplayStrategy {
+    engine.add_strategy(FixtureStrategy {
         core: StrategyCore::new(StrategyConfig {
             strategy_id: Some(StrategyId::from("REPLAY-PROBE")),
             order_id_tag: Some("001".to_owned()),
@@ -627,7 +627,7 @@ fn run_probe(
         data.push(candle.bar(bar_type));
     }
     if step {
-        // A completed bar and the following open can share a replay timestamp.
+        // A completed bar and the following open can share a simulation timestamp.
         // Submit them together so the engine can finalize that timestamp once.
         let mut remaining = data.as_slice();
         for candle in candles {

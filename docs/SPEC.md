@@ -8,13 +8,13 @@ Trend Buddy is an open-source tool for traders who write their own strategies. I
 
 ## End-product scope
 
-Trend Buddy is a private, desktop-first browser app for one configured GitHub user who writes strategies in Rust. The trader can backtest strategies against historical NSE cash equities, explore historical market time in Replay, and operate strategies on paper with live candlestick charts. Paper operation requires a suitable market data feed. Show the execution mode on every result.
+Trend Buddy is a private, desktop-first browser app for one configured GitHub user who writes strategies in Rust. The trader can backtest strategies against historical NSE cash equities and operate strategies on paper with live candlestick charts. Paper operation requires a suitable market data feed. Show the execution mode on every result.
 
 The trader chooses an NSE candle snapshot and one or more sessions for a backtest. The moving-average strategy evaluates the crossover at each candle close. The trader can inspect holds, skipped evaluations, and next-open fills, then change a lookback and run it again.
 
 Simulated orders follow Zerodha cash-and-carry rules. The trader pays for purchases in full and can hold shares overnight. Zerodha applies intraday brokerage when the trader buys and sells the same shares on the same day. [Zerodha product definitions](https://support.zerodha.com/category/trading-and-markets/charts-and-orders/order/articles/what-does-cnc-mis-and-nrml-mean)
 
-The final release includes private historical backtesting, interactive Replay, live candlestick charts, and paper trading on a permitted live feed. Historical backtesting is the first implementation priority. The [implementation layers](TECHNICAL-SPEC.md#implementation-layers) provide verification checkpoints for the full release.
+The release includes private historical backtesting, live candlestick charts, and paper trading on a permitted live feed. Historical backtesting is the first implementation priority. Interactive Replay is future work.
 
 ### Dashboard
 
@@ -92,17 +92,15 @@ Before launch, show which selected stocks lack a snapshot revision covering the 
 
 Each backtest starts with its own simulated backtest account, the selected starting cash, and no positions or orders. Strategies in the same backtest share that account.
 
-### Replay
+### Future work: Replay
 
 Replay is the separate interactive workflow for stepping through historical market time and inspecting candles and available events at a chosen point. Moving the replay cursor does not start or rerun a backtest or change a saved backtest result.
 
-### Replay navigation
+#### Replay navigation
 
 Support chart timeframes of 1 minute, 5 minutes, 15 minutes, 1 hour, 1 day, and 1 week. Changing timeframe preserves the replay cursor, strategy inputs, fills, and results. Aggregate larger candles using data at or before the cursor, including for unfinished candles. Use finer source data when available. Mark unsupported intervals as unavailable. For example, daily candles cannot supply one-minute prices.
 
 Step forward or backward by one playback interval. Next event moves to the next recorded strategy or execution event. Stepping backward restores the earlier chart, events, balances, and positions. When Replay is inspecting recorded events, stepping and skipping to the same time show the same recorded state.
-
-<a id="replay-execution"></a>
 
 ### Historical simulation rules
 
@@ -204,7 +202,7 @@ When a trader expects a trade, they can open the strategy decision from the run'
 | A trader wants to… | Observable outcome |
 |---|---|
 | Open Trend Buddy | The dashboard opens first. Review portfolio totals and holdings exposure, see deployed paper strategies and review their orders, and open recent backtests. Each running strategy shows its current limit, cash available to trade, blocked cash, and P&L after charges. Selecting a strategy opens its signals, orders, and fills. Link in-app alerts to the affected run and order activity. |
-| Import my historical candles | Before starting a backtest or opening Replay, inspect the recognized stock, date range, candle interval, and gaps for each imported series. |
+| Import my historical candles | Before starting a backtest, inspect the recognized stock, date range, candle interval, and gaps for each imported series. |
 | Inspect a market | Select an instrument, venue, timeframe, and range. View historical OHLCV candles and distinguish a missing interval from a quiet or closed market. Re-importing an overlapping range preserves a single candle for each interval. |
 | Add my own strategy | The trader supplies the rules. The historical simulation supplies historical prices, volume, and indicators derived from them. Show a plain-language summary, required inputs, and declared parameters. Show units and defaults where applicable and validate the values before starting. Save and duplicate named presets for the version, or restore its defaults. Declared controls can include lookbacks, sizing, session windows, stops, targets, and cooldowns. Earlier runs remain attributable to their original version. |
 | Test an idea | Select one or more compiled strategy versions, one or more stocks, timeframe, date range, starting capital, fees, and slippage. Inspect simulated fills, trade history, equity over time, P&L, drawdown, and win rate. Rerunning a backtest with fixed inputs and assumptions produces the same result. |

@@ -1,10 +1,9 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import WorkspaceShell from './WorkspaceShell.svelte'
-  import Backtests from './Backtests.svelte'
-  import BacktestSetup from './BacktestSetup.svelte'
   import Dashboard from './Dashboard.svelte'
   import Holdings from './Holdings.svelte'
+  import MarketData from './MarketData.svelte'
   import PaperPanel from './PaperPanel.svelte'
   import Strategies from './Strategies.svelte'
 
@@ -19,11 +18,12 @@
   const dashboard = path === '/'
   const portfolio = path === '/portfolio'
   const strategies = path === '/strategies' || path.startsWith('/strategies/')
+  const marketData = path === '/market-data'
   const backtests = path === '/backtests' || path === '/backtests/stats'
   const setup = path === '/backtests/setup'
   const deploy = /^\/(deploy|paper)(?:\/|$)/.test(path)
   const section = dashboard ? 'Dashboard' : portfolio ? 'Portfolio' : strategies ? 'Strategies'
-    : backtests || setup ? 'Backtests' : deploy ? 'Deploy' : 'Page unavailable'
+    : marketData ? 'Market Data' : backtests || setup ? 'Backtests' : deploy ? 'Deploy' : 'Page unavailable'
   const page = setup ? 'Backtest setup' : path === '/backtests/stats' ? 'Backtest stats' : section
   const authError = query.get('auth_error')
   const callbackMessage = authError === 'denied'
@@ -136,10 +136,11 @@
       <Holdings onSignedOut={expireSession} />
     {:else if strategies}
       <Strategies onSignedOut={expireSession} />
-    {:else if backtests}
-      <Backtests />
-    {:else if setup}
-      <BacktestSetup onSignedOut={expireSession} />
+    {:else if marketData}
+      <MarketData onSignedOut={expireSession} />
+    {:else if backtests || setup}
+      <h1>Backtests</h1>
+      <p>Backtesting is being rebuilt and is not currently available.</p>
     {:else if deploy}
       <PaperPanel onSignedOut={expireSession} />
     {:else}

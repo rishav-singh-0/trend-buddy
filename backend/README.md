@@ -1,4 +1,4 @@
-# NautilusTrader replay probe
+# NautilusTrader backtest probe
 
 The headless probe exercises the native Rust strategy submission API on NautilusTrader `0.69.0`. The tests submit through `Strategy::submit_order` and observe public order events from a simulated NSE cash venue with zero fees and slippage. The raw OHLC baseline uses external one-minute bars dated at their close and post-only limits with the native fill-on-touch probability set to zero. A native buy seeds one share before each sell limit.
 
@@ -8,7 +8,7 @@ Use Rust 1.100 or newer. The commands below were verified with 1.100.1 and cache
 
 ```sh
 cargo test --manifest-path backend/Cargo.toml --locked --offline
-cargo test --manifest-path backend/Cargo.toml --locked --offline --test replay_adoption -- --ignored --test-threads=1
+cargo test --manifest-path backend/Cargo.toml --locked --offline --test backtest_adoption -- --ignored --test-threads=1
 ```
 
 The first command runs the candidate execution tests and the raw OHLC observations. The second intentionally fails the five raw OHLC product criteria and prints their order traces. Remove `--offline` if dependencies need to be downloaded.
@@ -19,7 +19,7 @@ The candidate disables venue matching on strategy bars and feeds it synthetic qu
 
 | Fixture | Observation |
 |---|---|
-| Close crossover, next open, and final candle | The ₹100 crossover fills at the observed next candle's ₹103 open through the native strategy API. At the replay cutoff the crossover still produces a decision, and its intent remains unsubmitted. |
+| Close crossover, next open, and final candle | The ₹100 crossover fills at the observed next candle's ₹103 open through the native strategy API. At the backtest cutoff the crossover still produces a decision, and its intent remains unsubmitted. |
 | Resting limit | Buy and sell limits at ₹100 stay open on touch, fill at ₹100 on a strict intrabar crossing, and improve to ₹98 for a better buy open or ₹102 for a better sell open. |
 | Missing open and five-candle rule | The synthetic Infosys session contains 362 of 375 scheduled candles. The market intent expires before native submission at the missing 15:16 IST open. The five-consecutive-candle rule logs skips for the 13 missing closes and for the first observed candle after the gap. A second fixture verifies that evaluation resumes on the fifth consecutive candle. |
 | Hold | The one- and two-candle averages are ₹99 and ₹100. The public strategy callback records both values and the hold reason, and the order history stays empty. |
@@ -127,5 +127,4 @@ The backend exposes ten point-in-time strategy evaluators through the API and
 as standalone Cargo binaries. See the
 [strategy template and API contract](src/strategies/TEMPLATE.md) and the
 [original rules](../lab/indian-equity-strategies/README.md). These evaluators
-produce decisions from supplied inputs; they do not run through the SMA
-backtest worker or place live orders.
+produce decisions from supplied inputs; they do not run a backtest or place live orders.

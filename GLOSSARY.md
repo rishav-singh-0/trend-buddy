@@ -29,7 +29,7 @@ A draft of trading rules, required inputs, parameters, and assumptions for a new
 One execution of a **strategy version**, with its own history and performance record.
 
 **Backtest**:
-A simulation of one or more **strategy runs** over a selected historical period under recorded fill assumptions. It runs to completion without **Replay** and produces a saved result.
+A simulation of one or more **strategy runs** over a selected historical period under recorded fill assumptions. It runs to completion on the server and produces a saved result.
 
 **Replay**:
 The separate interactive workflow for moving through historical market time and inspecting candles and available events at the **replay cursor**.

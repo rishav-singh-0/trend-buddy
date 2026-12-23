@@ -193,10 +193,10 @@ function updateGenerationDetail() {
     'Required input: options quotes and spread execution.' :
     `Sample inputs: ${market.toLowerCase()}, completed candles. Settings: ${fields.map(([label]) => label).join(', ')}.`;
   document.querySelector('#generation-message').textContent = {
-    building: 'Compiling the sample strategy and checking replay fixtures.',
+    building: 'Compiling the sample strategy and checking backtest fixtures.',
     deploying: 'Sample checks passed. Waiting for the build to appear in the catalog.',
     ready: 'The sample build is available. No backtest has been started.',
-    failed: 'Sample replay fixture failed. Retry to preview a successful build.',
+    failed: 'Sample backtest fixture failed. Retry to preview a successful build.',
     blocked: 'Options data and spread execution are not supported by this sample runtime.',
   }[job.status];
   retry.hidden = job.status !== 'failed';

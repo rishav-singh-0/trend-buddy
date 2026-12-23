@@ -1,4 +1,4 @@
-// Visual prototype only. The daily paths and benchmark are synthetic, not replay output.
+// Visual prototype only. The daily paths and benchmark are synthetic, not backtest output.
 import { runs } from './backtest-samples.js';
 import { instruments, multiRun } from './backtest-multi-sample.js';
 

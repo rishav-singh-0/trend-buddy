@@ -76,14 +76,6 @@ export function marketDateTime(time: number) {
   return `${marketCalendar.format(time * 1000)} · ${marketTime(time)} IST`
 }
 
-export function replaySelectionIssue(snapshot: Snapshot) {
-  if (snapshot.expectedCount !== 375 || snapshot.currency !== 'INR') {
-    return 'Choose a full regular NSE equity session priced in INR.'
-  }
-  if (snapshot.observedCount === 0) return 'This session has no candles. Choose another session or revision.'
-  return ''
-}
-
 export async function loadSnapshot(
   signal: AbortSignal,
   revision: string,

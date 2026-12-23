@@ -5,10 +5,9 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
 
-use crate::replay_engine::ReplayConfig;
-use crate::replay_runs::STRATEGY;
 use crate::snapshot_import::REGULAR_MINUTES;
 
+const STRATEGY: &str = "infosys-sma-cross-v1";
 const DEFAULT_NAME: &str = "Defaults";
 
 #[derive(Deserialize, FromRow, Serialize)]
@@ -39,15 +38,14 @@ pub fn routes(pool: PgPool) -> Router {
 }
 
 async fn list(State(pool): State<PgPool>) -> Result<Json<Presets>, ApiError> {
-    let config = ReplayConfig::default();
     let mut presets = vec![Preset {
         name: DEFAULT_NAME.into(),
-        fast_period: config.fast_period as i16,
-        slow_period: config.slow_period as i16,
+        fast_period: 2,
+        slow_period: 5,
     }];
     presets.extend(
         sqlx::query_as::<_, Preset>(
-            "SELECT name, fast_period, slow_period FROM replay_presets
+            "SELECT name, fast_period, slow_period FROM strategy_presets
              WHERE strategy = $1 ORDER BY lower(name)",
         )
         .bind(STRATEGY)
@@ -76,21 +74,18 @@ async fn create(
         return Err(duplicate());
     }
 
-    let config = ReplayConfig {
-        fast_period: usize::try_from(preset.fast_period).unwrap_or_default(),
-        slow_period: usize::try_from(preset.slow_period).unwrap_or_default(),
-    };
-    config
-        .validate(REGULAR_MINUTES)
-        .map_err(|_| {
-            error(
-                StatusCode::BAD_REQUEST,
-                "Lookbacks must satisfy 0 < fast < slow ≤ 375 minutes",
-            )
-        })?;
+    if preset.fast_period < 1
+        || preset.fast_period >= preset.slow_period
+        || preset.slow_period as usize > REGULAR_MINUTES
+    {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "Lookbacks must satisfy 0 < fast < slow ≤ 375 minutes",
+        ));
+    }
 
     let saved = sqlx::query_as::<_, Preset>(
-        "INSERT INTO replay_presets (strategy, name, fast_period, slow_period)
+        "INSERT INTO strategy_presets (strategy, name, fast_period, slow_period)
          VALUES ($1, $2, $3, $4) ON CONFLICT (strategy, lower(name)) DO NOTHING
          RETURNING name, fast_period, slow_period",
     )
@@ -114,10 +109,10 @@ fn duplicate() -> ApiError {
 }
 
 fn database_error(failure: sqlx::Error) -> ApiError {
-    eprintln!("Replay preset database error: {failure:#}");
+    eprintln!("Strategy preset database error: {failure:#}");
     error(
         StatusCode::INTERNAL_SERVER_ERROR,
-        "Could not access replay presets",
+        "Could not access strategy presets",
     )
 }
 

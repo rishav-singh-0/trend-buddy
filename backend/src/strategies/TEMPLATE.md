@@ -20,7 +20,7 @@ function before listing its version in the backend catalog.
   partial/broken legs, settlement, fees, and the audit ledger.
 - **Verification:** write a hand-check fixture, threshold tests, and a
   missing-data or look-ahead test. Identify the baseline and costs for a
-  historical comparison. Do not label a strategy replay-ready until its
+  historical comparison. Do not label a strategy backtest-ready until its
   data and execution contracts are supported.
 
 The research endpoint accepts caller-supplied, as-of observations. A session
@@ -53,7 +53,7 @@ specific data requirements.
   per-name cap at execution, sell first and use actual proceeds before buying.
   Event exits stay due until filled. Re-evaluate caps against the actual
   portfolio; do not assume a proposed exit has freed cash or exposure.
-- The existing SMA replay worker, market-data importer and paper runner are
+- The market-data importer and paper runner are
   not research execution adapters. This endpoint does not place orders,
   source the market data, prove historical performance, or simulate paired
   fills. An execution adapter must enforce the one-second paired fill

@@ -1,5 +1,5 @@
 [package]
-name = "trend-buddy-replay-probe"
+name = "trend-buddy"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
@@ -14,15 +14,12 @@ anyhow = "1"
 axum = "0.8"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
-futures-util = "0.3"
 getrandom = "0.3"
-nautilus-backtest = "=0.69.0"
 nautilus-common = { version = "=0.69.0", features = ["live"] }
 nautilus-core = "=0.69.0"
 nautilus-execution = "=0.69.0"
 nautilus-model = "=0.69.0"
 nautilus-sandbox = "=0.69.0"
-nautilus-trading = "=0.69.0"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
@@ -32,15 +29,9 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-
 tower-http = { version = "0.6", features = ["fs"] }
 
 [dev-dependencies]
+nautilus-backtest = "=0.69.0"
+nautilus-trading = "=0.69.0"
 tower = { version = "0.5", features = ["util"] }
-
-# Replay workers hash the executable on launch. Optimize SHA-256 even in builds
-# that keep the application and large replay dependencies unoptimized.
-[profile.dev.package.sha2]
-opt-level = 3
-
-[profile.release.package.sha2]
-opt-level = 3
 
 [workspace]
 members = ["strategies/*"]

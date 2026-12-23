@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte'
-  import { fetchCompiledBuilds, compiledBuildLabel, validateLookbacks, type CompiledBuild, type Lookbacks } from './replay-settings'
+  import { validateLookbacks, type Lookbacks } from './strategy-settings'
   import type { SnapshotCatalogEntry } from './market-data'
 
   type Preset = Lookbacks & { name: string }
@@ -17,7 +17,6 @@
   const title = (id: string) => id.replaceAll('_', ' ').replace(/^./, letter => letter.toUpperCase())
   let catalog = $state.raw<Catalog>()
   let research = $state.raw<Definition[]>()
-  let builds = $state.raw<CompiledBuild[]>([])
   let snapshots = $state.raw<SnapshotCatalogEntry[]>()
   let failed = $state<string[]>([])
   let loading = $state(true)
@@ -27,7 +26,6 @@
   let favorites = $state<string[]>([])
   let baskets = $state<Basket[]>([])
   let active = $state<Card>()
-  let selectedBuild = $state('')
   let preset = $state('')
   let fast = $state<number>()
   let slow = $state<number>()
@@ -46,7 +44,7 @@
   let generate: HTMLDialogElement
 
   let cards = $derived([
-    ...(catalog || builds.length ? [sma] : []),
+    ...(catalog ? [sma] : []),
     ...(research ?? []).map(item => ({ ...item, label: title(item.id) })),
   ])
   let shown = $derived(cards.filter(card => (scope === 'all' || favorites.includes(card.id)) &&
@@ -54,12 +52,8 @@
   let availableSymbols = $derived([...new Set(snapshots?.map(item => item.symbol))].sort())
   let effectiveSymbols = $derived(source === 'group' ? baskets.find(item => item.name === basket)?.symbols ?? [] : symbols)
   let lookbacks = $derived(validateLookbacks(fast, slow))
-  let build = $derived(builds.find(item => item.workerChecksum === selectedBuild))
-  let canContinue = $derived(!!build && !!lookbacks && effectiveSymbols.length > 0
-    && effectiveSymbols.every(symbol => availableSymbols.includes(symbol)))
-
-  async function read<T>(url: string, response?: Response): Promise<T> {
-    const result = response ?? await fetch(url, { cache: 'no-store', signal: request.signal })
+  async function read<T>(url: string): Promise<T> {
+    const result = await fetch(url, { cache: 'no-store', signal: request.signal })
     if (result.status === 401) onSignedOut()
     if (!result.ok) throw new Error()
     return result.json()
@@ -69,7 +63,6 @@
     loading = true
     const loads = [
       ['Strategy presets', async () => { catalog = await read<Catalog>('/api/strategies/sma/presets') }],
-      ['Compiled builds', async () => { builds = await read<CompiledBuild[]>('', await fetchCompiledBuilds(request.signal)) }],
       ['Research catalog', async () => { research = await read<Definition[]>('/api/strategies/research') }],
       ['Available symbols', async () => { snapshots = await read<SnapshotCatalogEntry[]>('/api/market-data/snapshots') }],
     ] as const
@@ -80,7 +73,7 @@
     const requested = cards.find(card => card.id === slug)
     if (requested && !active) {
       await tick()
-      configure(requested, params.get('preset') ?? 'Defaults', params.get('workerChecksum') ?? undefined)
+      configure(requested, params.get('preset') ?? 'Defaults')
     }
   }
 
@@ -118,9 +111,8 @@
     message = name && !record ? 'The requested preset is unavailable.' : ''
   }
 
-  function configure(card: Card, name = 'Defaults', checksum = builds.find(item => item.strategyVersion === card.id)?.workerChecksum ?? '') {
+  function configure(card: Card, name = 'Defaults') {
     active = card
-    selectedBuild = checksum
     selectPreset(name)
     symbols = []
     source = 'symbols'
@@ -168,16 +160,6 @@
     } finally { saving = false }
   }
 
-  function continueToBacktest(event: SubmitEvent) {
-    event.preventDefault()
-    if (!canContinue || !build || !lookbacks) return
-    const draft = new URLSearchParams({
-      strategy: sma.label, version: build.strategyVersion, workerChecksum: build.workerChecksum,
-      symbols: effectiveSymbols.join(', '), fast: String(lookbacks.fastPeriod), slow: String(lookbacks.slowPeriod),
-    })
-    location.assign('/backtests/setup?' + draft)
-  }
-
   function generateStrategy(version = false) {
     generatingVersion = version
     prompt = ''
@@ -215,7 +197,7 @@
             </button>
           </header>
           <p class="strategy-market">NSE cash equity</p>
-          <p class="run-status">{card.id === sma.id ? `${builds.length} compiled ${builds.length === 1 ? 'build' : 'builds'}` : 'Research only · No runnable build'}</p>
+          <p class="run-status">{card.id === sma.id ? 'No runnable build' : 'Research only · No runnable build'}</p>
         </article>
       {:else}
         {#if !loading}<p class="library-empty" role="status">No matching strategies.</p>{/if}
@@ -240,12 +222,9 @@
     </header>
     <div class="version-tools"><button class="text-action" type="button" onclick={() => generateStrategy(true)}>Generate a new version</button></div>
     {#if active?.id === sma.id}
-      <form onsubmit={continueToBacktest}>
+      <form onsubmit={event => event.preventDefault()}>
         <div class="preset-periods">
-          <label>Strategy version <select bind:value={selectedBuild}>
-            {#if !build}<option value={selectedBuild} disabled>{selectedBuild ? 'Unavailable build · ' + selectedBuild.slice(0, 12) : 'No build available'}</option>{/if}
-            {#each builds as item (item.workerChecksum)}<option value={item.workerChecksum}>{compiledBuildLabel(item)}</option>{/each}
-          </select></label>
+          <label>Strategy version <input value={sma.id} readonly /></label>
           <label>Preset <select value={preset} onchange={event => selectPreset(event.currentTarget.value)}>
             {#if !catalog?.presets.some(item => item.name === preset)}<option value={preset} disabled>Preset unavailable</option>{/if}
             {#each catalog?.presets ?? [] as item (item.name)}<option value={item.name}>{item.name}</option>{/each}
@@ -293,6 +272,7 @@
         {/if}
         {#if message}<p role="status">{message}</p>{/if}
         {#if preset && preset !== 'Defaults'}<p>Updating and deleting presets are unavailable on this deployment.</p>{/if}
+        <p>Backtesting is being rebuilt and is not currently available.</p>
         <footer>
           {#if preset && preset !== 'Defaults'}<button class="action" type="button" disabled>Delete</button><button class="action" type="button" disabled>Update preset</button>{/if}
           {#if namingPreset}
@@ -301,7 +281,7 @@
           {:else}
             <button class="action" type="button" disabled={!lookbacks} onclick={() => { presetName = ''; namingPreset = true }}>Save as new preset</button>
           {/if}
-          <button class="action primary" type="submit" disabled={!canContinue}>Continue to backtest</button>
+          <button class="action primary" type="button" disabled>Continue to backtest</button>
         </footer>
       </form>
     {:else if active}
