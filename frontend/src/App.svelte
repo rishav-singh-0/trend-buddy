@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import WorkspaceShell from './WorkspaceShell.svelte'
+  import Backtests from './Backtests.svelte'
+  import BacktestSetup from './BacktestSetup.svelte'
   import Dashboard from './Dashboard.svelte'
   import Holdings from './Holdings.svelte'
   import MarketData from './MarketData.svelte'
@@ -138,9 +140,10 @@
       <Strategies onSignedOut={expireSession} />
     {:else if marketData}
       <MarketData onSignedOut={expireSession} />
-    {:else if backtests || setup}
-      <h1>Backtests</h1>
-      <p>Backtesting is being rebuilt and is not currently available.</p>
+    {:else if setup}
+      <BacktestSetup onSignedOut={expireSession} />
+    {:else if backtests}
+      <Backtests onSignedOut={expireSession} />
     {:else if deploy}
       <PaperPanel onSignedOut={expireSession} />
     {:else}

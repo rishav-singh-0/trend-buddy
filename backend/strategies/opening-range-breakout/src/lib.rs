@@ -1,5 +1,6 @@
 use serde::Deserialize;
 use trend_buddy_strategy_core::intraday::*;
+use trend_buddy_strategy_core::settings::*;
 use trend_buddy_strategy_core::*;
 
 #[derive(Deserialize)]
@@ -9,28 +10,41 @@ pub struct OpeningRange {
 }
 
 pub fn evaluate(input: OpeningRange) -> Decision {
+    evaluate_configured(input, &Settings::default())
+}
+
+pub fn evaluate_configured(input: OpeningRange, settings: &Settings) -> Decision {
     let s = input.setup;
-    if !s.eligible || s.turnover < CASH_MIN || s.entries_today >= 3 || s.entered_symbol_today {
+    let range = settings.count(&OR_BARS);
+    if !s.eligible
+        || s.turnover < settings.number(&TURNOVER)
+        || s.entries_today >= settings.count(&OR_LIMIT)
+        || s.entered_symbol_today
+    {
         return hold("ineligible or daily limit reached");
     }
-    if !s.valid(6) {
+    if !s.valid(range) {
         return skip("missing or invalid continuous opening bars");
     }
-    let (high, low) = s.range(6);
+    let (high, low) = s.range(range);
     let width = (high - low) / s.bars[0].open;
-    if !(0.005..=0.02).contains(&width) {
+    if !(settings.number(&WIDTH_MIN)..=settings.number(&WIDTH_MAX)).contains(&width) {
         return hold("opening range width outside band");
     }
-    for bar in s.bars[6..].iter().take_while(|bar| bar.minute < 660) {
+    for bar in s.bars[range..]
+        .iter()
+        .take_while(|bar| usize::from(bar.minute) < settings.count(&OR_CUTOFF))
+    {
         if bar.close <= high {
             continue;
         }
-        let Some(median) = bar.median_volume() else {
-            return skip("breakout slot needs 20 earlier volume observations");
+        let Some(median) = median_volume(&bar.prior_volumes, settings.count(&VOLUME_LOOKBACK))
+        else {
+            return skip("breakout slot needs earlier same-slot volume observations");
         };
         let multiple = bar.volume / median;
-        if multiple >= 1.5 {
-            return s.trade(bar, Side::Buy, (high + low) / 2.0, high, multiple);
+        if multiple >= settings.number(&VOLUME_MULTIPLE) {
+            return s.trade(bar, Side::Buy, (high + low) / 2.0, high, multiple, settings);
         }
     }
     hold("no volume-confirmed breakout")

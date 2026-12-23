@@ -1,6 +1,7 @@
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use trend_buddy_strategy_core::etf::*;
+use trend_buddy_strategy_core::settings::*;
 use trend_buddy_strategy_core::*;
 
 #[derive(Deserialize)]
@@ -27,6 +28,10 @@ pub enum Breadth {
 }
 
 pub fn evaluate(input: Breadth) -> Decision {
+    evaluate_configured(input, &Settings::default())
+}
+
+pub fn evaluate_configured(input: Breadth, settings: &Settings) -> Decision {
     match input {
         Breadth::Close {
             week_end,
@@ -45,18 +50,18 @@ pub fn evaluate(input: Breadth) -> Decision {
             let mut above = 0;
             for m in &members {
                 let closes = &m.adjusted_closes;
-                if closes.len() == 200 && prices(closes) {
+                if closes.len() == settings.count(&BREADTH_LOOKBACK) && prices(closes) {
                     eligible += 1;
-                    above += usize::from(closes[199] > mean(closes));
+                    above += usize::from(closes[closes.len() - 1] > mean(closes));
                 }
             }
-            if eligible * 10 < members.len() * 9 {
-                return skip("breadth coverage below 90%; retain prior state");
+            if eligible as f64 / (members.len() as f64) < settings.number(&COVERAGE) {
+                return skip("breadth coverage below minimum; retain prior state");
             }
             let breadth = above as f64 / eligible as f64;
-            let invested = if breadth >= 0.60 {
+            let invested = if breadth >= settings.number(&BREADTH_ENTER) {
                 true
-            } else if breadth <= 0.40 {
+            } else if breadth <= settings.number(&BREADTH_EXIT) {
                 false
             } else {
                 prior_invested
@@ -90,7 +95,7 @@ pub fn evaluate(input: Breadth) -> Decision {
             buy_due,
             opening,
         } => match (invested, held) {
-            (true, false) if buy_due => buy(&opening, 1.0, None),
+            (true, false) if buy_due => buy(&opening, 1.0, None, settings.number(&PARTICIPATION)),
             (false, true) if opening.tradable => {
                 exit(vec![ETF.into()], Execution::Now, "breadth target is cash")
             }
@@ -109,7 +114,7 @@ mod tests {
             let members = (0..10)
                 .map(|i| {
                     let mut closes = vec![100.0; 200];
-                    closes[199] = if i < 5 { 101.0 } else { 99.0 };
+                    *closes.last_mut().unwrap() = if i < 5 { 101.0 } else { 99.0 };
                     if i < missing {
                         closes.clear();
                     }

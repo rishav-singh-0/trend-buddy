@@ -16,8 +16,7 @@ fn calendar_binary_emits_the_decision_and_rejects_invalid_input() {
         worker.wait_with_output().unwrap()
     };
 
-    let output = evaluate(
-        br#"{
+    let input = br#"{
             "today": 1,
             "calendar": [
                 {"date":"2026-05-29","ordinal":1,"shortened":false},
@@ -28,8 +27,8 @@ fn calendar_binary_emits_the_decision_and_rejects_invalid_input() {
             ],
             "opening": {"price":100,"available_cash":1050,"turnover":1000000,
                         "fee_reserve":51,"tradable":true}
-        }"#,
-    );
+        }"#;
+    let output = evaluate(input);
     assert!(output.status.success());
     let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["action"], "enter");
@@ -38,6 +37,16 @@ fn calendar_binary_emits_the_decision_and_rejects_invalid_input() {
         result["trades"][0]["exit_at"],
         serde_json::json!({"at":"date_open","value":"2026-06-05"})
     );
+
+    let mut configured: serde_json::Value = serde_json::from_slice(input).unwrap();
+    configured["parameters"] = serde_json::json!({"exitSession":2});
+    let output = evaluate(configured.to_string().as_bytes());
+    assert!(output.status.success());
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["trades"][0]["exit_at"]["value"], "2026-06-03");
+
+    configured["parameters"] = serde_json::json!({"exitSession":2.5});
+    assert!(!evaluate(configured.to_string().as_bytes()).status.success());
 
     let invalid = evaluate(b"{}");
     assert_eq!(invalid.status.code(), Some(1));

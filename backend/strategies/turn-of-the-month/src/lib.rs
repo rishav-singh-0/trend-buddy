@@ -1,6 +1,7 @@
 use chrono::{Datelike, NaiveDate};
 use serde::Deserialize;
 use trend_buddy_strategy_core::etf::*;
+use trend_buddy_strategy_core::settings::*;
 use trend_buddy_strategy_core::*;
 
 #[derive(Deserialize)]
@@ -25,6 +26,10 @@ pub struct Turn {
 }
 
 pub fn evaluate(input: Turn) -> Decision {
+    evaluate_configured(input, &Settings::default())
+}
+
+pub fn evaluate_configured(input: Turn, settings: &Settings) -> Decision {
     if !valid_calendar(&input.calendar) {
         return skip("calendar must be ordered and consecutive");
     }
@@ -53,14 +58,19 @@ pub fn evaluate(input: Turn) -> Decision {
     {
         return skip("published calendar has no following month");
     }
-    let Some(last) = input.calendar.get(index + 4) else {
-        return skip("calendar must cover the fourth session of the following month");
+    let Some(last) = input.calendar.get(index + settings.count(&MONTH_EXIT)) else {
+        return skip("calendar must cover the configured exit session of the following month");
     };
     if last.date.month() != first.month() {
-        return skip("calendar lacks four next-month sessions");
+        return skip("calendar does not reach the configured next-month exit session");
     }
     if last.shortened {
         return hold("planned exit is shortened");
     }
-    buy(&input.opening, 1.0, Some(Execution::DateOpen(last.date)))
+    buy(
+        &input.opening,
+        1.0,
+        Some(Execution::DateOpen(last.date)),
+        settings.number(&PARTICIPATION),
+    )
 }

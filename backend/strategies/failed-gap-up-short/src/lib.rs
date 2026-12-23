@@ -1,5 +1,6 @@
 use serde::Deserialize;
 use trend_buddy_strategy_core::intraday::*;
+use trend_buddy_strategy_core::settings::*;
 use trend_buddy_strategy_core::*;
 
 #[derive(Deserialize)]
@@ -13,37 +14,47 @@ pub struct FailedGap {
 }
 
 pub fn evaluate(input: FailedGap) -> Decision {
+    evaluate_configured(input, &Settings::default())
+}
+
+pub fn evaluate_configured(input: FailedGap, settings: &Settings) -> Decision {
     let s = input.setup;
+    let range = settings.count(&GAP_BARS);
     if !input.announcements_complete {
         return skip("incomplete announcement coverage");
     }
     if !s.eligible
         || !input.short_permitted
         || input.has_announcement
-        || s.turnover < CASH_MIN
-        || s.entries_today >= 2
+        || s.turnover < settings.number(&TURNOVER)
+        || s.entries_today >= settings.count(&GAP_LIMIT)
         || s.entered_symbol_today
     {
         return hold("ineligible or daily limit reached");
     }
-    if !s.valid(3) || !positive(input.previous_close) {
+    if !s.valid(range) || !positive(input.previous_close) {
         return skip("missing opening bars or prior close");
     }
     let prior = input.previous_close;
     let open = s.bars[0].open;
-    if open < prior * 1.015 || open > prior * 1.04 {
+    if open < prior * (1.0 + settings.number(&GAP_MIN))
+        || open > prior * (1.0 + settings.number(&GAP_MAX))
+    {
         return hold("gap outside band");
     }
-    let (high, low) = s.range(3);
+    let (high, low) = s.range(range);
     if low <= prior {
         return hold("gap already filled");
     }
-    for bar in s.bars[3..].iter().take_while(|bar| bar.minute < 630) {
+    for bar in s.bars[range..]
+        .iter()
+        .take_while(|bar| usize::from(bar.minute) < settings.count(&GAP_CUTOFF))
+    {
         if bar.low <= prior {
             return hold("gap already filled");
         }
         if bar.close < low {
-            return s.trade(bar, Side::Sell, high, prior, low - bar.close);
+            return s.trade(bar, Side::Sell, high, prior, low - bar.close, settings);
         }
     }
     hold("no failed-gap confirmation")

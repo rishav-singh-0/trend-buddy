@@ -3099,6 +3099,7 @@ dependencies = [
  "tokio",
  "tower",
  "tower-http",
+ "trend-buddy-strategy-core",
 ]
 
 [[package]]

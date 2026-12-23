@@ -9,7 +9,7 @@ This spec describes how to build and host private historical backtesting and liv
 - The local NSE sample loader reads cached one-minute candles and instrument metadata. It writes snapshot revisions directly to PostgreSQL and reuses identical revisions on reruns. [Local NSE candle sample](../README.md#local-nse-candle-sample)
 - The private workspace supports GitHub sign-in with one configured numeric account ID. Local Compose can run on loopback without GitHub configuration for development. Session expiry or logout invalidates access to private APIs.
 - Market Data can register a new NSE equity during its first JSON upload, import a declared regular session, report gaps, and reopen the immutable revision.
-- The Strategies library can read and save SMA presets and list point-in-time research evaluators. Standalone backtesting is not yet available. Legacy run records and worker artifacts are retained in storage but no longer exposed or used.
+- The Strategies library configures SMA and eight cash-equity research strategies from backend definitions. It saves versioned presets and can hand an immutable selection of parameters and symbols to Backtest setup. The two futures strategies remain research-only. Standalone backtesting is available for SMA through a batch worker and a separate saved-run store. Legacy Replay run records and worker artifacts remain untouched.
 - Recorded paper trading uses one persisted playback clock and quote budget across two compiled example strategies. The workflow covers IOC fills, fund reservations, gap and restart reconciliation, soft close and square-off. The bundled quote recording is synthetic. Its cash ledger uses gross fills and immediate simulated proceeds. Broker credit, fees, and the live feed adapter remain to be integrated.
 
 ## Implementation layers
@@ -36,6 +36,12 @@ Strategies and Backtest setup render configuration from the backend's [version-s
 Add more strategy implementations before choosing the first standalone Backtest API slice. Use those strategies' actual input and execution needs to define the launch contract; do not take the SMA request shape as the generic contract.
 
 Implement Backtests behind their own command and result APIs. Run simulations in batches on the server and measure start-to-result time using representative workloads with a known strategy, symbol pool, date range, and candle count.
+
+The first slice registers SMA as the validation adapter. The command pins a strategy/version, effective parameters, ordered stock pool with immutable candle revisions, cash and cost inputs, and the deployed binary checksum. A version-specific adapter validates and loads observations and returns a batch result; the worker owns queueing and atomic publication of the result and event stream. The optional named observations object is adapter-validated; SMA rejects it because this version only needs candles. A future event-driven strategy can require separate immutable input revisions rather than pretending those inputs are candle fields.
+
+SMA reuses the verified native next-open market path without restoring Replay endpoints or cursors. This version uses one share per entry, adverse fixed slippage and a fixed charge per fill. The comparison uses whole shares with equal starting cash per symbol. A revision with a declared calendar uses the declared sessions; older archives without one disclose observed-session-only coverage. Runs interrupted by a restart are marked failed, with a same-build rerun available. Historical broker tariffs, durable build retention across upgrades, pre-range indicator warm-up, and execution adapters for the eight research strategies are not part of this first slice.
+
+In a local debug build with disposable TimescaleDB, a cold SMA run with 2/7 lookbacks, one synthetic symbol, 261 sessions (97,875 one-minute candles), ₹100,000 starting cash, and zero costs took 10.85 seconds from submission to the saved result. It persisted 127,622 events. This is a measured fixture, not a production latency target.
 
 ### Generated strategy authoring
 

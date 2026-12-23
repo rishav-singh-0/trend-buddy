@@ -1,5 +1,6 @@
 use serde::Deserialize;
 use trend_buddy_strategy_core::portfolios::*;
+use trend_buddy_strategy_core::settings::*;
 use trend_buddy_strategy_core::*;
 
 #[derive(Deserialize)]
@@ -16,29 +17,45 @@ pub struct Momentum {
 }
 
 pub fn evaluate(input: Momentum) -> Decision {
+    evaluate_configured(input, &Settings::default())
+}
+
+const TRADING_SESSIONS_PER_YEAR: f64 = 252.0;
+
+pub fn evaluate_configured(input: Momentum, settings: &Settings) -> Decision {
     if !input.month_end {
         return hold("not a month-end close");
     }
     if !unique(input.members.iter().map(|m| &m.member)) {
         return skip("duplicate universe member");
     }
+    let lookback = settings.count(&MOMENTUM_LOOKBACK);
+    let end = lookback - settings.count(&MOMENTUM_SKIP);
     let mut scored = Vec::new();
     for row in &input.members {
         let closes = &row.total_return_closes;
-        if !row.member.eligible() || closes.len() != 253 || !prices(closes) {
+        if !row.member.eligible(settings.number(&TURNOVER))
+            || closes.len() != lookback + 1
+            || !prices(closes)
+        {
             continue;
         }
-        let returns: Vec<_> = closes[..=231]
+        let returns: Vec<_> = closes[..=end]
             .windows(2)
             .map(|w| w[1].ln() - w[0].ln())
             .collect();
-        let volatility = sd(&returns) * 252_f64.sqrt();
-        let score = (closes[231] / closes[0] - 1.0) / volatility;
+        let volatility = sd(&returns) * TRADING_SESSIONS_PER_YEAR.sqrt();
+        let score = (closes[end] / closes[0] - 1.0) / volatility;
         if positive(volatility) && positive(score) {
             scored.push((&row.member, score));
         }
     }
-    select(scored, 20, 4)
+    select(
+        scored,
+        settings.count(&MOMENTUM_LIMIT),
+        settings.count(&MOMENTUM_SECTOR),
+        settings.number(&PARTICIPATION),
+    )
 }
 
 #[cfg(test)]

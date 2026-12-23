@@ -1,8 +1,38 @@
-export type Lookbacks = { fastPeriod: number; slowPeriod: number }
+export type Parameters = Record<string, number>
+export type Field = {
+  key: string
+  label: string
+  unit: string
+  default: number
+  min: number
+  max: number
+  integer: boolean
+  advanced: boolean
+}
+export type Definition = {
+  id: string
+  label: string
+  version: number
+  summary: string
+  requires: string
+  fields: Field[]
+  fixedSymbol: string | null
+  constraints: [lower: string, gap: number, upper: string][]
+  strictConstraints: [lower: string, upper: string][]
+  research: boolean
+}
+export type Catalog = { strategies: Definition[]; defaultPreset: string }
+export type Preset = { name: string; parameters: Parameters }
 
-export function validateLookbacks(fastPeriod?: number, slowPeriod?: number): Lookbacks | undefined {
-  if (fastPeriod === undefined || slowPeriod === undefined
-    || !Number.isInteger(fastPeriod) || !Number.isInteger(slowPeriod)
-    || fastPeriod < 1 || fastPeriod >= slowPeriod || slowPeriod > 375) return undefined
-  return { fastPeriod, slowPeriod }
+export function validateParameters(definition: Definition, values: Partial<Parameters>): Parameters | undefined {
+  const result: Parameters = {}
+  for (const field of definition.fields) {
+    const value = values[field.key]
+    if (value === undefined || !Number.isFinite(value) || value < field.min || value > field.max
+      || (field.integer && !Number.isInteger(value))) return undefined
+    result[field.key] = value
+  }
+  if (definition.constraints.some(([lower, gap, upper]) => result[lower] + gap > result[upper])
+    || definition.strictConstraints.some(([lower, upper]) => result[lower] >= result[upper])) return undefined
+  return result
 }

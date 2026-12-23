@@ -14,7 +14,7 @@ use sqlx::{FromRow, PgConnection, PgPool, Postgres, QueryBuilder, Transaction};
 use crate::market_data::{self, StoredCandle};
 
 const MINUTE: i64 = 60;
-pub(crate) const REGULAR_MINUTES: usize = 375;
+use trend_buddy_strategy_core::intraday::REGULAR_MINUTES;
 const MAX_UPLOAD_ROWS: usize = REGULAR_MINUTES * 2;
 // See the exchange source links in backend/README.md.
 const RANGE_CALENDAR_ID: &str = "nse-cm-2026-11-23-to-30-v1";
@@ -221,7 +221,7 @@ pub struct PublishedSnapshot {
 
 #[derive(Serialize)]
 pub struct ErrorBody {
-    error: String,
+    pub(crate) error: String,
 }
 
 pub(crate) type ApiError = (StatusCode, Json<ErrorBody>);
@@ -584,18 +584,17 @@ async fn read(
     )))
 }
 
-pub(crate) async fn resolve(
+pub(crate) async fn lookup_revision(
     connection: &mut PgConnection,
     revision: &str,
-    date: Option<NaiveDate>,
-) -> Result<(StoredSnapshot, Session), ApiError> {
+) -> Result<StoredSnapshot, ApiError> {
     if revision.len() != 64 || !revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
             "Provide a 64-digit hexadecimal revision",
         ));
     }
-    let mut stored: StoredSnapshot = sqlx::query_as(
+    sqlx::query_as(
         "SELECT revision.id AS revision_id, series.id AS series_id, coverage.starts_at,
                 coverage.ends_at, ranges.calendar_id, ranges.calendar_source, instrument.symbol,
                 instrument.currency, source.code AS source,
@@ -620,7 +619,15 @@ pub(crate) async fn resolve(
     .fetch_optional(&mut *connection)
     .await
     .map_err(database_error)?
-    .ok_or_else(not_found)?;
+    .ok_or_else(not_found)
+}
+
+pub(crate) async fn resolve(
+    connection: &mut PgConnection,
+    revision: &str,
+    date: Option<NaiveDate>,
+) -> Result<(StoredSnapshot, Session), ApiError> {
+    let mut stored = lookup_revision(connection, revision).await?;
 
     // A regular NSE session opens and closes on the same calendar date in UTC and IST.
     let session = if let Some(calendar_id) = stored.calendar_id.take() {
@@ -683,6 +690,68 @@ pub(crate) async fn resolve(
     };
 
     Ok((stored, session))
+}
+
+/// Resolve a date range without assuming its endpoints are trading days.
+pub(crate) async fn backtest_range(
+    connection: &mut PgConnection,
+    revision: &str,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<(StoredSnapshot, Vec<StoredCandle>, Vec<Session>, String), ApiError> {
+    let stored = lookup_revision(connection, revision).await?;
+    let first = stored.starts_at.date_naive();
+    let last = (stored.ends_at - Duration::seconds(1)).date_naive();
+    if from < first || to > last {
+        return Err(api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Snapshot does not cover the requested dates",
+        ));
+    }
+    let start = Session::regular(from).starts_at.max(stored.starts_at);
+    let end = Session::regular(to).ends_at.min(stored.ends_at);
+    let candles =
+        market_data::read_candles(connection, stored.revision_id, stored.series_id, start, end)
+            .await
+            .map_err(database_error)?;
+    let (sessions, calendar) = if let Some(id) = &stored.calendar_id {
+        let days: Vec<RangeDay> = sqlx::query_as(
+            "SELECT session_date, starts_at, ends_at FROM snapshot_range_days
+             WHERE snapshot_revision_id = $1 AND session_date BETWEEN $2 AND $3 ORDER BY session_date",
+        ).bind(stored.revision_id).bind(from).bind(to).fetch_all(&mut *connection)
+            .await.map_err(database_error)?;
+        let sessions = days
+            .into_iter()
+            .filter_map(|day| {
+                Some(Session {
+                    date: day.session_date,
+                    starts_at: day.starts_at?,
+                    ends_at: day.ends_at?,
+                })
+            })
+            .collect();
+        (sessions, id.clone())
+    } else if first == last {
+        (
+            vec![Session {
+                date: first,
+                starts_at: stored.starts_at,
+                ends_at: stored.ends_at,
+            }],
+            "single-snapshot-session-v1".into(),
+        )
+    } else {
+        // Old archive revisions have no exchange calendar. Do not label unknown dates as holidays.
+        let dates: std::collections::BTreeSet<_> = candles
+            .iter()
+            .map(|candle| candle.starts_at.date_naive())
+            .collect();
+        (
+            dates.into_iter().map(Session::regular).collect(),
+            "archive-observed-sessions-v1".into(),
+        )
+    };
+    Ok((stored, candles, sessions, calendar))
 }
 
 type DailyInput<'a> = (Session, &'a [UploadCandle]);

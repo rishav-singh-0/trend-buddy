@@ -1,6 +1,7 @@
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use trend_buddy_strategy_core::events::*;
+use trend_buddy_strategy_core::settings::*;
 use trend_buddy_strategy_core::*;
 
 #[derive(Deserialize)]
@@ -39,6 +40,10 @@ struct AdditionPosition {
 }
 
 pub fn evaluate(input: Additions) -> Decision {
+    evaluate_configured(input, &Settings::default())
+}
+
+pub fn evaluate_configured(input: Additions, settings: &Settings) -> Decision {
     if !input
         .opens
         .iter()
@@ -83,15 +88,17 @@ pub fn evaluate(input: Additions) -> Decision {
             !n.cancelled
                 && !held.contains(&n.symbol)
                 && n.turnover.is_finite()
-                && n.turnover >= CASH_MIN
-                && n.exit_session().saturating_sub(input.session) >= 5
+                && n.turnover >= settings.number(&TURNOVER)
+                && n.exit_session().saturating_sub(input.session)
+                    >= settings.count(&ADDITIONS_LEAD) as u32
                 && first_open(&input.opens, n.published).is_some_and(|o| o.session == input.session)
         })
         .collect();
     let weight = if eligible.is_empty() {
         0.0
     } else {
-        ((0.20_f64 - exposure).max(0.0) / eligible.len() as f64).min(0.05)
+        ((settings.number(&ADDITIONS_CAP) - exposure).max(0.0) / eligible.len() as f64)
+            .min(settings.number(&EVENT_WEIGHT))
     };
     let entries = if weight > 0.0 {
         eligible
@@ -102,7 +109,7 @@ pub fn evaluate(input: Additions) -> Decision {
                     symbol: n.symbol,
                     weight,
                     score: 0.0,
-                    max_notional: Some(n.turnover * 0.01),
+                    max_notional: Some(n.turnover * settings.number(&PARTICIPATION)),
                     exit_at: Some(Execution::SessionOpen(exit_session)),
                 }
             })

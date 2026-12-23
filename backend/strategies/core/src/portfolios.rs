@@ -9,15 +9,20 @@ pub struct Member {
 }
 
 impl Member {
-    pub fn eligible(&self) -> bool {
+    pub fn eligible(&self, min_turnover: f64) -> bool {
         !self.symbol.is_empty()
             && !self.sector.is_empty()
             && self.turnover.is_finite()
-            && self.turnover >= CASH_MIN
+            && self.turnover >= min_turnover
     }
 }
 
-pub fn select(mut scored: Vec<(&Member, f64)>, limit: usize, sector_limit: usize) -> Decision {
+pub fn select(
+    mut scored: Vec<(&Member, f64)>,
+    limit: usize,
+    sector_limit: usize,
+    turnover_cap: f64,
+) -> Decision {
     scored.sort_by(|(a, x), (b, y)| y.total_cmp(x).then(a.symbol.cmp(&b.symbol)));
     let mut sectors = BTreeMap::new();
     let targets = scored
@@ -32,7 +37,7 @@ pub fn select(mut scored: Vec<(&Member, f64)>, limit: usize, sector_limit: usize
                 symbol: member.symbol.clone(),
                 weight: 1.0 / limit as f64,
                 score,
-                max_notional: Some(member.turnover * 0.01),
+                max_notional: Some(member.turnover * turnover_cap),
                 exit_at: None,
             })
         })

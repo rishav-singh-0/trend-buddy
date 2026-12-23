@@ -185,10 +185,16 @@ impl Quote {
 pub fn run<Input: serde::de::DeserializeOwned>(
     evaluate: impl FnOnce(Input) -> Decision,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    run_checked(|input| Ok(evaluate(input)))
+}
+
+fn run_checked<Input: serde::de::DeserializeOwned>(
+    evaluate: impl FnOnce(Input) -> Result<Decision, Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::Write;
     let input = serde_json::from_reader(std::io::stdin().lock())?;
     let mut output = std::io::stdout().lock();
-    serde_json::to_writer(&mut output, &evaluate(input))?;
+    serde_json::to_writer(&mut output, &evaluate(input)?)?;
     writeln!(output)?;
     Ok(())
 }
@@ -197,3 +203,5 @@ pub mod etf;
 pub mod events;
 pub mod intraday;
 pub mod portfolios;
+
+pub mod settings;

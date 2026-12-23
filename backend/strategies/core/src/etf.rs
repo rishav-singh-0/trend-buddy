@@ -11,7 +11,7 @@ pub struct EtfOpen {
 }
 
 impl EtfOpen {
-    fn quantity(&self) -> u64 {
+    fn quantity(&self, turnover_cap: f64) -> u64 {
         if !self.tradable
             || !prices(&[self.price, self.turnover, self.available_cash])
             || !self.fee_reserve.is_finite()
@@ -19,14 +19,17 @@ impl EtfOpen {
         {
             return 0;
         }
-        units(((self.available_cash - self.fee_reserve).min(self.turnover * 0.01)) / self.price)
+        units(
+            ((self.available_cash - self.fee_reserve).min(self.turnover * turnover_cap))
+                / self.price,
+        )
     }
 }
 
 pub const ETF: &str = "NIFTYBEES";
 
-pub fn buy(open: &EtfOpen, score: f64, exit_at: Option<Execution>) -> Decision {
-    let quantity = open.quantity();
+pub fn buy(open: &EtfOpen, score: f64, exit_at: Option<Execution>, turnover_cap: f64) -> Decision {
+    let quantity = open.quantity(turnover_cap);
     if quantity == 0 {
         return hold("ETF opening unavailable or no affordable units");
     }

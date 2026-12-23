@@ -1,9 +1,9 @@
 #backtests {padding-top:30px;padding-bottom:95px}
 .bt-heading {display:flex;justify-content:space-between;align-items:center;gap:14px;margin-bottom:23px}
 .bt-heading .action {min-height:44px}
-#backtest-prototype {font-size:13px;animation:reveal-panel var(--motion-standard) ease both}
-#backtest-prototype h2 {font-size:17px;letter-spacing:-.025em}
-#backtest-prototype small {color:var(--muted);font-size:12px;font-weight:500}
+:is(#backtest-prototype,.bt-ledger) {font-size:13px;animation:reveal-panel var(--motion-standard) ease both}
+:is(#backtest-prototype,.bt-ledger) h2 {font-size:17px;letter-spacing:-.025em}
+:is(#backtest-prototype,.bt-ledger) small {color:var(--muted);font-size:12px;font-weight:500}
 .bt-sr {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 .bt-panel,.bt-metric {background:var(--surface);border:1px solid var(--border);border-radius:12px}
 .bt-metrics {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:20px}
@@ -16,6 +16,7 @@
 .bt-search:focus-within {outline:2px solid var(--accent);outline-offset:2px}
 .bt-search > span[aria-hidden] {font-size:21px;line-height:1}
 .bt-search input {background:transparent;color:var(--ink);border:none;min-width:0;width:100%;font:inherit;outline:none}
+:root[data-theme="dark"] .bt-search input {background:transparent}
 .bt-search input:focus-visible {outline:none}
 .bt-search input::placeholder {color:var(--muted)}
 .bt-table-scroll {overflow:auto}

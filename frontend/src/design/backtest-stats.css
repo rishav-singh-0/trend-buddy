@@ -65,7 +65,7 @@
   .stats-bin:nth-child(even) small {color:transparent}
 }
 @media print {
-  .stats .stats-back,.stats #stats-print,.stats-nav,.stats .benchmark input,.rail,.topbar {display:none!important}
+  .stats .stats-back,.stats #stats-print,.stats-nav,.stats-views,.stats .benchmark input,.rail,.topbar {display:none!important}
   .app,.stats-pair {display:block!important}
   .stats-card,.stats-heading,.stats-kpis {break-inside:avoid}
   .stats {max-width:none;padding:0;print-color-adjust:exact}

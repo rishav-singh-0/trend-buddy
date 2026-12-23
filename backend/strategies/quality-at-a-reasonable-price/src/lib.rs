@@ -1,6 +1,7 @@
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use trend_buddy_strategy_core::portfolios::*;
+use trend_buddy_strategy_core::settings::*;
 use trend_buddy_strategy_core::*;
 
 #[derive(Deserialize)]
@@ -48,6 +49,10 @@ fn sector_scores<'a>(members: &[(&'a Member, [f64; 3])]) -> Vec<(&'a Member, f64
 }
 
 pub fn evaluate(input: Quality) -> Decision {
+    evaluate_configured(input, &Settings::default())
+}
+
+pub fn evaluate_configured(input: Quality, settings: &Settings) -> Decision {
     if !input.quarter_end {
         return hold("not a quarter-end close");
     }
@@ -57,7 +62,7 @@ pub fn evaluate(input: Quality) -> Decision {
     let mut sectors = BTreeMap::<_, Vec<_>>::new();
     for row in &input.members {
         let profit: f64 = row.quarterly_profit.iter().sum();
-        if !row.member.eligible()
+        if !row.member.eligible(settings.number(&TURNOVER))
             || row.financial_sector
             || !positive(profit)
             || !prices(&row.year_end_equity)
@@ -82,10 +87,15 @@ pub fn evaluate(input: Quality) -> Decision {
     }
     let scores = sectors
         .values()
-        .filter(|members| members.len() >= 5)
+        .filter(|members| members.len() >= settings.count(&SECTOR_SAMPLE))
         .flat_map(|members| sector_scores(members))
         .collect();
-    select(scores, 25, 5)
+    select(
+        scores,
+        settings.count(&QUALITY_LIMIT),
+        settings.count(&QUALITY_SECTOR),
+        settings.number(&PARTICIPATION),
+    )
 }
 
 #[cfg(test)]

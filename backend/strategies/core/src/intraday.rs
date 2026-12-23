@@ -1,4 +1,10 @@
 use super::*;
+use crate::settings::*;
+
+pub const REGULAR_MINUTES: usize = 375;
+const SESSION_OPEN_MINUTE: u16 = 9 * 60 + 15;
+const BAR_MINUTES: u16 = 5;
+const LAST_FLATTEN_MINUTE: u16 = 15 * 60 + 10;
 
 #[derive(Deserialize)]
 pub struct Bar {
@@ -9,7 +15,7 @@ pub struct Bar {
     pub low: f64,
     pub close: f64,
     pub volume: f64,
-    // Exactly 20 earlier valid same-slot observations, if available.
+    // Earlier valid same-slot observations, if available.
     pub prior_volumes: Vec<f64>,
 }
 
@@ -21,15 +27,15 @@ impl Bar {
             && self.volume.is_finite()
             && self.volume >= 0.0
     }
+}
 
-    pub fn median_volume(&self) -> Option<f64> {
-        if self.prior_volumes.len() != 20 || !prices(&self.prior_volumes) {
-            return None;
-        }
-        let mut volumes = self.prior_volumes.clone();
-        volumes.sort_by(f64::total_cmp);
-        Some((volumes[9] + volumes[10]) / 2.0)
+pub fn median_volume(volumes: &[f64], count: usize) -> Option<f64> {
+    if volumes.len() != count || !prices(volumes) {
+        return None;
     }
+    let mut volumes = volumes.to_vec();
+    volumes.sort_by(f64::total_cmp);
+    Some(volumes[(count - 1) / 2] / 2.0 + volumes[count / 2] / 2.0)
 }
 
 #[derive(Deserialize)]
@@ -59,12 +65,10 @@ pub struct Opening {
 impl Setup {
     pub fn valid(&self, opening_bars: usize) -> bool {
         self.bars.len() >= opening_bars
-            && self.bars.len() <= 75
-            && self
-                .bars
-                .iter()
-                .enumerate()
-                .all(|(i, bar)| bar.valid() && bar.minute == 555 + 5 * i as u16)
+            && self.bars.len() <= REGULAR_MINUTES / usize::from(BAR_MINUTES)
+            && self.bars.iter().enumerate().all(|(i, bar)| {
+                bar.valid() && bar.minute == SESSION_OPEN_MINUTE + BAR_MINUTES * i as u16
+            })
             && positive(self.start_equity)
             && self.turnover.is_finite()
             && (0.0..1.0).contains(&self.slippage)
@@ -80,46 +84,60 @@ impl Setup {
         (high, low)
     }
 
-    pub fn trade(&self, bar: &Bar, side: Side, stop: f64, reference: f64, score: f64) -> Decision {
+    pub fn trade(
+        &self,
+        bar: &Bar,
+        side: Side,
+        stop: f64,
+        reference: f64,
+        score: f64,
+        settings: &Settings,
+    ) -> Decision {
         let Some(open) = &self.entry else {
             return Decision::Signal { score };
         };
-        let flatten = self.flatten_minute.min(910);
+        let flatten = self.flatten_minute.min(LAST_FLATTEN_MINUTE);
         if !open.tradable
-            || open.minute != bar.minute + 5
+            || open.minute != bar.minute + BAR_MINUTES
             || open.minute >= flatten
             || !prices(&[open.price, open.available_notional])
         {
             return hold("scheduled entry unavailable");
         }
-        if open.prior_volumes.len() != 20 || !prices(&open.prior_volumes) {
-            return skip("entry slot needs 20 earlier volume observations");
-        }
-        let mut volumes = open.prior_volumes.clone();
-        volumes.sort_by(f64::total_cmp);
-        let slot_cap = (volumes[9] + volumes[10]) * 0.025;
+        let Some(median) = median_volume(&open.prior_volumes, settings.count(&VOLUME_LOOKBACK))
+        else {
+            return skip("entry slot needs earlier same-slot volume observations");
+        };
+        let slot_cap = median * settings.number(&SLOT_CAP);
         let (price, risk, target, priority) = match side {
             Side::Buy => {
                 let price = open.price * (1.0 + self.slippage);
-                if open.price <= stop || open.price > reference * 1.005 {
+                if open.price <= stop
+                    || open.price > reference * (1.0 + settings.number(&ENTRY_BAND))
+                {
                     return hold("opening price outside breakout entry band");
                 }
-                (price, price - stop, price + 2.0 * (price - stop), score)
+                (
+                    price,
+                    price - stop,
+                    price + settings.number(&REWARD) * (price - stop),
+                    score,
+                )
             }
             Side::Sell => {
                 let price = open.price * (1.0 - self.slippage);
                 let risk = stop - price;
                 let reward = price - reference;
-                if risk <= 0.0 || reward < risk {
+                if risk <= 0.0 || reward < risk * settings.number(&SHORT_REWARD) {
                     return hold("short opening reward does not cover risk");
                 }
                 (price, risk, reference, reward / risk)
             }
         };
         let quantity = units(
-            (self.start_equity * 0.0025 / risk)
-                .min(self.start_equity * 0.10 / price)
-                .min(self.turnover * 0.01 / price)
+            (self.start_equity * settings.number(&TRADE_RISK) / risk)
+                .min(self.start_equity * settings.number(&TRADE_CAP) / price)
+                .min(self.turnover * settings.number(&PARTICIPATION) / price)
                 .min(open.available_notional / price)
                 .min(slot_cap),
         );
@@ -165,7 +183,7 @@ pub fn manage(p: Position) -> Decision {
         Side::Buy => (p.bar.low <= p.stop, p.bar.high >= p.target),
         Side::Sell => (p.bar.high >= p.stop, p.bar.low <= p.target),
     };
-    let (reason, price) = if p.bar.minute >= p.flatten_minute.min(910) {
+    let (reason, price) = if p.bar.minute >= p.flatten_minute.min(LAST_FLATTEN_MINUTE) {
         ("flatten", p.bar.open)
     } else if stop {
         (

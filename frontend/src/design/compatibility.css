@@ -23,6 +23,7 @@ button:disabled { cursor: not-allowed; }
 .deploy-preview > :is(.page-heading, .paper-feedback, .order-layout, .run-layout, .paper-layout) { margin-block: 0 14px; }
 .workspace-content > :is(.holdings-summary, .insights) { margin-bottom: 0; }
 .strategy-preview { padding-inline: 0; }
+.workspace-content:has(> .stats) { padding: 0; }
 .workspace-content .stats { width: 100%; margin-inline: auto; }
 :root[data-theme="dark"] .topbar,
 :root[data-theme="dark"] .top-dropdown { color: var(--ink); }

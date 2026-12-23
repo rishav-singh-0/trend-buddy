@@ -35,6 +35,13 @@ specific data requirements.
   data requirements. `POST /api/strategies/research/evaluate` takes
   `{"strategy":"<id>","input":{...}}`. Both use the application's existing
   API authorization.
+- `GET /api/strategies/catalog` publishes versioned parameter definitions and
+  symbol requirements. SMA and the eight cash-equity strategies support versioned
+  presets at `/api/strategies/{id}/versions/{version}/presets`. An evaluator's
+  input may include a `parameters` object keyed by the published fields; omitted
+  fields use that version's defaults. Send only the saved preset's `parameters`,
+  not the preset name or the entire preset record. Parameters never stand in for
+  point-in-time observations.
 - The request structs in the [strategy crates](../../strategies/) define the shapes. For pairs,
   use phases `form`, `close`, `open`, and `timed_exit`. For basis, use
   `scan` and `manage`; for breadth, use `close` and `open`. The caller

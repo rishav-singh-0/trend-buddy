@@ -1,3 +1,6 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    trend_buddy_strategy_core::run(post_earnings_drift::evaluate)
+    trend_buddy_strategy_core::settings::run_configured(
+        env!("CARGO_PKG_NAME"),
+        post_earnings_drift::evaluate_configured,
+    )
 }

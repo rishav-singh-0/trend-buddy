@@ -49,7 +49,9 @@ An identical import reuses the existing revision. A corrected upload is stored a
 
 ### Historical backtesting
 
-Standalone Backtests is not yet available. Use **Strategies** to manage SMA presets and **Market Data** to import candles and inspect coverage.
+In **Strategies**, configure SMA and choose a stock pool. Continue to **Backtest setup**, select snapshot revisions and dates, enter starting capital, fixed charges and slippage, then select **Start backtest**. **Backtests** shows queued, running, and saved results, including the buy-and-hold comparison and decision trace. Same-input reruns require the original deployed build.
+
+SMA is the first enabled adapter. The eight cash-equity research strategies can be configured, but do not yet have historical execution adapters. Archive snapshots without a pinned calendar use observed session dates and cannot identify completely missing sessions.
 
 ### Recorded paper trading
 

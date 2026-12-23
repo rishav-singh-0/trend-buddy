@@ -1,22 +1,18 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte'
-  import { validateLookbacks, type Lookbacks } from './strategy-settings'
+  import { validateParameters, type Catalog, type Definition, type Field, type Parameters, type Preset } from './strategy-settings'
+  import type { Capabilities } from './backtests'
   import type { SnapshotCatalogEntry } from './market-data'
 
-  type Preset = Lookbacks & { name: string }
-  type Catalog = { strategy: string; presets: Preset[] }
-  type Definition = { id: string; version: number; requires: string }
   type Basket = { name: string; symbols: string[] }
-  type Card = { id: string; label: string; version?: number; requires?: string }
+  type Card = { id: string; label: string; versions: Definition[] }
 
   let { onSignedOut }: { onSignedOut: () => void } = $props()
   const request = new AbortController()
   const params = new URLSearchParams(location.search)
   const slug = location.pathname.match(/^\/strategies\/([^/]+)\/?$/)?.[1]
-  const sma = { id: 'infosys-sma-cross-v1', label: 'SMA crossover' }
-  const title = (id: string) => id.replaceAll('_', ' ').replace(/^./, letter => letter.toUpperCase())
   let catalog = $state.raw<Catalog>()
-  let research = $state.raw<Definition[]>()
+  let capabilities = $state.raw<Capabilities>()
   let snapshots = $state.raw<SnapshotCatalogEntry[]>()
   let failed = $state<string[]>([])
   let loading = $state(true)
@@ -27,8 +23,12 @@
   let baskets = $state<Basket[]>([])
   let active = $state<Card>()
   let preset = $state('')
-  let fast = $state<number>()
-  let slow = $state<number>()
+  let selectedVersion = $state<number>()
+  let presets = $state<Preset[]>([])
+  let loadingPresets = $state(false)
+  let presetError = $state(false)
+  let parameters = $state<Partial<Parameters>>({})
+  let advancedFields = $state(false)
   let source = $state('symbols')
   let symbols = $state<string[]>([])
   let basket = $state('')
@@ -43,15 +43,42 @@
   let configuration: HTMLDialogElement
   let generate: HTMLDialogElement
 
-  let cards = $derived([
-    ...(catalog ? [sma] : []),
-    ...(research ?? []).map(item => ({ ...item, label: title(item.id) })),
-  ])
+  let cards = $derived.by(() => {
+    const groups = new Map<string, Card>()
+    for (const item of catalog?.strategies ?? []) {
+      const card = groups.get(item.id) ?? { id: item.id, label: item.label, versions: [] }
+      card.versions.push(item)
+      groups.set(item.id, card)
+    }
+    for (const card of groups.values()) card.versions.sort((a, b) => b.version - a.version)
+    return [...groups.values()]
+  })
   let shown = $derived(cards.filter(card => (scope === 'all' || favorites.includes(card.id)) &&
     `${card.label} ${card.id}`.toLowerCase().includes(search.trim().toLowerCase())))
+  let definition = $derived(active?.versions.find(item => item.version === selectedVersion))
+  let defaultPreset = $derived(catalog?.defaultPreset ?? '')
   let availableSymbols = $derived([...new Set(snapshots?.map(item => item.symbol))].sort())
-  let effectiveSymbols = $derived(source === 'group' ? baskets.find(item => item.name === basket)?.symbols ?? [] : symbols)
-  let lookbacks = $derived(validateLookbacks(fast, slow))
+  let effectiveSymbols = $derived(definition?.fixedSymbol ? [definition.fixedSymbol]
+    : source === 'group' ? (baskets.find(item => item.name === basket)?.symbols ?? []) : symbols)
+  let effective = $derived(definition && validateParameters(definition, parameters))
+  let modified = $derived(presets.some(item => item.name === preset &&
+    definition?.fields.some(field => item.parameters[field.key] !== parameters[field.key])))
+
+  function presetUrl(item: Definition) {
+    return `/api/strategies/${encodeURIComponent(item.id)}/versions/${item.version}/presets`
+  }
+
+  function draftUrl(item: Definition, values: Parameters) {
+    return '/backtests/setup?' + new URLSearchParams({
+      strategy: item.id, version: String(item.version),
+      parameters: JSON.stringify(values), symbols: effectiveSymbols.join(','),
+    })
+  }
+
+  function setField(field: Field, input: HTMLInputElement) {
+    parameters[field.key] = Number.isFinite(input.valueAsNumber) ? input.valueAsNumber : undefined
+  }
+
   async function read<T>(url: string): Promise<T> {
     const result = await fetch(url, { cache: 'no-store', signal: request.signal })
     if (result.status === 401) onSignedOut()
@@ -62,8 +89,8 @@
   async function load() {
     loading = true
     const loads = [
-      ['Strategy presets', async () => { catalog = await read<Catalog>('/api/strategies/sma/presets') }],
-      ['Research catalog', async () => { research = await read<Definition[]>('/api/strategies/research') }],
+      ['Strategy catalog', async () => { catalog = await read<Catalog>('/api/strategies/catalog') }],
+      ['Backtest availability', async () => { capabilities = await read<Capabilities>('/api/backtests/capabilities') }],
       ['Available symbols', async () => { snapshots = await read<SnapshotCatalogEntry[]>('/api/market-data/snapshots') }],
     ] as const
     const results = await Promise.allSettled(loads.map(([, run]) => run()))
@@ -73,7 +100,7 @@
     const requested = cards.find(card => card.id === slug)
     if (requested && !active) {
       await tick()
-      configure(requested, params.get('preset') ?? 'Defaults')
+      configure(requested, params.get('preset') ?? undefined)
     }
   }
 
@@ -104,20 +131,45 @@
   }
 
   function selectPreset(name: string) {
-    const record = catalog?.presets.find(item => item.name === name)
+    const record = presets.find(item => item.name === name)
     preset = name
-    fast = record?.fastPeriod
-    slow = record?.slowPeriod
+    parameters = { ...record?.parameters }
     message = name && !record ? 'The requested preset is unavailable.' : ''
   }
 
-  function configure(card: Card, name = 'Defaults') {
+  let presetLoad = 0
+  async function loadVersion(item: Definition, name = defaultPreset) {
+    const token = ++presetLoad
+    selectedVersion = item.version
+    presets = []
+    preset = ''
+    parameters = {}
+    advancedFields = false
+    namingPreset = false
+    message = ''
+    presetError = false
+    loadingPresets = Boolean(item.fields.length)
+    if (!loadingPresets) return
+    try {
+      const result = await read<Preset[]>(presetUrl(item))
+      if (token !== presetLoad) return
+      presets = result
+      selectPreset(name)
+    } catch {
+      if (token === presetLoad && !request.signal.aborted) presetError = true
+    } finally {
+      if (token === presetLoad) loadingPresets = false
+    }
+  }
+
+  function configure(card: Card, name?: string) {
     active = card
-    selectPreset(name)
     symbols = []
     source = 'symbols'
     basket = ''
-    namingBasket = namingPreset = false
+    namingBasket = false
+    const item = card.versions.find(item => String(item.version) === params.get('version')) ?? card.versions[0]
+    void loadVersion(item, name)
     configuration.showModal()
   }
 
@@ -139,24 +191,34 @@
     } catch { message = 'The basket could not be saved in this browser.' }
   }
 
-  async function savePreset() {
-    if (!lookbacks || !presetName.trim() || saving) return
+  async function savePreset(method: 'POST' | 'PUT' | 'DELETE') {
+    const item = definition
+    if (!item || saving || (method !== 'DELETE' && !effective)) return
+    const name = method === 'POST' ? presetName.trim() : preset
+    if (!name || (method !== 'POST' && name === defaultPreset)) return
+    const token = presetLoad
     saving = true
     message = ''
     try {
-      const response = await fetch('/api/strategies/sma/presets', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: presetName.trim(), ...lookbacks }), signal: request.signal,
+      const url = presetUrl(item) + (method === 'POST' ? '' : '/' + encodeURIComponent(name))
+      const response = await fetch(url, {
+        method, headers: { 'Content-Type': 'application/json' },
+        body: method === 'DELETE' ? undefined : JSON.stringify(method === 'POST' ? { name, parameters: effective } : effective),
+        signal: request.signal,
       })
       if (response.status === 401) onSignedOut()
-      const result = await response.json()
-      if (!response.ok) throw new Error(result.error || 'Could not save the preset.')
-      if (catalog) catalog = { ...catalog, presets: [...catalog.presets, result] }
-      preset = result.name
+      if (!response.ok) {
+        const result = await response.json().catch(() => ({}))
+        throw new Error(result.error || 'Could not change the preset.')
+      }
+      const result: Preset | undefined = method === 'DELETE' ? undefined : await response.json()
+      if (token !== presetLoad) return
+      presets = result ? [...presets.filter(item => item.name !== result.name), result] : presets.filter(item => item.name !== name)
+      selectPreset(result?.name ?? defaultPreset)
       namingPreset = false
-      message = `Saved ${result.name}.`
+      message = result ? `Saved ${result.name}.` : `Deleted ${name}.`
     } catch (error) {
-      message = error instanceof Error ? error.message : 'Could not save the preset.'
+      if (token === presetLoad) message = error instanceof Error ? error.message : 'Could not change the preset.'
     } finally { saving = false }
   }
 
@@ -196,8 +258,9 @@
               <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 3 6 7 1-5 5 1 7-6-3-6 3 1-7-5-5 7-1z" /></svg>
             </button>
           </header>
-          <p class="strategy-market">NSE cash equity</p>
-          <p class="run-status">{card.id === sma.id ? 'No runnable build' : 'Research only · No runnable build'}</p>
+          <p class="strategy-market">{card.versions[0].summary}</p>
+          <p class="run-status">{capabilities?.versions.some(item => item.strategy === card.id && card.versions.some(version => version.version === item.version))
+            ? 'Ready to backtest' : card.versions[0].research ? 'Research evaluator' : 'Configuration only'}</p>
         </article>
       {:else}
         {#if !loading}<p class="library-empty" role="status">No matching strategies.</p>{/if}
@@ -217,21 +280,40 @@
 
   <dialog class="dialog" id="preset-dialog" bind:this={configuration} aria-labelledby="preset-title">
     <header class="preset-dialog-head">
-      <div><h2 id="preset-title">{active?.label ?? 'Strategy'}</h2><p id="preset-context">{active?.id === sma.id ? 'Configure a strategy version and stock pool' : 'Research strategy'}</p></div>
+      <div><h2 id="preset-title">{active?.label ?? 'Strategy'}</h2><p id="preset-context">{definition?.fields.length ? 'Configure a strategy version and stock pool' : 'Research strategy'}</p></div>
       <button class="action" id="close-preset" type="button" aria-label="Close dialog" onclick={() => configuration.close()}>×</button>
     </header>
     <div class="version-tools"><button class="text-action" type="button" onclick={() => generateStrategy(true)}>Generate a new version</button></div>
-    {#if active?.id === sma.id}
-      <form onsubmit={event => event.preventDefault()}>
-        <div class="preset-periods">
-          <label>Strategy version <input value={sma.id} readonly /></label>
-          <label>Preset <select value={preset} onchange={event => selectPreset(event.currentTarget.value)}>
-            {#if !catalog?.presets.some(item => item.name === preset)}<option value={preset} disabled>Preset unavailable</option>{/if}
-            {#each catalog?.presets ?? [] as item (item.name)}<option value={item.name}>{item.name}</option>{/each}
+    {#if active && definition}
+      <div class="preset-periods">
+        <label>Strategy version
+          <select value={selectedVersion} disabled={saving} onchange={event => {
+            const item = active?.versions.find(item => item.version === Number(event.currentTarget.value))
+            if (item) void loadVersion(item)
+          }}>
+            {#each active.versions as item (item.version)}<option value={item.version}>Version {item.version}</option>{/each}
+          </select>
+        </label>
+        {#if definition.fields.length && presets.length}
+          <label>Preset <select value={preset} disabled={saving} onchange={event => selectPreset(event.currentTarget.value)}>
+            {#if !presets.some(item => item.name === preset)}<option value={preset} disabled>Preset unavailable</option>{/if}
+            {#each presets as item (item.name)}<option value={item.name}>{item.name}</option>{/each}
           </select></label>
-        </div>
+        {/if}
+      </div>
+      {#if loadingPresets}
+        <p role="status">Loading presets…</p>
+      {:else if presetError}
+        <p role="alert">Presets could not load.</p>
+        <button class="action" type="button" onclick={() => definition && loadVersion(definition)}>Retry</button>
+      {/if}
+      {#if definition.fields.length}
+      <form onsubmit={event => event.preventDefault()}>
         <section class="preset-section" aria-labelledby="market-heading">
           <h3 id="market-heading">Symbols</h3>
+          {#if definition.fixedSymbol}
+            <p>This version trades {definition.fixedSymbol}.</p>
+          {:else}
           <label>Select from <select bind:value={source}><option value="symbols">Individual symbols</option><option value="group">Saved symbol basket</option></select></label>
           {#if source === 'symbols'}
             <fieldset id="symbol-choices"><legend>Available symbols</legend>
@@ -253,43 +335,68 @@
             </select></label>
             {#if !baskets.length}<p>No baskets saved in this browser.</p>{/if}
           {/if}
+          {/if}
           <p id="symbol-summary" aria-live="polite">{effectiveSymbols.length ? effectiveSymbols.join(', ') : 'No symbols selected.'}</p>
-          {#if effectiveSymbols.some(symbol => !availableSymbols.includes(symbol))}<p class="warning">Some selected symbols no longer have an available candle snapshot.</p>{/if}
+          {#if effectiveSymbols.some(symbol => !availableSymbols.includes(symbol))}<p class="warning">No candle snapshot is available for some selected symbols.</p>{/if}
         </section>
         <section class="preset-section" aria-labelledby="config-heading">
           <h3 id="config-heading">Configuration</h3>
-          <div class="preset-periods">
-            <label>Fast average (candles) <input type="number" min="1" max="374" required bind:value={fast} /></label>
-            <label>Slow average (candles) <input type="number" min="2" max="375" required bind:value={slow} /></label>
-          </div>
-          <details class="preset-section"><summary>Rules and required data</summary>
-            <p>Buys on an upward crossover, sells on a downward crossover, and closes remaining shares at the session cutoff. Requires consecutive one-minute closes.</p>
-          </details>
+          {#if presets.length}
+            <div class="preset-periods">
+              {#each definition.fields.filter(field => !field.advanced) as field (field.key)}
+                {@render numericField(field)}
+              {/each}
+            </div>
+            {#if definition.fields.some(field => field.advanced)}
+              <details class="preset-section" bind:open={advancedFields}><summary>Advanced settings</summary>
+                <div class="preset-periods">
+                  {#each definition.fields.filter(field => field.advanced) as field (field.key)}
+                    {@render numericField(field)}
+                  {/each}
+                </div>
+              </details>
+            {/if}
+          {/if}
+          <details class="preset-section"><summary>Rules and required data</summary><p>{definition.summary}</p><p>{definition.requires}</p></details>
         </section>
-        {#if !lookbacks}<p>Enter whole lookbacks with the fast average below the slow average (375 candles maximum).</p>{/if}
+        {#if presets.length && preset && !effective}
+          <p role="status">Check the allowed ranges and related settings before continuing.</p>
+        {/if}
         {#if namingPreset}
           <label>Preset name <input maxlength="80" bind:value={presetName} /></label>
         {/if}
         {#if message}<p role="status">{message}</p>{/if}
-        {#if preset && preset !== 'Defaults'}<p>Updating and deleting presets are unavailable on this deployment.</p>{/if}
-        <p>Backtesting is being rebuilt and is not currently available.</p>
+        <p>Backtest setup checks whether this strategy version can run with the selected inputs.</p>
         <footer>
-          {#if preset && preset !== 'Defaults'}<button class="action" type="button" disabled>Delete</button><button class="action" type="button" disabled>Update preset</button>{/if}
+          {#if preset && preset !== defaultPreset && presets.some(item => item.name === preset)}
+            <button class="action" type="button" disabled={saving} onclick={() => {
+              if (confirm(`Delete preset “${preset}”?`)) void savePreset('DELETE')
+            }}>Delete</button>
+            <button class="action" type="button" disabled={saving || !effective || !modified} onclick={() => savePreset('PUT')}>Update preset</button>
+          {/if}
           {#if namingPreset}
-            <button class="action" type="button" disabled={!lookbacks || !presetName.trim() || saving} onclick={savePreset}>Save preset</button>
+            <button class="action" type="button" disabled={!effective || !presetName.trim() || saving} onclick={() => savePreset('POST')}>Save preset</button>
             <button class="action" type="button" disabled={saving} onclick={() => { namingPreset = false }}>Cancel</button>
           {:else}
-            <button class="action" type="button" disabled={!lookbacks} onclick={() => { presetName = ''; namingPreset = true }}>Save as new preset</button>
+            <button class="action" type="button" disabled={!effective || saving} onclick={() => { presetName = ''; namingPreset = true }}>Save as new preset</button>
           {/if}
-          <button class="action primary" type="button" disabled>Continue to backtest</button>
+          {#if effective && effectiveSymbols.length}
+            <a class="action primary" href={draftUrl(definition, effective)}>Continue to backtest</a>
+          {:else}
+            <button class="action primary" type="button" disabled>Continue to backtest</button>
+          {/if}
         </footer>
       </form>
-    {:else if active}
-      <section class="generation-panel">
-        <h3>Version {active.version} · Research only</h3>
-        <p>Required inputs: {active.requires}.</p>
-        <p>No verified runnable build is available.</p>
-      </section>
+      {:else}
+        <section class="generation-panel"><p>{definition.summary}</p><p>{definition.requires}</p><p>No configurable cash-equity version is available.</p></section>
+      {/if}
     {/if}
   </dialog>
 </div>
+
+{#snippet numericField(field: Field)}
+  <label>{field.label}{field.unit ? ` (${field.unit})` : ''}
+    <input type="number" min={field.min} max={field.max} step={field.integer ? 1 : 'any'} required
+      disabled={saving} value={parameters[field.key]} oninput={event => setField(field, event.currentTarget)} />
+  </label>
+{/snippet}

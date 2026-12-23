@@ -13,6 +13,7 @@ use tokio::net::TcpListener;
 use tower_http::services::{ServeDir, ServeFile};
 
 mod auth;
+mod backtests;
 mod broker;
 mod market_data;
 mod paper_matcher;
@@ -36,6 +37,7 @@ fn app(pool: PgPool, auth: auth::Auth) -> Router {
         .fallback(|| async { StatusCode::NOT_FOUND })
         .with_state(pool.clone())
         .merge(strategy_presets::routes(pool.clone()))
+        .merge(backtests::routes(pool.clone()))
         .merge(paper_runs::routes(pool.clone()))
         .merge(broker::routes(pool.clone()))
         .merge(strategies::routes())
@@ -98,6 +100,7 @@ async fn main() -> Result<()> {
         .await
         .context("Could not migrate the market data database")?;
     paper_runs::start_worker(pool.clone()).await?;
+    backtests::start_worker(pool.clone()).await?;
 
     let listener = TcpListener::bind((bind_host.as_str(), port))
         .await

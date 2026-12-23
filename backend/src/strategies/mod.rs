@@ -6,9 +6,10 @@ use axum::{
     http::StatusCode,
     routing::{get, post},
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 use tokio::{io::AsyncWriteExt, process::Command};
+use trend_buddy_strategy_core::settings::CATALOG;
 
 #[derive(Deserialize)]
 struct Request {
@@ -26,16 +27,16 @@ async fn evaluate(Json(request): Json<Request>) -> Result<Json<Value>, ApiError>
     let (id, args): (&str, &[&str]) = if request.strategy == "intraday_exit" {
         ("opening_range_breakout", &["--exit"])
     } else {
-        let (id, _) = CATALOG
+        let definition = CATALOG
             .iter()
-            .find(|(id, _)| *id == request.strategy)
+            .find(|definition| definition.research && definition.id == request.strategy)
             .ok_or_else(|| {
                 error(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "Unknown research strategy",
                 )
             })?;
-        (id, &[])
+        (definition.id, &[])
     };
     let executable = std::env::current_exe().map_err(|_| unavailable())?;
     let binary = executable.with_file_name(id.replace('_', "-"));
@@ -88,73 +89,16 @@ async fn run_strategy(binary: &Path, args: &[&str], input: &str) -> Result<Value
     .map_err(|_| error(StatusCode::GATEWAY_TIMEOUT, "Research strategy timed out"))?
 }
 
-#[derive(Serialize)]
-struct Definition {
-    id: &'static str,
-    version: u32,
-    requires: &'static str,
-}
-
-const CATALOG: &[(&str, &str)] = &[
-    (
-        "opening_range_breakout",
-        "Nifty 100 EQ, five-minute bars, slot volume, executable open",
-    ),
-    (
-        "failed_gap_up_short",
-        "F&O EQ, five-minute bars, previous close, announcements, broker eligibility",
-    ),
-    (
-        "cointegrated_pairs",
-        "industry and F&O universe, 252 split-adjusted closes, futures quotes and margin",
-    ),
-    (
-        "quality_at_a_reasonable_price",
-        "quarter-end Nifty 500 EQ, sectors, filing vintages, shares and closing prices",
-    ),
-    (
-        "risk_adjusted_momentum",
-        "month-end Nifty 200 EQ, sectors, 253 total-return closes",
-    ),
-    (
-        "post_earnings_drift",
-        "Nifty 500 EQ, comparable EPS vintages, dissemination timestamps, exchange opens",
-    ),
-    (
-        "nifty50_additions",
-        "periodic notice vintages, effective/implementation sessions, liquidity and exchange opens",
-    ),
-    (
-        "turn_of_the_month",
-        "published exchange calendar, NIFTYBEES opens, turnover and fees",
-    ),
-    (
-        "cash_futures_basis",
-        "synchronized cash/futures quotes, contract history, costs, financing and margin",
-    ),
-    (
-        "market_breadth",
-        "weekly Nifty 500 membership, 200 adjusted closes per member, NIFTYBEES execution inputs",
-    ),
-];
-
 pub fn routes() -> Router {
     Router::new()
-        .route(
-            "/strategies/research",
-            get(|| async {
-                Json(
-                    CATALOG
-                        .iter()
-                        .map(|&(id, requires)| Definition {
-                            id,
-                            version: 1,
-                            requires,
-                        })
-                        .collect::<Vec<_>>(),
-                )
-            }),
-        )
+        .route("/strategies/catalog", get(|| async {
+            Json(serde_json::json!({ "strategies": CATALOG, "defaultPreset": trend_buddy_strategy_core::settings::DEFAULT_PRESET }))
+        }))
+        .route("/strategies/research", get(|| async {
+            Json(CATALOG.iter().filter(|item| item.research).map(|item| {
+                serde_json::json!({ "id": item.id, "version": item.version, "requires": item.requires })
+            }).collect::<Vec<_>>())
+        }))
         .route("/strategies/research/evaluate", post(evaluate))
 }
 
@@ -182,6 +126,25 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let catalog: Value = serde_json::from_slice(&to_bytes(response.into_body(), 8192).await?)?;
         assert_eq!(catalog.as_array().unwrap().len(), 10);
+        let response = router
+            .clone()
+            .oneshot(
+                Request::get("/api/strategies/catalog")
+                    .header("Host", "127.0.0.1:8080")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let catalog: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 128 * 1024).await?)?;
+        let versions = catalog["strategies"].as_array().unwrap();
+        assert_eq!(
+            versions
+                .iter()
+                .filter(|item| !item["fields"].as_array().unwrap().is_empty())
+                .count(),
+            9
+        );
         let input = json!({"strategy": "../not-a-strategy", "input": {}});
         let response = router
             .oneshot(
