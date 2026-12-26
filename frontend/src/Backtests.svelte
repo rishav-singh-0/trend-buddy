@@ -3,7 +3,7 @@
   import BacktestReport from './BacktestReport.svelte'
   import TradeExplorer from './TradeExplorer.svelte'
   import type { Catalog } from './strategy-settings'
-  import { backtestRequest, candleInterval, dateTime, inr, runUrl, setupUrl, type EventRow, type Run } from './backtests'
+  import { backtestRequest, backtestStatuses as statuses, isBacktestActive as active, candleInterval, dateTime, inr, runUrl, setupUrl, type EventRow, type Run } from './backtests'
 
   let { onSignedOut }: { onSignedOut: () => void } = $props()
   const searchParams = new URLSearchParams(location.search)
@@ -21,13 +21,6 @@
   let error = $state('')
   let eventError = $state('')
   let timer: ReturnType<typeof setTimeout>
-  const active = (item: Run) => item.status === 'queued' || item.status === 'running'
-  const statuses = {
-    queued: { label: 'Queued', color: 'amber' },
-    running: { label: 'Running', color: 'blue' },
-    completed: { label: 'Completed', color: 'green' },
-    failed: { label: 'Failed', color: 'amber' },
-  }
   const filters = [
     { label: 'All runs', matches: (_item: Run) => true },
     { label: 'In progress', matches: active },
@@ -161,12 +154,12 @@
             <details>
               <summary>Execution and benchmark totals</summary>
               <dl class="allocation">
-                <div><dt>Strategy exits won</dt><dd>{result.wins.strategy} of {result.wins.strategyClosed}</dd></div>
-                <div><dt>Exits won including square-offs</dt><dd>{result.wins.all} of {result.wins.allClosed}</dd></div>
-                <div><dt>Benchmark ending equity</dt><dd>{inr(result.benchmark.finalEquityPaise)}</dd></div>
-                <div><dt>Benchmark net P&amp;L</dt><dd>{inr(result.benchmark.pnlPaise)}</dd></div>
+                {#if result.wins}<div><dt>Strategy exits won</dt><dd>{result.wins.strategy} of {result.wins.strategyClosed}</dd></div>
+                <div><dt>Exits won including square-offs</dt><dd>{result.wins.all} of {result.wins.allClosed}</dd></div>{/if}
+                {#if result.benchmark}<div><dt>Benchmark ending equity</dt><dd>{inr(result.benchmark.finalEquityPaise)}</dd></div>
+                <div><dt>Benchmark net P&amp;L</dt><dd>{inr(result.benchmark.pnlPaise)}</dd></div>{/if}
                 <div><dt>Strategy max drawdown at candle closes</dt><dd>{result.strategy.drawdownPct.toFixed(2)}%</dd></div>
-                <div><dt>Benchmark max drawdown at candle closes</dt><dd>{result.benchmark.drawdownPct.toFixed(2)}%</dd></div>
+                {#if result.benchmark}<div><dt>Benchmark max drawdown at candle closes</dt><dd>{result.benchmark.drawdownPct.toFixed(2)}%</dd></div>{/if}
               </dl>
             </details>
             <details><summary>Session-end equity</summary>
@@ -174,7 +167,7 @@
               <div class="stats-table-wrap" role="region" tabindex="0" aria-label="Session-end equity values">
                 <table><thead><tr><th scope="col">Close (IST)</th><th scope="col">Strategy</th><th scope="col">Benchmark</th></tr></thead>
                   <tbody>{#each result.equity as point (point.time)}
-                    <tr><td>{dateTime(point.time)}</td><td>{inr(point.strategyPaise)}</td><td>{inr(point.benchmarkPaise)}</td></tr>
+                    <tr><td>{dateTime(point.time)}</td><td>{inr(point.strategyPaise)}</td><td>{point.benchmarkPaise === null ? '—' : inr(point.benchmarkPaise)}</td></tr>
                   {/each}</tbody>
                 </table>
               </div>
@@ -202,7 +195,7 @@
           {#if !active(run)}
             <div class="card-actions">
               <button type="button" class="action" disabled={rerunning} onclick={rerun}>Run again with the same inputs</button>
-              <a class="action" href={setupUrl(run.inputs)}>Run again with changes</a>
+              <a class="action" href={setupUrl(run.inputs, run.id)}>Run again with changes</a>
             </div>
           {/if}
         </section>

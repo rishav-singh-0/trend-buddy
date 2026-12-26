@@ -12,8 +12,13 @@ COPY backend/ ./
 ARG CARGO_BUILD_JOBS=1
 ARG CARGO_PROFILE_RELEASE_OPT_LEVEL=0
 ARG CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256
-RUN cargo build --locked --release --workspace --bins
-RUN mkdir /build/bin && find /build/target/release -maxdepth 1 -type f -perm -u=x -exec cp {} /build/bin/ \;
+RUN --mount=type=cache,id=trend-buddy-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=trend-buddy-cargo-target,target=/build/target,sharing=locked \
+    cargo build --locked --release --workspace --bins --message-format=json-render-diagnostics > /tmp/cargo-build.jsonl \
+    && mkdir /build/bin \
+    && sed -n 's/.*"executable":"\(\/build\/target\/release\/[^"/]*\)".*/\1/p' /tmp/cargo-build.jsonl > /tmp/cargo-executables \
+    && while IFS= read -r executable; do cp "$executable" /build/bin/ || exit 1; done < /tmp/cargo-executables \
+    && test -x /build/bin/trend-buddy
 
 FROM debian:bookworm-slim
 WORKDIR /app

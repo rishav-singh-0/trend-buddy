@@ -28,11 +28,15 @@ fn app(pool: PgPool, auth: auth::Auth) -> Router {
             "/market-data/snapshots",
             get(snapshot_import::catalog)
                 .post(snapshot_import::publish)
-                .layer(DefaultBodyLimit::max(1024 * 1024)),
+                .layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
         )
         .route(
             "/market-data/snapshots/{revision}",
             get(snapshot_import::get),
+        )
+        .route(
+            "/market-data/snapshots/{revision}/publish-calendar",
+            axum::routing::post(snapshot_import::publish_archive),
         )
         .fallback(|| async { StatusCode::NOT_FOUND })
         .with_state(pool.clone())

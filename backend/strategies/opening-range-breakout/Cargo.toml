@@ -6,5 +6,8 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+anyhow = "1"
+serde_json.workspace = true
+chrono.workspace = true
 serde.workspace = true
 trend-buddy-strategy-core = { path = "../core" }

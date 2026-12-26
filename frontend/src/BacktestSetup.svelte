@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { validateParameters, type Catalog, type Definition, type Parameters } from './strategy-settings'
-  import { backtestRequest, runUrl, type Capabilities, type Input } from './backtests'
+  import { backtestRequest, runUrl, type Capabilities, type Input, type Run } from './backtests'
   import SnapshotImport from './SnapshotImport.svelte'
   import { marketDateRange, type SnapshotCatalogEntry } from './market-data'
 
@@ -48,27 +48,76 @@
   let symbols = $derived(stockPool.length ? stockPool : [''])
   let missing = $derived(symbols.filter(symbol => {
     const row = snapshots?.find(snapshot => snapshot.revision === selections[symbol] && (!symbol || snapshot.symbol === symbol))
-    return !row || (from && from < row.firstDate) || (to && to > row.lastDate)
+    return !row || !usableSnapshot(row) || (from && from < row.firstDate) || (to && to > row.lastDate)
   }))
   let from = $state(query.get('sessionDate') ?? '')
   let to = $state(query.get('endSessionDate') ?? query.get('sessionDate') ?? '')
   let amount = $state<number | undefined>(query.has('amount') ? Number(query.get('amount')) : undefined)
   let charge = $state<number | undefined>(Number(query.get('charge') ?? 0))
+  let profile = $state(query.get('costProfile') ?? (Number(query.get('charge')) ? 'fixed' : 'none'))
+  const tariff = $derived(capabilities?.brokerTariffs?.find(item => item.id.type === profile))
+  const validProfile = $derived(profile === 'none' || profile === 'fixed' || (!!tariff && supported?.supportsBrokerTariffs !== false))
   let slippage = $state<number | undefined>(Number(query.get('slippage') ?? 0))
   let effective = $derived(definition && validateParameters(definition, { ...legacyLookbacks, ...parameters }))
-  let supported = $derived(definition && capabilities?.versions.some(item => item.strategy === definition?.id && item.version === definition.version))
-  let costValid = $derived(capabilities && charge !== undefined && slippage !== undefined &&
-    [charge, slippage].every(value => Number.isFinite(value) && value >= 0 && Math.round(value * 100) <= capabilities!.maxCostPaise))
+  let supported = $derived(definition && capabilities?.versions.find(item => item.strategy === definition?.id && item.version === definition.version))
+  let observations = $state.raw<Input['observations']>()
+  let observationName = $state('')
+  let observationError = $state('')
+  let loadingObservations = $state(false)
+  const sourceRun = query.get('observationsFromRun')
+  const readyForObservations = $derived(!supported?.observationFile || (!!observations && !loadingObservations))
+
+  function usableSnapshot(snapshot: SnapshotCatalogEntry) {
+    return !supported?.observationFile || (snapshot.adjustmentPolicy === 'raw' && !!snapshot.sessionDates?.length)
+  }
+
+  async function readObservations(file: File | undefined) {
+    observations = undefined
+    observationName = ''
+    observationError = ''
+    if (!file) return
+    loadingObservations = true
+    try {
+      const parsed: unknown = JSON.parse(await file.text())
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error()
+      observations = parsed as Input['observations']
+      observationName = file.name
+    } catch {
+      observationError = 'Select a valid JSON observation file.'
+    } finally { loadingObservations = false }
+  }
+
+  async function restoreObservations(id: string) {
+    loadingObservations = true
+    try {
+      const saved = await backtestRequest<Run>('/' + encodeURIComponent(id), lifecycle.signal, onSignedOut)
+      if (!saved.inputs.observations || saved.inputs.strategy !== strategy || String(saved.inputs.version) !== version) throw new Error()
+      observations = saved.inputs.observations
+      observationName = 'Copied from the saved run'
+    } catch {
+      if (!lifecycle.signal.aborted) observationError = 'Saved observations could not be loaded. Select the file again.'
+    } finally { loadingObservations = false }
+  }
+  function validCost(value: number | undefined) {
+    return capabilities && value !== undefined && Number.isFinite(value)
+      && value >= 0 && Math.round(value * 100) <= capabilities.maxCostPaise
+  }
+  let costValid = $derived(validProfile && validCost(slippage) && (profile !== 'fixed' || validCost(charge)))
 
   async function start(event: SubmitEvent) {
     event.preventDefault()
     if (!definition || !effective || !supported || !stockPool.length || missing.length || !from || !to
-      || to < from || !amount || charge === undefined || slippage === undefined || !costValid || submitting) return
+      || to < from || !amount || !readyForObservations || slippage === undefined || !costValid || submitting) return
     const input: Input = {
       strategy: definition.id, version: definition.version, parameters: effective,
       stocks: stockPool.map(symbol => ({ symbol, revision: selections[symbol] })),
+      ...(supported.observationFile ? { observations } : {}),
       from, to, startingCashPaise: Math.round(amount * 100),
-      costs: { chargePaise: Math.round(charge * 100), slippagePaise: Math.round(slippage * 100) },
+      costs: {
+        chargePaise: profile === 'fixed' ? Math.round((charge ?? 0) * 100) : 0,
+        slippagePaise: Math.round(slippage * 100),
+        ...(tariff ? { broker: tariff.id } : {}),
+      },
     }
     submitting = true
     launchError = ''
@@ -106,6 +155,7 @@
       definition = catalog.strategies.find(item => (item.id === strategy && String(item.version) === version)
         || (item.id === version && item.label.toLowerCase() === strategy.toLowerCase()))
       capabilities = await backtestRequest<Capabilities>('/capabilities', lifecycle.signal, onSignedOut)
+      if (sourceRun && supported?.observationFile) void restoreObservations(sourceRun)
     } catch {
       if (!lifecycle.signal.aborted) catalogFailed = true
     }
@@ -151,7 +201,7 @@
             <option value={selections[symbol]} disabled>Unavailable revision · {selections[symbol].slice(0, 12)}</option>
           {/if}
           {#each choices as snapshot (snapshot.revision)}
-            <option value={snapshot.revision}>{snapshot.symbol} · {marketDateRange(snapshot.firstDate, snapshot.lastDate)} · {snapshot.source} · {snapshot.revision.slice(0, 12)}</option>
+            <option value={snapshot.revision} disabled={!usableSnapshot(snapshot)}>{snapshot.symbol} · {marketDateRange(snapshot.firstDate, snapshot.lastDate)} · {snapshot.source} · {usableSnapshot(snapshot) ? snapshot.revision.slice(0, 12) : 'Raw candles and range calendar required'}</option>
           {/each}
         </select>
       </label>
@@ -172,14 +222,39 @@
     {:else if snapshots && missing.length}
       <p role="status">No selected candle snapshot covers the requested range{missing[0] ? ' for ' + missing.join(', ') : ''}.</p>
     {/if}
+    {#if supported?.observationFile}
+      <label>Historical observations (JSON)
+        <input type="file" accept=".json,application/json" disabled={loadingObservations} onchange={event => void readObservations(event.currentTarget.files?.[0])} />
+      </label>
+      {#if supported.observationHelp}<p>{supported.observationHelp}</p>{/if}
+      {#if observationName}<p role="status">{observationName}</p>{/if}
+      {#if observationError}<p role="alert">{observationError}</p>{/if}
+    {/if}
     <label>Starting capital (INR) <input type="number" required min="1" step="0.01" bind:value={amount} /></label>
-    <label>Fixed charge per fill (INR) <input type="number" required min="0" max={capabilities ? capabilities.maxCostPaise / 100 : undefined} step="0.01" bind:value={charge} /></label>
+    <label>Broker and transaction charges
+      <select bind:value={profile}>
+        <option value="none">None (no brokerage or transaction taxes)</option>
+        {#each (supported?.supportsBrokerTariffs !== false ? capabilities?.brokerTariffs : []) ?? [] as item (item.id.type)}
+          <option value={item.id.type}>{item.label} · NSE cash equity tariff</option>
+        {/each}
+        <option value="fixed">Custom fixed charge</option>
+        {#if !validProfile}<option value={profile} disabled>Saved tariff unavailable</option>{/if}
+      </select>
+    </label>
+    {#if tariff}
+      <p>Uses the selected versioned tariff for simulated brokerage and transaction levies. No broker connection is needed. Buy-and-hold comparison and win rates are not available for this tariff.</p>
+    {:else if profile === 'fixed'}
+        <label>Fixed charge per fill (INR) <input type="number" required min="0" max={capabilities ? capabilities.maxCostPaise / 100 : undefined} step="0.01" bind:value={charge} /></label>
+    {/if}
     <label>Adverse slippage per share (INR) <input type="number" required min="0" max={capabilities ? capabilities.maxCostPaise / 100 : undefined} step="0.01" bind:value={slippage} /></label>
     {#if launchError}<p role="alert">{launchError}</p>{/if}
-    {#if capabilities && !supported}<p role="status">This strategy version does not have a backtest adapter.</p>{/if}
+    {#if capabilities && !supported}
+      <p role="status">{definition?.label ?? 'This strategy version'} is research-only in Backtests. Changing dates, candle snapshots, or charges will not enable it. {definition?.requires ?? ''}</p>
+      <a class="text-action" href="/strategies">Choose a strategy marked Ready to backtest</a>
+    {/if}
     {#if supported && !effective}<p role="alert">The draft has invalid or missing strategy settings. Return to Strategies to choose them.</p>{/if}
     <div class="card-actions">
-      <button class="action primary" type="submit" disabled={!supported || !effective || !stockPool.length || Boolean(missing.length) || !from || !to || to < from || !amount || !costValid || submitting}>
+      <button class="action primary" type="submit" disabled={!supported || !effective || !stockPool.length || Boolean(missing.length) || !from || !to || to < from || !amount || !readyForObservations || !costValid || submitting}>
         {submitting ? 'Starting…' : 'Start backtest'}
       </button>
     </div>

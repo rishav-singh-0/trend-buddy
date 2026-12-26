@@ -38,7 +38,14 @@ The separate interactive workflow for moving through historical market time and 
 The candles for one instrument from a given data source at a given interval and adjustment policy.
 
 **Snapshot revision**:
-A fixed set of completed candles available to a **backtest**, created by importing historical data or saving a range of live candles. Corrected candles belong to a new revision.
+A fixed set of completed candles available to a **backtest**, with its **exchange trading calendar** when known. Corrected candles or session hours belong to a new revision.
+
+**Exchange trading calendar**:
+The dated schedule of when a venue segment is open for trading. A closed date is different from an open session with missing candles.
+_Avoid_: Financial calendar
+
+**Special session**:
+A trading date whose exchange-published hours replace the regular hours. It may have separate continuous trading windows around a halt. A strategy may choose not to trade it even when the market is open.
 
 **Backtest timeframe**:
 The candle interval used as input by a **backtest**.

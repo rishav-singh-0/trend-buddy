@@ -1,0 +1,9 @@
+[package]
+name = "sma-crossover"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+trend-buddy-strategy-core = { path = "../core" }

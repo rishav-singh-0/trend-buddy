@@ -23,21 +23,13 @@ macro_rules! fields {
 }
 
 fields! {
-    FAST: "fastPeriod", "Fast average", "candles", 2., 1., (crate::intraday::REGULAR_MINUTES - 1) as f64, true, false;
-    SLOW: "slowPeriod", "Slow average", "candles", 5., 2., crate::intraday::REGULAR_MINUTES as f64, true, false;
     TURNOVER: "minTurnover", "Minimum turnover", "INR", crate::CASH_MIN, 0., 1e15, true, true;
     PARTICIPATION: "turnoverCap", "Turnover cap", "fraction", 0.01, 0.000001, 1., false, true;
-    OR_BARS: "rangeBars", "Opening range", "5-minute bars", 6., 1., 74., true, false;
     GAP_BARS: "rangeBars", "Opening range", "5-minute bars", 3., 1., 74., true, false;
-    OR_LIMIT: "dailyEntries", "Maximum daily entries", "", 3., 1., 100., true, false;
     GAP_LIMIT: "dailyEntries", "Maximum daily entries", "", 2., 1., 100., true, false;
-    OR_CUTOFF: "entryCutoff", "Signal cutoff", "IST minutes after midnight", 660., 560., 930., true, true;
     GAP_CUTOFF: "entryCutoff", "Signal cutoff", "IST minutes after midnight", 630., 560., 930., true, true;
-    WIDTH_MIN: "minRangeWidth", "Minimum range width", "fraction of open", 0.005, 0., 1., false, false;
-    WIDTH_MAX: "maxRangeWidth", "Maximum range width", "fraction of open", 0.02, 0., 1., false, false;
     GAP_MIN: "minGap", "Minimum opening gap", "fraction of previous close", 0.015, 0., 1., false, false;
     GAP_MAX: "maxGap", "Maximum opening gap", "fraction of previous close", 0.04, 0., 1., false, false;
-    VOLUME_MULTIPLE: "volumeMultiple", "Breakout volume multiple", "times median", 1.5, 0.01, 100., false, false;
     VOLUME_LOOKBACK: "volumeLookback", "Same-slot volume lookback", "observations", 20., 1., 252., true, true;
     SLOT_CAP: "slotVolumeCap", "Slot volume cap", "fraction", 0.05, 0.000001, 1., false, true;
     TRADE_RISK: "tradeRisk", "Risk budget per trade", "fraction of equity", 0.0025, 0.000001, 1., false, true;
@@ -60,7 +52,6 @@ fields! {
     EVENT_WEIGHT: "positionWeight", "Maximum weight per position", "fraction", 0.05, 0.000001, 1., false, false;
     ADDITIONS_LEAD: "minLead", "Minimum time to scheduled exit", "sessions", 5., 1., 252., true, false;
     ADDITIONS_CAP: "exposureCap", "Total event exposure cap", "fraction", 0.20, 0.000001, 1., false, false;
-    MONTH_EXIT: "exitSession", "Exit session of following month", "exchange sessions", 4., 1., 31., true, false;
     BREADTH_LOOKBACK: "lookback", "Constituent moving average", "sessions", 200., 2., 1500., true, false;
     COVERAGE: "minCoverage", "Minimum constituent coverage", "fraction", 0.90, 0.000001, 1., false, true;
     BREADTH_ENTER: "entryBreadth", "Enter at or above breadth", "fraction", 0.60, 0., 1., false, false;
@@ -83,7 +74,6 @@ pub struct Definition {
     pub research: bool,
 }
 
-pub const SMA: &str = "infosys-sma-cross-v1";
 pub const DEFAULT_PRESET: &str = "Defaults";
 
 macro_rules! definition {
@@ -97,41 +87,6 @@ macro_rules! definition {
 }
 
 pub const CATALOG: &[Definition] = &[
-    definition!(
-        SMA,
-        "SMA crossover",
-        "Buy on an upward moving-average crossover, sell on a downward crossover, and close remaining shares at the session cutoff.",
-        "Consecutive one-minute closes.",
-        false,
-        None,
-        [FAST, SLOW],
-        [(FAST.key, 1., SLOW.key)]
-    ),
-    definition!(
-        "opening_range_breakout",
-        "Opening range breakout",
-        "Buy a volume-confirmed break above the opening range at the next eligible open.",
-        "Point-in-time Nifty 100 EQ, five-minute bars, same-slot volume history and executable openings.",
-        true,
-        None,
-        [
-            OR_BARS,
-            WIDTH_MIN,
-            WIDTH_MAX,
-            VOLUME_MULTIPLE,
-            OR_LIMIT,
-            OR_CUTOFF,
-            TURNOVER,
-            PARTICIPATION,
-            VOLUME_LOOKBACK,
-            SLOT_CAP,
-            TRADE_RISK,
-            TRADE_CAP,
-            ENTRY_BAND,
-            REWARD
-        ],
-        [(WIDTH_MIN.key, 0., WIDTH_MAX.key)]
-    ),
     definition!(
         "failed_gap_up_short",
         "Failed gap-up short",
@@ -237,16 +192,6 @@ pub const CATALOG: &[Definition] = &[
         [(EVENT_WEIGHT.key, 0., ADDITIONS_CAP.key)]
     ),
     definition!(
-        "turn_of_the_month",
-        "Turn of the month",
-        "Buy at the last regular opening of the month and exit at the configured opening in the following month.",
-        "Published exchange calendar, ETF openings, turnover and fees.",
-        true,
-        Some(crate::etf::ETF),
-        [MONTH_EXIT, PARTICIPATION],
-        []
-    ),
-    definition!(
         "cash_futures_basis",
         "Cash–futures basis",
         "Look for a futures premium over cash that exceeds financing and execution costs.",
@@ -287,6 +232,13 @@ pub fn definition(id: &str, version: u32) -> Option<&'static Definition> {
 pub struct Settings(Map<String, Value>);
 
 impl Settings {
+    pub fn resolve(
+        definition: &Definition,
+        overrides: Map<String, Value>,
+    ) -> Result<Self, &'static str> {
+        definition.resolve(overrides).map(Self)
+    }
+
     pub fn number(&self, field: &Field) -> f64 {
         self.0
             .get(field.key)
@@ -344,6 +296,13 @@ pub fn run_configured<Input: serde::de::DeserializeOwned>(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let id = package.replace('-', "_");
     let definition = definition(&id, 1).ok_or("Unknown compiled strategy")?;
+    run_definition(definition, evaluate)
+}
+
+pub fn run_definition<Input: serde::de::DeserializeOwned>(
+    definition: &Definition,
+    evaluate: impl FnOnce(Input, &Settings) -> crate::Decision,
+) -> Result<(), Box<dyn std::error::Error>> {
     crate::run_checked(|mut input: Map<String, Value>| {
         // Return validation/decoding errors via the CLI exit status, not as decisions.
         let overrides = input

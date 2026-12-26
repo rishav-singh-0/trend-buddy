@@ -5,7 +5,9 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sqlx::{FromRow, PgPool, types::Json as DbJson};
-use trend_buddy_strategy_core::settings::{DEFAULT_PRESET, Definition, SMA, definition};
+use trend_buddy_strategy_core::settings::{DEFAULT_PRESET, Definition};
+
+use crate::strategies::{SMA, definition};
 
 #[derive(Deserialize, FromRow, Serialize)]
 #[serde(deny_unknown_fields)]

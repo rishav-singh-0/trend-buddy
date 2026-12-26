@@ -18,13 +18,27 @@ Historical candle imports are pinned to immutable snapshot revisions. The propos
 
 ## Local app
 
-Start the app and PostgreSQL 17 with TimescaleDB Community Edition from the repo root.
+From the repo root, build the app with BuildKit and start it with TimescaleDB:
 
 ```sh
-docker compose up -d --build
+docker-buildx build --load --tag trend-buddy-app --build-arg CARGO_BUILD_JOBS=2 . &&
+docker-compose -f compose.yaml up -d
 ```
 
+If Buildx and Compose are installed as Docker CLI plugins, use `docker buildx` and `docker compose` instead.
+
 The local app opens on [Dashboard](http://127.0.0.1:8080/) with workspace status. Use **Market Data** to [import candles](#upload-a-candle-snapshot) and check coverage.
+
+### Faster local app rebuilds
+
+With TimescaleDB already running, rebuild and restart only the app:
+
+```sh
+docker-buildx build --load --tag trend-buddy-app --build-arg CARGO_BUILD_JOBS=2 . &&
+docker-compose -f compose.yaml up -d --no-deps app
+```
+
+The first BuildKit build downloads and compiles the Rust dependencies. Later source-only changes reuse downloaded crates and compiled dependencies on the same builder. Use Buildx directly if `docker-compose build` falls back to the classic builder, which does not support these cache mounts.
 
 ### GitHub sign-in
 
@@ -49,9 +63,12 @@ An identical import reuses the existing revision. A corrected upload is stored a
 
 ### Historical backtesting
 
-In **Strategies**, configure SMA and choose a stock pool. Continue to **Backtest setup**, select snapshot revisions and dates, enter starting capital, fixed charges and slippage, then select **Start backtest**. **Backtests** shows queued, running, and saved results, including the buy-and-hold comparison and decision trace. Same-input reruns require the original deployed build.
+In **Strategies**, configure SMA and choose a stock pool. Continue to **Backtest setup**, select snapshot revisions and dates, enter starting capital and slippage, choose no charges, a custom fixed charge, or a simulated Zerodha or Groww tariff, then select **Start backtest**. **Backtests** shows queued, running, and saved results, including the decision trace and, for runs without a broker tariff, the buy-and-hold comparison. Same-input reruns require the original deployed build.
 
-SMA is the first enabled adapter. The eight cash-equity research strategies can be configured, but do not yet have historical execution adapters. Archive snapshots without a pinned calendar use observed session dates and cannot identify completely missing sessions.
+**Turn of the month** also supports backtesting. Select a raw NIFTYBEES candle range imported with a declared exchange calendar, then attach an [ETF observation file](docs/TECHNICAL-SPEC.md#turn-of-the-month-observation-file). The report compares the month-end strategy, buy and hold, and an equally timed window starting on the 10th session. The chosen observation file is saved with the run. This model supports fixed per-fill charges and slippage, not broker tariffs or live orders.
+
+
+SMA is the first enabled adapter. The eight cash-equity research strategies can be configured, but do not yet have historical execution adapters. Archive snapshots without a pinned calendar replay only observed regular-hours candles (09:15 to just before 15:30 IST). They cannot identify completely missing sessions. To replay special hours, publish a revision with a declared calendar; the original archive rows are unchanged.
 
 ### Recorded paper trading
 

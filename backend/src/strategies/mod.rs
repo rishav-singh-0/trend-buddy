@@ -9,7 +9,37 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 use tokio::{io::AsyncWriteExt, process::Command};
-use trend_buddy_strategy_core::settings::CATALOG;
+use trend_buddy_strategy_core::settings::{CATALOG, Definition};
+
+mod discovered;
+pub(crate) use discovered::{DISCOVERED, HISTORICAL};
+
+pub(crate) const SMA: &str = "infosys-sma-cross-v1";
+
+fn catalog() -> impl Iterator<Item = &'static Definition> {
+    DISCOVERED
+        .iter()
+        .map(|strategy| &strategy.definition)
+        .chain(HISTORICAL.iter().map(|item| item.definition))
+        .chain(CATALOG)
+}
+
+pub(crate) fn definition(id: &str, version: u32) -> Option<&'static Definition> {
+    catalog().find(|item| item.id == id && item.version == version)
+}
+
+pub(crate) fn validate_catalog() -> anyhow::Result<()> {
+    let mut versions = std::collections::BTreeSet::new();
+    for item in catalog() {
+        anyhow::ensure!(
+            versions.insert((item.id, item.version)),
+            "Duplicate strategy {} version {}",
+            item.id,
+            item.version,
+        );
+    }
+    Ok(())
+}
 
 #[derive(Deserialize)]
 struct Request {
@@ -27,8 +57,7 @@ async fn evaluate(Json(request): Json<Request>) -> Result<Json<Value>, ApiError>
     let (id, args): (&str, &[&str]) = if request.strategy == "intraday_exit" {
         ("opening_range_breakout", &["--exit"])
     } else {
-        let definition = CATALOG
-            .iter()
+        let definition = catalog()
             .find(|definition| definition.research && definition.id == request.strategy)
             .ok_or_else(|| {
                 error(
@@ -92,10 +121,10 @@ async fn run_strategy(binary: &Path, args: &[&str], input: &str) -> Result<Value
 pub fn routes() -> Router {
     Router::new()
         .route("/strategies/catalog", get(|| async {
-            Json(serde_json::json!({ "strategies": CATALOG, "defaultPreset": trend_buddy_strategy_core::settings::DEFAULT_PRESET }))
+            Json(serde_json::json!({ "strategies": catalog().collect::<Vec<_>>(), "defaultPreset": trend_buddy_strategy_core::settings::DEFAULT_PRESET }))
         }))
         .route("/strategies/research", get(|| async {
-            Json(CATALOG.iter().filter(|item| item.research).map(|item| {
+            Json(catalog().filter(|item| item.research).map(|item| {
                 serde_json::json!({ "id": item.id, "version": item.version, "requires": item.requires })
             }).collect::<Vec<_>>())
         }))
@@ -112,6 +141,7 @@ mod tests {
 
     #[tokio::test]
     async fn research_catalog_and_unknown_strategy_use_the_api_router() -> anyhow::Result<()> {
+        super::validate_catalog()?;
         let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/trend_buddy")?;
         pool.close().await;
         let router = crate::app(pool, crate::auth::Auth::Local);
@@ -141,10 +171,41 @@ mod tests {
         assert_eq!(
             versions
                 .iter()
-                .filter(|item| !item["fields"].as_array().unwrap().is_empty())
+                .filter(|item| item["research"] == true
+                    && !item["fields"].as_array().unwrap().is_empty())
                 .count(),
-            9
+            8
         );
+        let response = router
+            .clone()
+            .oneshot(
+                Request::get("/api/backtests/capabilities")
+                    .header("Host", "127.0.0.1:8080")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let capabilities: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 8192).await?)?;
+        for id in ["opening_range_breakout", "turn_of_the_month"] {
+            assert!(
+                versions
+                    .iter()
+                    .any(|item| item["id"] == id && item["version"] == 1)
+            );
+            let entry = capabilities["versions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["strategy"] == id && item["version"] == 1)
+                .unwrap();
+            assert_eq!(entry["observationFile"], true);
+            assert!(
+                entry["observationHelp"]
+                    .as_str()
+                    .is_some_and(|text| !text.is_empty())
+            );
+        }
         let input = json!({"strategy": "../not-a-strategy", "input": {}});
         let response = router
             .oneshot(

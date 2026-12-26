@@ -9,7 +9,7 @@ This spec describes how to build and host private historical backtesting and liv
 - The local NSE sample loader reads cached one-minute candles and instrument metadata. It writes snapshot revisions directly to PostgreSQL and reuses identical revisions on reruns. [Local NSE candle sample](../README.md#local-nse-candle-sample)
 - The private workspace supports GitHub sign-in with one configured numeric account ID. Local Compose can run on loopback without GitHub configuration for development. Session expiry or logout invalidates access to private APIs.
 - Market Data can register a new NSE equity during its first JSON upload, import a declared regular session, report gaps, and reopen the immutable revision.
-- The Strategies library configures SMA and eight cash-equity research strategies from backend definitions. It saves versioned presets and can hand an immutable selection of parameters and symbols to Backtest setup. The two futures strategies remain research-only. Standalone backtesting is available for SMA through a batch worker and a separate saved-run store. Legacy Replay run records and worker artifacts remain untouched.
+- The Strategies library configures SMA and eight cash-equity research strategies from backend definitions. It saves versioned presets and can hand an immutable selection of parameters and symbols to Backtest setup. The two futures strategies remain research-only. The repository build discovers SMA, Opening Range Breakout, and Turn of the Month from their strategy crates. The shared worker loads pinned data and persists their runs; SMA uses NautilusTrader and the two observation-backed strategies retain their documented execution models. Legacy Replay run records and worker artifacts remain untouched.
 - Recorded paper trading uses one persisted playback clock and quote budget across two compiled example strategies. The workflow covers IOC fills, fund reservations, gap and restart reconciliation, soft close and square-off. The bundled quote recording is synthetic. Its cash ledger uses gross fills and immediate simulated proceeds. Broker credit, fees, and the live feed adapter remain to be integrated.
 
 ## Implementation layers
@@ -17,6 +17,10 @@ This spec describes how to build and host private historical backtesting and liv
 Historical backtesting, live candlestick streaming, and paper operation are required end-product capabilities. The sequence below describes the order of integration and the checks at each layer. See the [product scope](SPEC.md#end-product-scope) for the complete set of confirmed capabilities.
 
 For a multi-session backtest, select one immutable snapshot revision per symbol that covers the entire requested range. If the source data is supplied as separate daily files, publish the range as a single revision before creating the backtest.
+
+The backend resolves the pinned **exchange trading calendar** before reading candles. An NSE cash-equity range declaration gives each date a `regular`, `closed`, or `special` entry. A special entry supplies the exchange-published normal-market window or ordered windows using `opensAt` and `closesAt` in Asia/Kolkata (`HH:MM`), backed by the calendar's source reference. Separate windows preserve an intraday trading halt without recording it as missing data or creating a new trading date for fees. For example, NSE/CMTR/54023 sets 24 October 2022 to 18:15–19:15 IST instead of the daytime session. A minute-start candle belongs to `[open, close)`: the 19:14 bar is the last, and a missing bar is a data gap, not a closure. A calendar determines when fills are possible; a strategy determines whether to participate. Auctions are not executable in this replay model. [Research and exchange circulars](research/nse-special-sessions.md)
+
+Calendar corrections create new snapshot revisions. An existing archive can be republished without a candle re-upload using a calendar covering its entire date range. Publication refuses any out-of-window archive candle unless its exact timestamp and reason are supplied; the archive and exclusion audit remain available. All symbols in a pooled backtest use matching windows.
 
 1. Verify the [backtest adoption fixtures](#nautilustrader-adoption-test) headlessly through the native strategy submission path. Use the labeled synthetic fixture with 362 of 375 candles for gap cases.
 2. Connect candle storage to the standalone batch backtest API. Verify deterministic results from pinned inputs and preservation of existing candle revision IDs.
@@ -39,7 +43,7 @@ Implement Backtests behind their own command and result APIs. Run simulations in
 
 The first slice registers SMA as the validation adapter. The command pins a strategy/version, effective parameters, ordered stock pool with immutable candle revisions, cash and cost inputs, and the deployed binary checksum. A version-specific adapter validates and loads observations and returns a batch result; the worker owns queueing and atomic publication of the result and event stream. The optional named observations object is adapter-validated; SMA rejects it because this version only needs candles. A future event-driven strategy can require separate immutable input revisions rather than pretending those inputs are candle fields.
 
-SMA reuses the verified native next-open market path without restoring Replay endpoints or cursors. This version uses one share per entry, adverse fixed slippage and a fixed charge per fill. The comparison uses whole shares with equal starting cash per symbol. A revision with a declared calendar uses the declared sessions; older archives without one disclose observed-session-only coverage. Runs interrupted by a restart are marked failed, with a same-build rerun available. Historical broker tariffs, durable build retention across upgrades, pre-range indicator warm-up, and execution adapters for the eight research strategies are not part of this first slice.
+SMA reuses the verified native next-open market path without restoring Replay endpoints or cursors. This version uses one share per entry and adverse fixed slippage. Setup supports no charges, a fixed charge per fill, or a versioned Zerodha or Groww NSE cash-equity tariff. Fixed-charge and charge-free runs compare against whole shares with equal starting cash per symbol. Tariff runs settle and itemize strategy charges, but omit the benchmark and win rates until multi-share tariff calculations and final trade attribution are supported. A revision with a declared calendar uses the declared sessions; older archives without one disclose observed-session-only coverage. Runs interrupted by a restart are marked failed, with a same-build rerun available. Verified historical tariff schedules, durable build retention across upgrades, pre-range indicator warm-up, and execution adapters for the eight research strategies are not part of this first slice.
 
 In a local debug build with disposable TimescaleDB, a cold SMA run with 2/7 lookbacks, one synthetic symbol, 261 sessions (97,875 one-minute candles), ₹100,000 starting cash, and zero costs took 10.85 seconds from submission to the saved result. It persisted 127,622 events. This is a measured fixture, not a production latency target.
 
@@ -127,7 +131,7 @@ A built-in broker profile applies a published tariff to the selected dates as a 
 
 Broker tariff results show itemized fill charges and net performance. A costed buy-and-hold benchmark requires applying the tariff to multi-share orders. Win rates require final trade-level attribution of daily charge adjustments, including adjustments posted after an earlier trade closed.
 
-Version the charge schedule, daily rounding, and NSE settlement calendar. Pin the selected named simulation cost profile for a costed date without a verified tariff. Allocate shared account-day charges by applicable fill value and reconcile rounding against the single account charge. Track broker buying credit separately from settled cash and reconcile eligible proceeds without double counting. Reserve a market buy using the signal close, slippage, and estimated charges. Recheck the full cost at the actual open before matching and reject the order if funding is insufficient. The first import accepts declared regular sessions with raw or unknown adjustment. Corporate actions and exceptional sessions need their own policy before import support expands.
+Version the charge schedule, daily rounding, and NSE settlement calendar. Pin the selected named simulation cost profile for a costed date without a verified tariff. Allocate shared account-day charges by applicable fill value and reconcile rounding against the single account charge. Track broker buying credit separately from settled cash and reconcile eligible proceeds without double counting. Reserve a market buy using the signal close, slippage, and estimated charges. Recheck the full cost at the actual open before matching and reject the order if funding is insufficient. Candle import accepts declared regular and special normal-market sessions with raw or unknown adjustment. Corporate actions and auction execution remain separate concerns.
 
 ## Paper operation
 
@@ -164,3 +168,53 @@ Persist the report brief and the brief revision used for each generated report. 
 - Key candles by instrument, interval, and timestamp within a snapshot revision. Store OHLCV, source, classification, and exact price and quantity precision. Instruments identify the symbol, venue, asset class, currencies, tick size, and lot size. Keep UTC conversion consistent and support range and latest-candle reads.
 - Keep strategy versions, order intents, broker statuses, fills, positions, and portfolio snapshots distinct. Retain account, instrument, run, and event timestamps for attribution and reconstruction.
 - Define versioned command, query, error, pagination, health, and event contracts. Define retry and deduplication behavior for messages crossing process or language boundaries. Keep local configuration overrides separate from defaults.
+
+### Turn-of-the-month observation file
+
+Attach a JSON object in Backtest setup. The file is copied into the immutable run inputs alongside the raw NIFTYBEES candle revision. It is not a request to fetch market data. Use documented exchange publications and actual daily traded value; the following is a format example, not a runnable dataset:
+
+```json
+{
+  "source": "References for the exchange calendars, ETF turnover and corporate actions",
+  "calendars": [
+    {
+      "publishedAt": "2025-01-01T00:00:00Z",
+      "through": "2025-03-31",
+      "sessions": [
+        { "date": "2025-01-02", "shortened": false },
+        { "date": "2025-01-03", "shortened": false }
+      ]
+    }
+  ],
+  "turnoverPaise": { "2025-01-02": 1000000000, "2025-01-03": 1100000000 },
+  "actionsVerifiedFrom": "2025-01-01",
+  "actionsVerifiedThrough": "2025-03-31",
+  "splitDates": [],
+  "distributions": []
+}
+```
+
+- **Calendars:** ordered publication timestamps with a full, sorted session list for each revision, including shortened sessions but not closed dates. At each open the simulator uses only the latest publication available at that instant. Include the previous 20 sessions and declare coverage through the end of the following month. Use the actual realized regular-session calendar for the *candle import*, not a final calendar retroactively substituted for the publications.
+- **Turnover:** actual daily traded value, in paise, for all required previous sessions, including warm-up before the run. The current day's turnover cannot size its opening trade.
+- **Actions:** attest the investigated date range, supply split or consolidation dates in `splitDates`, and record distributions as `{ "exDate": "YYYY-MM-DD", "paymentDate": "YYYY-MM-DD", "paisePerUnit": 0 }` with a positive amount. Include an empty array only if no events occurred. The model rejects splits and consolidations within the run. Distribution entitlement is booked before trading on the ex-date, and cash is spendable only after the payment date.
+- **Execution:** uses the regular opening minute with traded volume, whole units, optional fixed charge, and adverse per-unit slippage. A missed entry is not chased. A missed exit waits for the next tradable regular open. The report marks holdings and receivables still open rather than fabricating a closing fill. Cash earns no interest. The 10th-session control uses the same holding length and sizing rules; buy and hold uses the first tradable opening.
+
+### Opening Range Breakout observation file
+
+Select raw one-minute snapshots with declared regular NSE session calendars. Each snapshot must cover both the scored dates and the warm-up starting at `historyFrom`. Attach a JSON file in Backtest setup, using this shape:
+
+```json
+{
+  "source": "References for historical Nifty 100 membership, exchange series, exclusions and daily traded value",
+  "historyFrom": "2025-01-01",
+  "stocks": {
+    "ACC": {
+      "2025-01-01": { "eligible": true, "action": false, "turnoverPaise": 15000000000 }
+    }
+  }
+}
+```
+
+The dates and values above illustrate the format, not verified ACC observations. Supply a row for every regular session of every selected symbol. Set `eligible` only for stocks that qualified on that date (historical Nifty 100 membership, regular EQ, and no known disruption), and mark corporate-action dates separately. Supply actual traded value, not a close × volume approximation. Sizing uses the trailing 20 completed days' median traded value and the configured count of valid prior same-slot observations; warm-up never contributes to results.
+
+The simulator builds five-minute bars from complete one-minute slots, ranks simultaneous signals by volume multiple, and attempts entry only at the scheduled next open. The OHLCV model resolves the stop before the target when both are touched in a complete slot. Target fills require a trade-through proxy, not just a touch. An incomplete slot cannot confirm a bracket fill; the position remains visible. Flatten attempts use the first subsequent traded minute, and a position may remain open at test end. The report includes the same test with the signal's volume filter switched off, while retaining liquidity sizing limits. This model supports fixed costs and adverse slippage, not broker tariffs, order-book simulation, or live orders.

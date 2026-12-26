@@ -1,14 +1,16 @@
 use std::collections::BTreeMap;
+use std::ops::{Bound, Range};
 use std::time::SystemTime;
 
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256, digest::Output};
+use sqlx::postgres::types::PgRange;
 use sqlx::{FromRow, PgConnection, PgPool, Postgres, QueryBuilder, Transaction};
 
 use crate::market_data::{self, StoredCandle};
@@ -60,6 +62,16 @@ struct CalendarDeclaration {
 struct CalendarDayDeclaration {
     session_date: String,
     kind: DayKind,
+    opens_at: Option<String>,
+    closes_at: Option<String>,
+    windows: Option<Vec<TradingWindow>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TradingWindow {
+    opens_at: String,
+    closes_at: String,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -67,6 +79,7 @@ struct CalendarDayDeclaration {
 enum DayKind {
     Regular,
     Closed,
+    Special,
 }
 
 #[derive(Deserialize)]
@@ -91,24 +104,40 @@ pub(crate) struct Session {
     pub(crate) date: NaiveDate,
     pub(crate) starts_at: DateTime<Utc>,
     pub(crate) ends_at: DateTime<Utc>,
+    breaks: Vec<PgRange<i32>>,
 }
 
 impl Session {
     pub(crate) fn regular(date: NaiveDate) -> Self {
-        let offset = FixedOffset::east_opt(5 * 3_600 + 30 * 60).expect("valid IST offset");
-        let starts_at = date
-            .and_hms_opt(9, 15, 0)
-            .expect("valid session opening time")
-            .and_local_timezone(offset)
-            .single()
-            .expect("IST is a fixed offset")
-            .to_utc();
+        let starts_at = trend_buddy_strategy_core::intraday::regular_open(date);
 
         Self {
             date,
             starts_at,
             ends_at: starts_at + Duration::minutes(REGULAR_MINUTES as i64),
+            breaks: Vec::new(),
         }
+    }
+
+    pub(crate) fn windows(&self) -> impl Iterator<Item = Range<i64>> + '_ {
+        let start = self.starts_at.timestamp();
+        let breaks = self.breaks.iter().map(move |gap| {
+            let (Bound::Included(from), Bound::Excluded(to)) = (gap.start, gap.end) else {
+                unreachable!("trading breaks are bounded half-open ranges");
+            };
+            (
+                start + i64::from(from) * MINUTE,
+                start + i64::from(to) * MINUTE,
+            )
+        });
+        std::iter::once(start)
+            .chain(breaks.clone().map(|(_, end)| end))
+            .zip(
+                breaks
+                    .map(|(start, _)| start)
+                    .chain(std::iter::once(self.ends_at.timestamp())),
+            )
+            .map(|(start, end)| start..end)
     }
 
     fn recorded_window(starts_at: DateTime<Utc>, ends_at: DateTime<Utc>) -> Option<Self> {
@@ -124,6 +153,7 @@ impl Session {
                 date: session.date,
                 starts_at,
                 ends_at,
+                breaks: Vec::new(),
             })
     }
 }
@@ -134,6 +164,8 @@ pub(crate) struct RangeDay {
     pub(crate) session_date: NaiveDate,
     pub(crate) starts_at: Option<DateTime<Utc>>,
     pub(crate) ends_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing)]
+    breaks: Vec<PgRange<i32>>,
 }
 
 impl RangeDay {
@@ -142,15 +174,25 @@ impl RangeDay {
             session_date: date,
             starts_at: None,
             ends_at: None,
+            breaks: Vec::new(),
         }
     }
 
-    fn regular(session: &Session) -> Self {
+    fn open(session: &Session) -> Self {
         Self {
             session_date: session.date,
             starts_at: Some(session.starts_at),
             ends_at: Some(session.ends_at),
+            breaks: session.breaks.clone(),
         }
+    }
+    fn session(&self) -> Option<Session> {
+        Some(Session {
+            date: self.session_date,
+            starts_at: self.starts_at?,
+            ends_at: self.ends_at?,
+            breaks: self.breaks.clone(),
+        })
     }
 }
 
@@ -206,6 +248,8 @@ pub struct Snapshot {
     session_date: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     range: Option<RangeCoverage>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    trading_windows: Vec<Range<i64>>,
     expected_count: usize,
     observed_count: usize,
     gaps: Vec<Gap>,
@@ -336,7 +380,155 @@ pub async fn publish(
         adjustment_policy: upload.adjustment_policy,
         price_scale: series.price_scale,
     };
-    publish_revision(transaction, series.id, metadata, session_candles, range).await
+    publish_revision(
+        transaction,
+        series.id,
+        metadata,
+        session_candles,
+        range,
+        None,
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ArchivePublication {
+    calendar: CalendarDeclaration,
+    #[serde(default)]
+    exclusions: Vec<ArchiveExclusion>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArchiveExclusion {
+    time: i64,
+    reason: String,
+}
+
+struct ArchiveLineage {
+    id: i64,
+    revision: String,
+    exclusions: BTreeMap<i64, String>,
+}
+
+/// Publish a calendar-backed revision of a stored archive without re-uploading its candles.
+pub async fn publish_archive(
+    State(pool): State<PgPool>,
+    Path(revision): Path<String>,
+    Json(input): Json<ArchivePublication>,
+) -> Result<(StatusCode, Json<PublishedSnapshot>), ApiError> {
+    let mut transaction = pool.begin().await.map_err(database_error)?;
+    let stored = lookup_revision(&mut transaction, &revision).await?;
+    if stored.calendar_id.is_some() || stored.metadata.source == RECORDED_SOURCE {
+        return Err(invalid(
+            "Choose a historical archive revision without a pinned calendar",
+        ));
+    }
+    let local_date = |time: DateTime<Utc>| (time + Duration::minutes(330)).date_naive();
+    let first = local_date(stored.starts_at);
+    let last = local_date(stored.ends_at - Duration::microseconds(1));
+    if (last - first).num_days() > 2191 {
+        return Err(invalid(
+            "An archive publication supports up to 2192 calendar dates",
+        ));
+    }
+    let schedule = declared_schedule(&input.calendar, first, last)?;
+    let mut days = Vec::with_capacity(schedule.len());
+    let mut sessions = Vec::new();
+    for (date, session) in schedule {
+        if let Some(session) = session {
+            let session = completed_session(session)?;
+            days.push(RangeDay::open(&session));
+            sessions.push((session, Vec::new()));
+        } else {
+            days.push(RangeDay::closed(date));
+        }
+    }
+    if sessions.is_empty() {
+        return Err(invalid("The calendar must contain an open trading date"));
+    }
+    let mut exclusions = BTreeMap::new();
+    for exclusion in input.exclusions {
+        if exclusion.reason.trim().is_empty()
+            || exclusion.reason.len() > 512
+            || exclusion.reason.chars().any(char::is_control)
+        {
+            return Err(invalid(
+                "Give every excluded candle a reason of 1 to 512 bytes",
+            ));
+        }
+        if exclusions
+            .insert(exclusion.time, exclusion.reason)
+            .is_some()
+        {
+            return Err(invalid("List each excluded candle timestamp only once"));
+        }
+    }
+    let mut unmatched = exclusions
+        .keys()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
+    let rows = market_data::read_candles(
+        &mut transaction,
+        stored.revision_id,
+        stored.series_id,
+        stored.starts_at,
+        stored.ends_at,
+    )
+    .await
+    .map_err(database_error)?;
+    let mut by_date = sessions.iter_mut().peekable();
+    for row in rows {
+        let date = local_date(row.starts_at);
+        while by_date
+            .peek()
+            .is_some_and(|(session, _)| session.date < date)
+        {
+            by_date.next();
+        }
+        let time = row.starts_at.timestamp();
+        if let Some((_, candles)) = by_date.peek_mut().filter(|(session, _)| {
+            session.date == date
+                && time % MINUTE == 0
+                && row.starts_at.timestamp_subsec_nanos() == 0
+                && session.windows().any(|window| window.contains(&time))
+        }) {
+            candles.push(row);
+        } else if !unmatched.remove(&time) {
+            return Err(invalid(format!(
+                "Archive candle {} is outside the declared trading windows; verify the calendar or explicitly document this exclusion",
+                row.starts_at.to_rfc3339()
+            )));
+        }
+    }
+    if let Some(time) = unmatched.first() {
+        return Err(invalid(format!(
+            "Exclusion {time} does not match an out-of-window archive candle"
+        )));
+    }
+    if sessions.iter().all(|(_, candles)| candles.is_empty()) {
+        return Err(invalid("No archive candles remain in the trading windows"));
+    }
+    let coverage = RangeCoverage {
+        calendar_id: declared_calendar_id(&input.calendar.source, &days),
+        calendar_source: Some(input.calendar.source),
+        days,
+    };
+    let lineage = ArchiveLineage {
+        id: stored.revision_id,
+        revision: revision.to_ascii_lowercase(),
+        exclusions,
+    };
+    publish_revision(
+        transaction,
+        stored.series_id,
+        stored.metadata,
+        sessions,
+        Some(coverage),
+        Some(lineage),
+    )
+    .await
 }
 
 async fn publish_revision(
@@ -345,6 +537,7 @@ async fn publish_revision(
     metadata: SnapshotMetadata,
     sessions: Vec<(Session, Vec<StoredCandle>)>,
     range: Option<RangeCoverage>,
+    archive: Option<ArchiveLineage>,
 ) -> Result<(StatusCode, Json<PublishedSnapshot>), ApiError> {
     let (first, first_candles) = sessions.first().expect("validated session input");
     let (last, _) = sessions.last().expect("validated session input");
@@ -353,10 +546,19 @@ async fn publish_revision(
         hash.update(b"trend-buddy/historical-range-snapshot/v1\0");
         hash.update((coverage.calendar_id.len() as u32).to_be_bytes());
         hash.update(coverage.calendar_id.as_bytes());
-        // Each regular session contributes its bounds and normalized candles.
+        // Each open session contributes its bounds and normalized candles.
         // The pinned calendar and the outer session dates determine every closed date.
         for (session, candles) in &sessions {
             hash.update(content_hash(&metadata, session, candles));
+        }
+        if let Some(archive) = &archive {
+            hash.update(b"archive-publication/v1\0");
+            hash.update(archive.revision.as_bytes());
+            for (time, reason) in &archive.exclusions {
+                hash.update(time.to_be_bytes());
+                hash.update((reason.len() as u32).to_be_bytes());
+                hash.update(reason.as_bytes());
+            }
         }
         hash.finalize()
     } else {
@@ -381,8 +583,30 @@ async fn publish_revision(
         )
         .bind(revision_id)
         .bind(series_id)
-        .bind(first.starts_at)
-        .bind(last.ends_at)
+        .bind(range.as_ref().map_or(first.starts_at, |coverage| {
+            let date = coverage
+                .days
+                .first()
+                .expect("validated calendar")
+                .session_date;
+            if date == first.date {
+                first.starts_at
+            } else {
+                local_midnight(date)
+            }
+        }))
+        .bind(range.as_ref().map_or(last.ends_at, |coverage| {
+            let date = coverage
+                .days
+                .last()
+                .expect("validated calendar")
+                .session_date;
+            if date == last.date {
+                last.ends_at
+            } else {
+                local_midnight(date) + Duration::days(1)
+            }
+        }))
         .execute(&mut *transaction)
         .await
         .map_err(database_error)?;
@@ -403,13 +627,14 @@ async fn publish_revision(
             for days in coverage.days.chunks(1000) {
                 let mut insert = QueryBuilder::<Postgres>::new(
                     "INSERT INTO snapshot_range_days
-                     (snapshot_revision_id, session_date, starts_at, ends_at) ",
+                     (snapshot_revision_id, session_date, starts_at, ends_at, breaks) ",
                 );
                 insert.push_values(days, |mut row, day| {
                     row.push_bind(revision_id)
                         .push_bind(day.session_date)
                         .push_bind(day.starts_at)
-                        .push_bind(day.ends_at);
+                        .push_bind(day.ends_at)
+                        .push_bind(&day.breaks);
                 });
                 insert
                     .build()
@@ -420,13 +645,26 @@ async fn publish_revision(
             }
         }
 
-        let mut insert = QueryBuilder::<Postgres>::new(
-            "INSERT INTO historical_candles
-             (snapshot_revision_id, series_id, starts_at, open_price, high_price, low_price, close_price, volume) ",
-        );
-        insert.push_values(
-            sessions.iter().flat_map(|(_, candles)| candles),
-            |mut row, candle| {
+        if let Some(archive) = archive {
+            sqlx::query(
+                "INSERT INTO snapshot_archive_publications
+                 (snapshot_revision_id, archive_revision_id, exclusions) VALUES ($1, $2, $3)",
+            )
+            .bind(revision_id)
+            .bind(archive.id)
+            .bind(sqlx::types::Json(archive.exclusions))
+            .execute(&mut *transaction)
+            .await
+            .map_err(database_error)?;
+        }
+
+        let candle_rows: Vec<_> = sessions.iter().flat_map(|(_, candles)| candles).collect();
+        for batch in candle_rows.chunks(4000) {
+            let mut insert = QueryBuilder::<Postgres>::new(
+                "INSERT INTO historical_candles
+                 (snapshot_revision_id, series_id, starts_at, open_price, high_price, low_price, close_price, volume) ",
+            );
+            insert.push_values(batch.iter().copied(), |mut row, candle| {
                 row.push_bind(revision_id)
                     .push_bind(series_id)
                     .push_bind(candle.starts_at)
@@ -435,14 +673,14 @@ async fn publish_revision(
                     .push_bind(candle.low_price)
                     .push_bind(candle.close_price)
                     .push_bind(candle.volume);
-            },
-        );
-        insert
-            .build()
-            .persistent(false)
-            .execute(&mut *transaction)
-            .await
-            .map_err(database_error)?;
+            });
+            insert
+                .build()
+                .persistent(false)
+                .execute(&mut *transaction)
+                .await
+                .map_err(database_error)?;
+        }
     }
 
     transaction.commit().await.map_err(database_error)?;
@@ -638,7 +876,7 @@ pub(crate) async fn resolve(
             )
         })?;
         let days: Vec<RangeDay> = sqlx::query_as(
-            "SELECT session_date, starts_at, ends_at FROM snapshot_range_days
+            "SELECT session_date, starts_at, ends_at, breaks FROM snapshot_range_days
              WHERE snapshot_revision_id = $1 ORDER BY session_date",
         )
         .bind(stored.revision_id)
@@ -649,11 +887,11 @@ pub(crate) async fn resolve(
             .iter()
             .find(|day| day.session_date == date)
             .ok_or_else(not_found)?;
-        let (Some(starts_at), Some(ends_at)) = (day.starts_at, day.ends_at) else {
+        let Some(session) = day.session() else {
             return Err(api_error(
                 StatusCode::NOT_FOUND,
                 format!(
-                    "The pinned calendar marks {date} as closed. Choose a regular session in this revision"
+                    "The pinned calendar marks {date} as closed. Choose an open session in this revision"
                 ),
             ));
         };
@@ -662,11 +900,7 @@ pub(crate) async fn resolve(
             calendar_source: stored.calendar_source.take(),
             days,
         });
-        Session {
-            date,
-            starts_at,
-            ends_at,
-        }
+        session
     } else if stored.metadata.source == RECORDED_SOURCE
         && stored.metadata.adjustment_policy == RECORDED_POLICY
     {
@@ -700,54 +934,68 @@ pub(crate) async fn backtest_range(
     to: NaiveDate,
 ) -> Result<(StoredSnapshot, Vec<StoredCandle>, Vec<Session>, String), ApiError> {
     let stored = lookup_revision(connection, revision).await?;
-    let first = stored.starts_at.date_naive();
-    let last = (stored.ends_at - Duration::seconds(1)).date_naive();
+    let local_date = |time: DateTime<Utc>| (time + Duration::minutes(330)).date_naive();
+    let first = local_date(stored.starts_at);
+    let last = local_date(stored.ends_at - Duration::seconds(1));
     if from < first || to > last {
         return Err(api_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Snapshot does not cover the requested dates",
         ));
     }
-    let start = Session::regular(from).starts_at.max(stored.starts_at);
-    let end = Session::regular(to).ends_at.min(stored.ends_at);
-    let candles =
-        market_data::read_candles(connection, stored.revision_id, stored.series_id, start, end)
-            .await
-            .map_err(database_error)?;
-    let (sessions, calendar) = if let Some(id) = &stored.calendar_id {
+    if let Some(id) = &stored.calendar_id {
         let days: Vec<RangeDay> = sqlx::query_as(
-            "SELECT session_date, starts_at, ends_at FROM snapshot_range_days
+            "SELECT session_date, starts_at, ends_at, breaks FROM snapshot_range_days
              WHERE snapshot_revision_id = $1 AND session_date BETWEEN $2 AND $3 ORDER BY session_date",
         ).bind(stored.revision_id).bind(from).bind(to).fetch_all(&mut *connection)
             .await.map_err(database_error)?;
-        let sessions = days
-            .into_iter()
-            .filter_map(|day| {
-                Some(Session {
-                    date: day.session_date,
-                    starts_at: day.starts_at?,
-                    ends_at: day.ends_at?,
-                })
-            })
-            .collect();
-        (sessions, id.clone())
-    } else if first == last {
+        let sessions: Vec<_> = days.iter().filter_map(RangeDay::session).collect();
+        let candles = match (sessions.first(), sessions.last()) {
+            (Some(first), Some(last)) => market_data::read_candles(
+                connection,
+                stored.revision_id,
+                stored.series_id,
+                first.starts_at,
+                last.ends_at,
+            )
+            .await
+            .map_err(database_error)?,
+            _ => Vec::new(),
+        };
+        let calendar = id.clone();
+        return Ok((stored, candles, sessions, calendar));
+    }
+    let start = Session::regular(from).starts_at.max(stored.starts_at);
+    let end = Session::regular(to).ends_at.min(stored.ends_at);
+    let mut candles =
+        market_data::read_candles(connection, stored.revision_id, stored.series_id, start, end)
+            .await
+            .map_err(database_error)?;
+    let (sessions, calendar) = if first == last {
         (
             vec![Session {
                 date: first,
                 starts_at: stored.starts_at,
                 ends_at: stored.ends_at,
+                breaks: Vec::new(),
             }],
             "single-snapshot-session-v1".into(),
         )
     } else {
-        // Old archive revisions have no exchange calendar. Do not label unknown dates as holidays.
-        let dates: std::collections::BTreeSet<_> = candles
-            .iter()
-            .map(|candle| candle.starts_at.date_naive())
-            .collect();
+        // Without a pinned calendar, replay only observed regular-hours candles.
+        // The archive retains other rows for publication with a declared calendar.
+        let mut sessions = BTreeMap::new();
+        candles.retain(|candle| {
+            let date = local_date(candle.starts_at);
+            let session = Session::regular(date);
+            let in_session = (session.starts_at..session.ends_at).contains(&candle.starts_at);
+            if in_session {
+                sessions.entry(date).or_insert(session);
+            }
+            in_session
+        });
         (
-            dates.into_iter().map(Session::regular).collect(),
+            sessions.into_values().collect(),
             "archive-observed-sessions-v1".into(),
         )
     };
@@ -788,7 +1036,7 @@ fn validate_upload(
             if candles.is_empty() {
                 return Err(invalid("Provide at least one candle row"));
             }
-            let session = completed_session(upload_date(date)?)?;
+            let session = completed_session(Session::regular(upload_date(date)?))?;
             if session.date.weekday().number_from_monday() > 5 {
                 return Err(invalid("A regular import requires a weekday session date"));
             }
@@ -807,12 +1055,13 @@ fn validate_range<'a>(
     days: &'a [DailyUpload],
     declaration: Option<&CalendarDeclaration>,
 ) -> Result<(Vec<DailyInput<'a>>, Option<RangeCoverage>), ApiError> {
-    if !(2..=5).contains(&days.len()) {
-        return Err(invalid(
-            "Provide two to five daily sessions for a range import",
-        ));
+    let limit = if declaration.is_some() { 366 } else { 5 };
+    if !(2..=limit).contains(&days.len()) {
+        return Err(invalid(format!(
+            "Provide 2 to {limit} daily sessions for this range import"
+        )));
     }
-    let mut inputs = Vec::with_capacity(days.len());
+    let mut listed = Vec::with_capacity(days.len());
     for day in days {
         let date = upload_date(&day.session_date)?;
         if declaration.is_none() && !is_verified_date(date) {
@@ -820,55 +1069,47 @@ fn validate_range<'a>(
                 "NSE session {date} is unverified for range imports. Supply a source-backed calendar, or use verified dates from {RANGE_CALENDAR_MONTH}-23 through {RANGE_CALENDAR_MONTH}-30",
             )));
         }
-        if inputs
-            .last()
-            .is_some_and(|(previous, _): &DailyInput<'_>| previous.date >= date)
-        {
+        if listed.last().is_some_and(|(previous, _)| *previous >= date) {
             return Err(invalid(format!(
                 "List each session once in ascending order. Check {date}"
             )));
         }
         validate_row_count(day.candles.len())?;
-        inputs.push((completed_session(date)?, day.candles.as_slice()));
+        listed.push((date, day.candles.as_slice()));
     }
 
-    let first = inputs.first().expect("validated range length").0.date;
-    let last = inputs.last().expect("validated range length").0.date;
+    let first = listed.first().expect("validated range length").0;
+    let last = listed.last().expect("validated range length").0;
     let schedule = match declaration {
         Some(calendar) => declared_schedule(calendar, first, last)?,
         None => first
             .iter_days()
             .take_while(|date| *date <= last)
-            .map(|date| {
-                let kind = if is_closed(date) {
-                    DayKind::Closed
-                } else {
-                    DayKind::Regular
-                };
-                (date, kind)
-            })
+            .map(|date| (date, (!is_closed(date)).then(|| Session::regular(date))))
             .collect(),
     };
-    let mut included = inputs.iter().peekable();
+    let mut included = listed.into_iter().peekable();
+    let mut inputs = Vec::with_capacity(days.len());
     let mut coverage = Vec::with_capacity(schedule.len());
-    for (date, kind) in schedule {
-        let has_session = included
-            .peek()
-            .is_some_and(|(session, _)| session.date == date);
-        let day = match (kind, has_session) {
-            (DayKind::Closed, false) => RangeDay::closed(date),
-            (DayKind::Closed, true) => {
+    for (date, session) in schedule {
+        let has_session = included.peek().is_some_and(|(listed, _)| *listed == date);
+        let day = match (session, has_session) {
+            (None, false) => RangeDay::closed(date),
+            (None, true) => {
                 return Err(invalid(format!(
                     "The calendar marks {date} as closed. Omit this date from sessions"
                 )));
             }
-            (DayKind::Regular, true) => {
-                let (session, _) = included.next().expect("session matches the schedule");
-                RangeDay::regular(session)
+            (Some(session), true) => {
+                let (_, candles) = included.next().expect("session matches the schedule");
+                let session = completed_session(session)?;
+                let day = RangeDay::open(&session);
+                inputs.push((session, candles));
+                day
             }
-            (DayKind::Regular, false) => {
+            (Some(_), false) => {
                 return Err(invalid(format!(
-                    "Declare the regular session {date}. Use an empty candles array if the source has no candles for this date",
+                    "Declare the open session {date}. Use an empty candles array if the source has no candles for this date"
                 )));
             }
         };
@@ -899,7 +1140,7 @@ fn declared_schedule(
     calendar: &CalendarDeclaration,
     first: NaiveDate,
     last: NaiveDate,
-) -> Result<BTreeMap<NaiveDate, DayKind>, ApiError> {
+) -> Result<BTreeMap<NaiveDate, Option<Session>>, ApiError> {
     if calendar.source.is_empty()
         || calendar.source.len() > 512
         || calendar.source.trim() != calendar.source
@@ -917,7 +1158,30 @@ fn declared_schedule(
                 "Calendar date {date} falls outside the first and last selected sessions ({first} to {last})",
             )));
         }
-        if schedule.insert(date, day.kind).is_some() {
+        let session = match (day.kind, &day.opens_at, &day.closes_at, &day.windows) {
+            (DayKind::Regular, None, None, None) => Some(Session::regular(date)),
+            (DayKind::Closed, None, None, None) => None,
+            (DayKind::Special, Some(open), Some(close), None) => {
+                Some(special_session(date, [(open.as_str(), close.as_str())])?)
+            }
+            (DayKind::Special, None, None, Some(windows)) => Some(special_session(
+                date,
+                windows
+                    .iter()
+                    .map(|window| (window.opens_at.as_str(), window.closes_at.as_str())),
+            )?),
+            (DayKind::Special, ..) => {
+                return Err(invalid(format!(
+                    "Declare either opensAt and closesAt or a windows array for special session {date}"
+                )));
+            }
+            _ => {
+                return Err(invalid(format!(
+                    "Only special sessions can declare trading windows: {date}"
+                )));
+            }
+        };
+        if schedule.insert(date, session).is_some() {
             return Err(invalid(format!("Declare calendar date {date} only once")));
         }
     }
@@ -927,10 +1191,57 @@ fn declared_schedule(
         .find(|date| !schedule.contains_key(date))
     {
         return Err(invalid(format!(
-            "Declare calendar date {missing} as regular or closed"
+            "Declare calendar date {missing} as regular, closed, or special"
         )));
     }
     Ok(schedule)
+}
+
+fn local_midnight(date: NaiveDate) -> DateTime<Utc> {
+    date.and_time(NaiveTime::MIN).and_utc() - Duration::minutes(330)
+}
+
+fn special_session<'a>(
+    date: NaiveDate,
+    windows: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<Session, ApiError> {
+    let parse = |value: &str| {
+        NaiveTime::parse_from_str(value, "%H:%M")
+            .ok()
+            .filter(|time| time.format("%H:%M").to_string() == value)
+            .map(|time| date.and_time(time).and_utc() - Duration::minutes(330))
+            .ok_or_else(|| invalid(format!("Special session {date} requires HH:MM IST bounds")))
+    };
+    let mut bounds: Option<(DateTime<Utc>, DateTime<Utc>)> = None;
+    let mut breaks = Vec::new();
+    for (open, close) in windows {
+        let (start, end) = (parse(open)?, parse(close)?);
+        if start >= end || bounds.is_some_and(|(_, last_end)| start <= last_end) {
+            return Err(invalid(format!(
+                "Special session {date} requires ordered, non-overlapping windows separated by a break"
+            )));
+        }
+        let first = if let Some((first, last_end)) = bounds {
+            let from = (last_end - first).num_minutes() as i32;
+            let to = (start - first).num_minutes() as i32;
+            breaks.push(PgRange::from(from..to));
+            first
+        } else {
+            start
+        };
+        bounds = Some((first, end));
+    }
+    let (starts_at, ends_at) = bounds.ok_or_else(|| {
+        invalid(format!(
+            "Special session {date} requires at least one trading window"
+        ))
+    })?;
+    Ok(Session {
+        date,
+        starts_at,
+        ends_at,
+        breaks,
+    })
 }
 
 fn declared_calendar_id(source: &str, days: &[RangeDay]) -> String {
@@ -941,9 +1252,17 @@ fn declared_calendar_id(source: &str, days: &[RangeDay]) -> String {
     for day in days {
         hash.update(day.session_date.num_days_from_ce().to_be_bytes());
         if let (Some(start), Some(end)) = (day.starts_at, day.ends_at) {
-            hash.update([1]);
+            hash.update([if day.breaks.is_empty() { 1 } else { 2 }]);
             hash.update(start.timestamp().to_be_bytes());
             hash.update(end.timestamp().to_be_bytes());
+            if !day.breaks.is_empty() {
+                let session = day.session().expect("open day");
+                hash.update((day.breaks.len() as u32).to_be_bytes());
+                for window in session.windows() {
+                    hash.update(window.start.to_be_bytes());
+                    hash.update(window.end.to_be_bytes());
+                }
+            }
         } else {
             hash.update([0]);
         }
@@ -961,11 +1280,11 @@ fn upload_date(value: &str) -> Result<NaiveDate, ApiError> {
     parse_session_date(value).map_err(|(_, Json(error))| invalid(error.error))
 }
 
-fn completed_session(date: NaiveDate) -> Result<Session, ApiError> {
-    let session = Session::regular(date);
+fn completed_session(session: Session) -> Result<Session, ApiError> {
     if session.ends_at > DateTime::<Utc>::from(SystemTime::now()) {
         return Err(invalid(format!(
-            "The declared session {date} must have ended"
+            "The declared session {} must have ended",
+            session.date
         )));
     }
     Ok(session)
@@ -998,12 +1317,21 @@ fn normalize_candles(
     price_scale: i16,
 ) -> Result<Vec<StoredCandle>, ApiError> {
     let mut candles = BTreeMap::new();
-    let session_range = session.starts_at.timestamp()..session.ends_at.timestamp();
+    let windows: Vec<_> = session.windows().collect();
     for (index, row) in input.iter().enumerate() {
         let row_number = index + 1;
-        if !session_range.contains(&row.time) || row.time % MINUTE != 0 {
+        if row.time % MINUTE != 0 || !windows.iter().any(|window| window.contains(&row.time)) {
+            if !session.breaks.is_empty() {
+                return Err(invalid(format!(
+                    "Candle {row_number} ({}) is outside the declared trading windows",
+                    row.time
+                )));
+            }
             return Err(invalid(format!(
-                "Candle {row_number} requires a UTC epoch timestamp at a minute start from 09:15 through 15:29 IST",
+                "Candle {row_number} ({}) requires a UTC epoch minute start in [{}–{} IST)",
+                row.time,
+                (session.starts_at + Duration::minutes(330)).format("%H:%M"),
+                (session.ends_at + Duration::minutes(330)).format("%H:%M"),
             )));
         }
         if !(0..=9_007_199_254_740_991).contains(&row.volume) {
@@ -1132,11 +1460,13 @@ fn snapshot(
     range: Option<RangeCoverage>,
 ) -> Snapshot {
     let factor = 10_f64.powi(metadata.price_scale.into());
-    let mut next = session.starts_at.timestamp();
     let mut gaps = Vec::new();
-    let candles = rows
-        .into_iter()
-        .map(|row| {
+    let mut rows_iter = rows.iter().peekable();
+    let mut expected_count = 0;
+    for window in session.windows() {
+        expected_count += ((window.end - window.start) / MINUTE) as usize;
+        let mut next = window.start;
+        while let Some(row) = rows_iter.next_if(|row| row.starts_at.timestamp() < window.end) {
             let time = row.starts_at.timestamp();
             if next < time {
                 gaps.push(Gap {
@@ -1146,24 +1476,26 @@ fn snapshot(
                 });
             }
             next = time + MINUTE;
-            Candle {
-                time,
-                open: row.open_price as f64 / factor,
-                high: row.high_price as f64 / factor,
-                low: row.low_price as f64 / factor,
-                close: row.close_price as f64 / factor,
-                volume: row.volume,
-            }
+        }
+        if next < window.end {
+            gaps.push(Gap {
+                first: next,
+                last: window.end - MINUTE,
+                count: (window.end - next) / MINUTE,
+            });
+        }
+    }
+    let candles = rows
+        .into_iter()
+        .map(|row| Candle {
+            time: row.starts_at.timestamp(),
+            open: row.open_price as f64 / factor,
+            high: row.high_price as f64 / factor,
+            low: row.low_price as f64 / factor,
+            close: row.close_price as f64 / factor,
+            volume: row.volume,
         })
         .collect::<Vec<_>>();
-    let end = session.ends_at.timestamp();
-    if next < end {
-        gaps.push(Gap {
-            first: next,
-            last: end - MINUTE,
-            count: (end - next) / MINUTE,
-        });
-    }
 
     Snapshot {
         symbol: metadata.symbol,
@@ -1175,7 +1507,12 @@ fn snapshot(
         adjustment_policy: metadata.adjustment_policy,
         session_date: session.date.to_string(),
         range,
-        expected_count: (session.ends_at - session.starts_at).num_minutes() as usize,
+        trading_windows: if session.breaks.is_empty() {
+            Vec::new()
+        } else {
+            session.windows().collect()
+        },
+        expected_count,
         observed_count: candles.len(),
         gaps,
         candles,
@@ -1262,6 +1599,137 @@ mod tests {
             Body::from(body.to_string()),
         )
         .await
+    }
+
+    #[sqlx::test]
+    #[ignore = "requires a TimescaleDB DATABASE_URL with permission to create test databases"]
+    async fn archive_publication_preserves_reopening_and_audits_exclusions(
+        pool: PgPool,
+    ) -> anyhow::Result<()> {
+        let router = crate::app(pool.clone(), crate::auth::Auth::Local);
+        let day = "2021-02-24";
+        let epoch = |time: &str| {
+            DateTime::parse_from_rfc3339(&format!("{day}T{time}:00+05:30"))
+                .unwrap()
+                .timestamp()
+        };
+        let (open, halt, preopen, reopen, close) = (
+            epoch("09:15"),
+            epoch("11:40"),
+            epoch("15:30"),
+            epoch("15:45"),
+            epoch("17:00"),
+        );
+        let file = json!({
+            "symbol": "INFY", "venue": "NSE", "interval": "1m", "source": "Test archive",
+            "adjustmentPolicy": "raw", "sessionKind": "regular", "sessionDate": day,
+            "instrument": {"tickSize": "0.05", "lotSize": 1},
+            "candles": [{"time": open, "open": 100, "high": 100, "low": 100, "close": 100, "volume": 10}]
+        });
+        let (status, original) = upload(&router, &file).await?;
+        assert_eq!(status, StatusCode::CREATED, "{original}");
+        let archive = original["revision"].as_str().unwrap();
+        let stored = lookup_revision(&mut *pool.acquire().await?, archive)
+            .await
+            .map_err(|(_, Json(error))| anyhow::anyhow!(error.error))?;
+        sqlx::query("UPDATE snapshot_series SET ends_at = to_timestamp($2::bigint) WHERE snapshot_revision_id = $1")
+            .bind(stored.revision_id).bind(close).execute(&pool).await?;
+        for time in [preopen, reopen] {
+            sqlx::query(
+                "INSERT INTO historical_candles
+                 SELECT snapshot_revision_id, series_id, to_timestamp($2::bigint),
+                        open_price, high_price, low_price, close_price, volume
+                 FROM historical_candles
+                 WHERE snapshot_revision_id = $1 AND starts_at = to_timestamp($3::bigint)",
+            )
+            .bind(stored.revision_id)
+            .bind(time)
+            .bind(open)
+            .execute(&pool)
+            .await?;
+        }
+
+        let path = format!("{SNAPSHOTS}/{archive}/publish-calendar");
+        let mut input = json!({
+            "calendar": {
+                "source": "NSE annual report 2021 and SEBI report on the 24 February halt",
+                "days": [{"sessionDate": day, "kind": "special", "windows": [
+                    {"opensAt": "09:15", "closesAt": "11:40"},
+                    {"opensAt": "15:45", "closesAt": "17:00"}
+                ]}]
+            }
+        });
+        let body = |value: &Value| Body::from(value.to_string());
+        let (status, invalid) = request(&router, Method::POST, &path, body(&input)).await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{invalid}");
+        assert!(
+            invalid["error"]
+                .as_str()
+                .unwrap()
+                .contains("explicitly document")
+        );
+        input["exclusions"] = json!([{"time": reopen, "reason": "Cannot exclude executable data"}]);
+        let (status, _) = request(&router, Method::POST, &path, body(&input)).await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        input["exclusions"] = json!([{"time": preopen, "reason": "Reopening pre-open"}]);
+        let (status, published) = request(&router, Method::POST, &path, body(&input)).await?;
+        assert_eq!(status, StatusCode::CREATED, "{published}");
+        let revision = published["revision"].as_str().unwrap();
+        assert_ne!(revision, archive);
+        assert_eq!(published["expectedCount"], 220);
+        assert_eq!(published["observedCount"], 2);
+        assert_eq!(
+            published["tradingWindows"],
+            json!([{"start": open, "end": halt}, {"start": reopen, "end": close}])
+        );
+        assert_eq!(published["gaps"][0]["last"], halt - 60);
+        assert_eq!(published["gaps"][1]["first"], reopen + 60);
+        let (status, retry) = request(&router, Method::POST, &path, body(&input)).await?;
+        assert_eq!(status, StatusCode::OK, "{retry}");
+        assert_eq!(retry["revision"], revision);
+
+        let audit: Value = sqlx::query_scalar(
+            "SELECT exclusions FROM snapshot_archive_publications WHERE archive_revision_id = $1",
+        )
+        .bind(stored.revision_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(audit[preopen.to_string()], "Reopening pre-open");
+        let original_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM historical_candles WHERE snapshot_revision_id = $1",
+        )
+        .bind(stored.revision_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(original_count, 3);
+
+        let mut connection = pool.acquire().await?;
+        let (_, candles, sessions, _) =
+            backtest_range(&mut connection, revision, day.parse()?, day.parse()?)
+                .await
+                .map_err(|(_, Json(error))| anyhow::anyhow!(error.error))?;
+        assert_eq!(
+            sessions[0].windows().collect::<Vec<_>>(),
+            [open..halt, reopen..close]
+        );
+        assert_eq!(
+            candles
+                .iter()
+                .map(|row| row.starts_at.timestamp())
+                .collect::<Vec<_>>(),
+            [open, reopen]
+        );
+        let launch = json!({
+            "strategy": "infosys-sma-cross-v1", "version": 1,
+            "parameters": {"fastPeriod": 2, "slowPeriod": 5},
+            "stocks": [{"symbol": "INFY", "revision": revision}],
+            "from": day, "to": day, "startingCashPaise": 10000000,
+            "costs": {"chargePaise": 0, "slippagePaise": 0}
+        });
+        let (status, launched) =
+            request(&router, Method::POST, "/api/backtests", body(&launch)).await?;
+        assert_eq!(status, StatusCode::ACCEPTED, "{launched}");
+        Ok(())
     }
 
     #[sqlx::test]
@@ -1373,7 +1841,7 @@ mod tests {
             rejected["error"]
                 .as_str()
                 .unwrap()
-                .contains("Declare the regular session 2026-11-27")
+                .contains("Declare the open session 2026-11-27")
         );
         let (_, catalog) = request(&router, Method::GET, SNAPSHOTS, Body::empty()).await?;
         assert_eq!(catalog, json!([]));
@@ -1532,6 +2000,69 @@ mod tests {
         Ok(())
     }
 
+    #[sqlx::test]
+    #[ignore = "requires a TimescaleDB DATABASE_URL with permission to create test databases"]
+    async fn range_ending_on_special_session_reads_evening_candles(
+        pool: PgPool,
+    ) -> anyhow::Result<()> {
+        let router = crate::app(pool.clone(), crate::auth::Auth::Local);
+        let mut file = calendar_range_upload();
+        let day = "2022-10-24";
+        let previous = "2022-10-23";
+        // Muhurat normal market ran from 18:15 to 19:15 IST.
+        let start = DateTime::parse_from_rfc3339("2022-10-24T18:15:00+05:30")?.timestamp();
+        let row = |time| {
+            json!({
+                "time": time, "open": 100, "high": 100, "low": 100, "close": 100, "volume": 10
+            })
+        };
+        file["calendar"] = json!({
+            "source": "https://archives.nseindia.com/content/circulars/CMTR54023.pdf",
+            "days": [
+                {"sessionDate": "2022-10-21", "kind": "regular"},
+                {"sessionDate": "2022-10-22", "kind": "closed"},
+                {"sessionDate": previous, "kind": "closed"},
+                {"sessionDate": day, "kind": "special", "opensAt": "18:15", "closesAt": "19:15"}
+            ]
+        });
+        file["sessions"] = json!([
+            {"sessionDate": "2022-10-21", "candles": []},
+            {"sessionDate": day, "candles": [row(start), row(start + 59 * 60)]}
+        ]);
+
+        let mut at_close = file.clone();
+        at_close["sessions"][1]["candles"][1] = row(start + 60 * 60);
+        let (status, rejected) = upload(&router, &at_close).await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rejected}");
+        assert!(
+            rejected["error"]
+                .as_str()
+                .unwrap()
+                .contains("18:15–19:15 IST")
+        );
+
+        let (status, published) = upload(&router, &file).await?;
+        assert_eq!(status, StatusCode::CREATED, "{published}");
+        let revision = published["revision"].as_str().unwrap();
+        let path = format!("{SNAPSHOTS}/{revision}?sessionDate={day}");
+        let (status, opened) = request(&router, Method::GET, &path, Body::empty()).await?;
+        assert_eq!(status, StatusCode::OK, "{opened}");
+        assert_eq!(opened["expectedCount"], 60);
+        assert_eq!(opened["observedCount"], 2);
+
+        let mut connection = pool.acquire().await?;
+        let (_, candles, sessions, _) =
+            backtest_range(&mut connection, revision, previous.parse()?, day.parse()?)
+                .await
+                .map_err(|(status, body)| anyhow::anyhow!("{status}: {}", body.error))?;
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].starts_at.timestamp(), start);
+        assert_eq!(sessions[0].ends_at.timestamp(), start + 60 * 60);
+        assert_eq!(candles.len(), 2);
+        assert_eq!(candles[1].starts_at.timestamp(), start + 59 * 60);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn range_upload_rejects_inconsistent_declared_calendars() -> anyhow::Result<()> {
         let pool = PgPoolOptions::new().connect_lazy("postgres://unused@localhost/unused")?;
@@ -1571,7 +2102,7 @@ mod tests {
             (unsupported, "special"),
             (malformed, "YYYY-MM-DD"),
             (closed, "closed"),
-            (missing_session, "Declare the regular session 2025-12-25"),
+            (missing_session, "Declare the open session 2025-12-25"),
         ] {
             let (status, rejected) = upload(&router, &body).await?;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rejected}");

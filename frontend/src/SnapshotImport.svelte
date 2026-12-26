@@ -18,7 +18,7 @@
     onSessionExpired: () => void
   } = $props()
 
-  const maxUploadBytes = 1024 * 1024
+  const maxUploadBytes = 24 * 1024 * 1024
   let files = $state<FileList>()
   let submitting = $state(false)
   let error = $state('')
@@ -65,7 +65,7 @@
       return
     }
     if (file.size > maxUploadBytes) {
-      error = 'Choose a JSON file no larger than 1 MiB.'
+      error = 'Choose a JSON file no larger than 24 MiB.'
       return
     }
 
@@ -89,7 +89,7 @@
         const body = await response.json().catch(() => null) as { error?: string } | null
         if (!signal.aborted) {
           error = body?.error ?? (response.status === 413
-            ? 'Choose a JSON file no larger than 1 MiB.'
+            ? 'Choose a JSON file no larger than 24 MiB.'
             : 'The snapshot could not be imported. Try again.')
         }
         return
@@ -115,7 +115,7 @@
     <span class="muted">NSE · 1 minute</span>
   </header>
   <div class="import-body">
-    <p class="muted" id="snapshot-import-help">Upload a JSON file with one-minute candles you’re authorized to use for one NSE cash equity, from completed 09:15–15:30 IST sessions. For a new symbol, include its tick size and lot size in the instrument field.</p>
+    <p class="muted" id="snapshot-import-help">Upload a JSON file with one-minute candles you’re authorized to use for one NSE cash equity, from completed NSE trading sessions. For a new symbol, include its tick size and lot size in the instrument field.</p>
     <form onsubmit={upload}>
       <label for="snapshot-file">Snapshot JSON</label>
       <div class="upload-controls">
@@ -135,8 +135,8 @@
       <p>Use <code>raw</code> or <code>unknown</code> for the adjustment policy. Use UTC epoch seconds at the start of each minute, positive decimal prices, and integer volume. Plain decimal numbers and quoted decimal prices are accepted.</p>
       <pre><code>{example}</code></pre>
       <p>For a range, replace the top-level <code>sessionDate</code> and <code>candles</code> with a <code>sessions</code> array. Each entry has its own <code>sessionDate</code> and <code>candles</code>.</p>
-      <p>List two to five regular sessions in date order. Include every regular date between the first and last session. Use an empty <code>candles</code> array for a regular session with no data.</p>
-      <p>The bundled NSE calendar covers 23–30 November 2026, with closures on 24, 28 and 29 November. To import a range outside those dates, add a top-level <code>calendar</code> with an exchange source reference and one <code>regular</code> or <code>closed</code> entry for every date. The revision records the calendar as declared on import.</p>
+      <p>List 2–366 open sessions in date order with a declared calendar (up to five with the bundled calendar). Include every open date between the first and last session. Use an empty <code>candles</code> array for an open session with no data.</p>
+      <p>The bundled NSE calendar covers 23–30 November 2026, with closures on 24, 28 and 29 November. To import a range outside those dates, add a top-level <code>calendar</code> with an exchange source reference and one <code>regular</code>, <code>closed</code>, or <code>special</code> entry for every date. For a special session, supply <code>opensAt</code> and <code>closesAt</code> as HH:MM in IST, using the exchange-published normal market hours, or use a <code>windows</code> array of those pairs if trading stopped and reopened. The revision records the calendar as declared on import.</p>
       <pre><code>{calendarExample}</code></pre>
     </details>
   </div>

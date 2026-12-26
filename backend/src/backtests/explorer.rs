@@ -48,7 +48,7 @@ pub(super) async fn activity(
     .map_err(database_error)?))
 }
 
-/// SMA holds at most one whole-share position per symbol. Pair sell fills with
+/// Scheduled-close replay holds at most one whole-share position per symbol. Pair sell fills with
 /// the prior buy across session and page boundaries, including old saved runs.
 pub(super) async fn session_fills(
     pool: &PgPool,

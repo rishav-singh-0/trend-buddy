@@ -56,6 +56,8 @@
   let shown = $derived(cards.filter(card => (scope === 'all' || favorites.includes(card.id)) &&
     `${card.label} ${card.id}`.toLowerCase().includes(search.trim().toLowerCase())))
   let definition = $derived(active?.versions.find(item => item.version === selectedVersion))
+  let runnable = $derived(definition && capabilities?.versions.some(item =>
+    item.strategy === definition?.id && item.version === definition.version))
   let defaultPreset = $derived(catalog?.defaultPreset ?? '')
   let availableSymbols = $derived([...new Set(snapshots?.map(item => item.symbol))].sort())
   let effectiveSymbols = $derived(definition?.fixedSymbol ? [definition.fixedSymbol]
@@ -280,7 +282,7 @@
 
   <dialog class="dialog" id="preset-dialog" bind:this={configuration} aria-labelledby="preset-title">
     <header class="preset-dialog-head">
-      <div><h2 id="preset-title">{active?.label ?? 'Strategy'}</h2><p id="preset-context">{definition?.fields.length ? 'Configure a strategy version and stock pool' : 'Research strategy'}</p></div>
+      <div><h2 id="preset-title">{active?.label ?? 'Strategy'}</h2><p id="preset-context">{(definition?.fields.length || runnable) ? 'Configure a strategy version and stock pool' : 'Research strategy'}</p></div>
       <button class="action" id="close-preset" type="button" aria-label="Close dialog" onclick={() => configuration.close()}>×</button>
     </header>
     <div class="version-tools"><button class="text-action" type="button" onclick={() => generateStrategy(true)}>Generate a new version</button></div>
@@ -307,7 +309,7 @@
         <p role="alert">Presets could not load.</p>
         <button class="action" type="button" onclick={() => definition && loadVersion(definition)}>Retry</button>
       {/if}
-      {#if definition.fields.length}
+      {#if definition.fields.length || runnable}
       <form onsubmit={event => event.preventDefault()}>
         <section class="preset-section" aria-labelledby="market-heading">
           <h3 id="market-heading">Symbols</h3>
@@ -377,7 +379,7 @@
           {#if namingPreset}
             <button class="action" type="button" disabled={!effective || !presetName.trim() || saving} onclick={() => savePreset('POST')}>Save preset</button>
             <button class="action" type="button" disabled={saving} onclick={() => { namingPreset = false }}>Cancel</button>
-          {:else}
+          {:else if definition.fields.length}
             <button class="action" type="button" disabled={!effective || saving} onclick={() => { presetName = ''; namingPreset = true }}>Save as new preset</button>
           {/if}
           {#if effective && effectiveSymbols.length}

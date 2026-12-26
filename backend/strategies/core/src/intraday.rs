@@ -2,9 +2,16 @@ use super::*;
 use crate::settings::*;
 
 pub const REGULAR_MINUTES: usize = 375;
-const SESSION_OPEN_MINUTE: u16 = 9 * 60 + 15;
-const BAR_MINUTES: u16 = 5;
-const LAST_FLATTEN_MINUTE: u16 = 15 * 60 + 10;
+pub const SESSION_OPEN_MINUTE: u16 = 9 * 60 + 15;
+
+pub fn regular_open(date: chrono::NaiveDate) -> chrono::DateTime<chrono::Utc> {
+    let utc_minutes = u32::from(SESSION_OPEN_MINUTE) - (5 * 60 + 30);
+    date.and_hms_opt(utc_minutes / 60, utc_minutes % 60, 0)
+        .expect("valid regular session opening time")
+        .and_utc()
+}
+pub const BAR_MINUTES: u16 = 5;
+pub const LAST_FLATTEN_MINUTE: u16 = 15 * 60 + 10;
 
 #[derive(Deserialize)]
 pub struct Bar {
@@ -170,6 +177,21 @@ pub struct Position {
     bar: Bar,
     tradable: bool,
     target_executable: bool,
+}
+
+impl Position {
+    pub fn long(symbol: String, stop: f64, target: f64, bar: Bar, target_executable: bool) -> Self {
+        Self {
+            symbol,
+            side: Side::Buy,
+            stop,
+            target,
+            flatten_minute: LAST_FLATTEN_MINUTE,
+            bar,
+            tradable: true,
+            target_executable,
+        }
+    }
 }
 
 pub fn manage(p: Position) -> Decision {

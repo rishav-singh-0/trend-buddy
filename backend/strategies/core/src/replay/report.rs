@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 
 use serde_json::json;
 
-use super::native_sma::{NativeCosts, NativeEvent, NativeFrame, NativeSide};
-use super::{Simulation, sma::CandleInput};
+use super::{
+    CandleInput, NativeCosts, NativeEvent, NativeFrame, NativeSide, ReportModel, Simulation,
+};
 
 struct Equity {
     peak: u128,
@@ -26,11 +27,12 @@ struct BenchmarkPosition {
     mark: u64,
 }
 
-pub(super) fn summarize(
+pub fn summarize(
     stocks: &[CandleInput],
     frames: Vec<NativeFrame>,
     starting_cash: u64,
     costs: NativeCosts,
+    model: ReportModel,
 ) -> anyhow::Result<Simulation> {
     let starting_cash = u128::from(starting_cash);
     let cutoff = frames
@@ -60,6 +62,9 @@ pub(super) fn summarize(
         .iter()
         .map(|_| (0_usize, Vec::<(i64, i64, usize)>::new()))
         .collect();
+    // The broker ledger settles one-share strategy orders. Do not present a
+    // multi-share fixed-cost benchmark or provisional round-trip wins as tariff results.
+    let fixed_cost = costs.broker.is_none() && model.standard_benchmark;
     let budget = starting_cash / stocks.len() as u128;
 
     for frame in frames {
@@ -72,7 +77,7 @@ pub(super) fn summarize(
             if let Some(candle) = stock.candle {
                 coverage[index].0 += 1;
                 position.mark = candle.close_paise;
-                if !position.opened {
+                if fixed_cost && !position.opened {
                     position.opened = true;
                     let (_, ask) = costs.bid_ask(candle.open_paise)?;
                     let fee = u128::from(costs.charge_paise);
@@ -122,8 +127,15 @@ pub(super) fn summarize(
                     }
                 }
             }
+            let event_time = match &event.event {
+                NativeEvent::Fill {
+                    execution_candle_time,
+                    ..
+                } if model.fill_event_uses_candle_time => *execution_candle_time,
+                _ => time,
+            };
             let decision = serde_json::to_value(event)?;
-            events.push(json!({"time":time,"kind":decision["type"],"decision":decision}));
+            events.push(json!({"time":event_time,"kind":decision["type"],"decision":decision}));
         }
 
         if time == cutoff {
@@ -150,7 +162,7 @@ pub(super) fn summarize(
             .binary_search_by_key(&time, |session| session.end)
             .is_ok()
         {
-            curve.push(json!({"time":time,"strategyPaise":final_strategy,"benchmarkPaise":final_benchmark}));
+            curve.push(json!({"time":time,"strategyPaise":final_strategy,"benchmarkPaise":fixed_cost.then_some(final_benchmark)}));
         }
     }
 
@@ -160,7 +172,7 @@ pub(super) fn summarize(
         .map(|window| (window.end - window.start) / 60)
         .sum();
     let coverage: Vec<_> = stocks.iter().zip(coverage).map(|(stock, (observed, gaps))| json!({
-        "symbol": stock.instrument.symbol.to_string(),
+        "symbol": stock.symbol,
         "expected": expected, "observed": observed, "missing": expected - observed as i64,
         "gaps": gaps.into_iter().map(|(first,last,count)| json!({"first":first,"last":last,"count":count})).collect::<Vec<_>>(),
         "calendar": stock.calendar, "source": stock.source, "adjustment": stock.adjustment,
@@ -177,10 +189,11 @@ pub(super) fn summarize(
     };
     Ok(Simulation {
         result: json!({
-            "model": "nautilus-0.69.0-scheduled-open-v1",
+            "model": model.name,
             "strategy": metrics(final_strategy, strategy),
-            "benchmark": metrics(final_benchmark, baseline),
-            "wins": {"strategy":strategy_wins,"strategyClosed":strategy_closed,"all":all_wins,"allClosed":all_closed},
+            "benchmark": fixed_cost.then(|| metrics(final_benchmark, baseline)),
+            "tradesClosed": all_closed,
+            "wins": fixed_cost.then(|| json!({"strategy":strategy_wins,"strategyClosed":strategy_closed,"all":all_wins,"allClosed":all_closed})),
             "eventCount":events.len(),
             "equity":curve, "coverage":coverage,
         }),

@@ -12,9 +12,13 @@
   const signedMoney = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', signDisplay: 'exceptZero' })
   const fillCount = (count: number) => `${count} ${count === 1 ? 'fill' : 'fills'}`
   const sideName = (side: string) => side === 'buy' ? 'Buy' : 'Sell'
+  const chargeLabels = {
+    brokeragePaise: 'Brokerage', sttPaise: 'STT', exchangePaise: 'Exchange charges', ipftPaise: 'IPFT',
+    sebiPaise: 'SEBI charges', gstPaise: 'GST', stampDutyPaise: 'Stamp duty', dpPaise: 'DP charges',
+  } as const
   const timelineSize = 21
   type FillRow = EventRow & { event: { realizedPnlPaise?: number; decision: {
-    side: 'buy' | 'sell'; shares: number; pricePaise: number; chargesPaise: number; cutoff: boolean; executionCandleTime?: number
+    side: 'buy' | 'sell'; shares: number; pricePaise: number; chargesPaise: number; chargeBreakdown?: Partial<Record<keyof typeof chargeLabels, number>>; cutoff: boolean; executionCandleTime?: number
   } } }
 
   const executionTime = (row: FillRow) => row.event.decision.cutoff
@@ -244,6 +248,17 @@
           {/if}
         {/if}
       </p>
+      {#if selected?.event.decision.chargeBreakdown}
+        <details>
+          <summary>Itemized transaction charges</summary>
+          <dl class="allocation">
+            {#each Object.entries(chargeLabels) as [key, label] (key)}
+              {@const cost = selected.event.decision.chargeBreakdown[key as keyof typeof chargeLabels]}
+              {#if cost !== undefined}<div><dt>{label}</dt><dd>{inr(cost)}</dd></div>{/if}
+            {/each}
+          </dl>
+        </details>
+      {/if}
     </section>
   </div>
 {/if}

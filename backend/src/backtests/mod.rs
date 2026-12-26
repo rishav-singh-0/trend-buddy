@@ -1,10 +1,13 @@
+mod candles;
 mod explorer;
-mod native_sma;
-mod report;
-mod sma;
+mod native_replay;
+mod scheduled_close;
 
 use std::{collections::BTreeSet, io, time::Duration};
 
+#[cfg(test)]
+use crate::strategies::SMA;
+use crate::strategies::{DISCOVERED, HISTORICAL, definition};
 use anyhow::ensure;
 use axum::{
     Json, Router,
@@ -17,10 +20,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{FromRow, PgPool, postgres::PgConnection, types::Json as DbJson};
-use trend_buddy_strategy_core::settings::{SMA, definition};
 
 use crate::snapshot_import::{ErrorBody, api_error, database_error};
-use native_sma::NativeCosts;
+use trend_buddy_strategy_core::replay::{
+    MAX_FIXED_COST_PAISE, NativeBroker, NativeCosts,
+    historical::{HistoricalInput, Prepared},
+};
 
 type ApiError = (StatusCode, Json<ErrorBody>);
 
@@ -36,7 +41,7 @@ struct Launch {
     from: NaiveDate,
     to: NaiveDate,
     starting_cash_paise: u64,
-    costs: Costs,
+    costs: NativeCosts,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -44,23 +49,6 @@ struct Launch {
 struct Stock {
     symbol: String,
     revision: String,
-}
-
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Costs {
-    charge_paise: u64,
-    slippage_paise: u64,
-}
-
-impl From<Costs> for NativeCosts {
-    fn from(costs: Costs) -> Self {
-        Self {
-            charge_paise: costs.charge_paise,
-            slippage_paise: costs.slippage_paise,
-            broker: None,
-        }
-    }
 }
 
 #[derive(FromRow, Serialize)]
@@ -75,37 +63,47 @@ struct Run {
     error: Option<String>,
 }
 
-struct Simulation {
-    result: Value,
-    events: Vec<Value>,
+fn discovered(
+    input: &Launch,
+) -> Option<&'static trend_buddy_strategy_core::scheduled_close::CloseBacktest> {
+    DISCOVERED.iter().copied().find(|item| {
+        item.definition.id == input.strategy && item.definition.version == input.version
+    })
 }
 
-// The API and persistence are strategy-neutral. Each executable adapter chooses
-// how to resolve its version's observations and how to submit its order intents.
-struct Adapter {
-    strategy: &'static str,
-    version: u32,
-    prepare: for<'a> fn(
-        &'a mut PgConnection,
-        &'a Launch,
-    ) -> std::pin::Pin<
-        Box<dyn Future<Output = Result<Prepared, ApiError>> + Send + 'a>,
-    >,
-}
-
-type Prepared = Box<dyn FnOnce() -> anyhow::Result<Simulation> + Send>;
-
-const ADAPTERS: &[Adapter] = &[Adapter {
-    strategy: SMA,
-    version: 1,
-    prepare: |conn, request| Box::pin(sma::prepare(conn, request)),
-}];
-
-fn adapter(input: &Launch) -> Result<&'static Adapter, ApiError> {
-    ADAPTERS
+async fn prepare(connection: &mut PgConnection, input: &Launch) -> Result<Prepared, ApiError> {
+    if let Some(strategy) = discovered(input) {
+        return scheduled_close::prepare(connection, input, strategy).await;
+    }
+    let strategy = HISTORICAL
         .iter()
-        .find(|item| item.strategy == input.strategy && item.version == input.version)
-        .ok_or_else(|| invalid("This strategy version has no backtest adapter"))
+        .find(|item| {
+            item.definition.id == input.strategy && item.definition.version == input.version
+        })
+        .ok_or_else(|| invalid("This strategy version has no backtest adapter"))?;
+    if input.costs.broker.is_some() {
+        return Err(invalid(
+            "Choose no charges or a fixed charge for this backtest",
+        ));
+    }
+    input.costs.validate().map_err(invalid)?;
+    let plan = (strategy.prepare)(HistoricalInput {
+        from: input.from,
+        to: input.to,
+        parameters: input.parameters.clone(),
+        observations: input.observations.clone(),
+        costs: input.costs,
+        starting_cash_paise: input.starting_cash_paise,
+    })
+    .map_err(invalid)?;
+    let mut stocks = Vec::with_capacity(input.stocks.len());
+    for stock in &input.stocks {
+        let series =
+            candles::load_candles(connection, plan.first_candle_date, input.to, stock).await?;
+        native_replay::validate_candles(input.costs, &series.candles).map_err(invalid)?;
+        stocks.push(series);
+    }
+    (plan.bind)(stocks).map_err(invalid)
 }
 
 async fn build() -> anyhow::Result<&'static String> {
@@ -141,15 +139,35 @@ pub fn routes(pool: PgPool) -> Router {
 }
 
 async fn capabilities() -> Json<Value> {
+    let versions = DISCOVERED
+        .iter()
+        .map(|item| {
+            json!({
+                "strategy": item.definition.id, "version": item.definition.version,
+                "observationFile": false, "supportsBrokerTariffs": true,
+            })
+        })
+        .chain(HISTORICAL.iter().map(|item| {
+            json!({
+                "strategy": item.definition.id, "version": item.definition.version,
+                "observationFile": true, "supportsBrokerTariffs": false,
+                "observationHelp": item.observation_help,
+            })
+        }))
+        .collect::<Vec<_>>();
     Json(json!({
-        "versions": ADAPTERS.iter().map(|item| json!({"strategy":item.strategy,"version":item.version})).collect::<Vec<_>>(),
-        "maxCostPaise": native_sma::MAX_FIXED_COST_PAISE,
+        "versions": versions,
+        "maxCostPaise": MAX_FIXED_COST_PAISE,
+        "brokerTariffs": [
+            {"id":NativeBroker::ZerodhaNseCashV1,"label":"Zerodha"},
+            {"id":NativeBroker::GrowwNseCashV1,"label":"Groww"}
+        ],
     }))
 }
 
 async fn list(State(pool): State<PgPool>) -> Result<Json<Vec<Run>>, ApiError> {
     let runs = sqlx::query_as(
-        "SELECT id, created_at, status, inputs, build, result - 'coverage' - 'equity' AS result, error FROM backtests ORDER BY id DESC LIMIT 50",
+        "SELECT id, created_at, status, inputs - 'observations' AS inputs, build, result - 'coverage' - 'equity' AS result, error FROM backtests ORDER BY id DESC LIMIT 50",
     ).fetch_all(&pool).await.map_err(database_error)?;
     Ok(Json(runs))
 }
@@ -188,16 +206,27 @@ async fn events(
     Query(page): Query<EventPage>,
 ) -> Result<Json<Vec<EventRow>>, ApiError> {
     let run = get_run(&pool, id).await?;
-    if let Some(session) = page.session.filter(|_| page.fills && run.inputs.strategy == SMA) {
+    if let Some(session) = page.session.filter(|_| {
+        page.fills && discovered(&run.inputs).is_some() && run.inputs.costs.broker.is_none()
+    }) {
         return explorer::session_fills(&pool, id, session, page.after).await;
     }
-    Ok(Json(sqlx::query_as(
-        "SELECT seq, event FROM backtest_events
+    Ok(Json(
+        sqlx::query_as(
+            "SELECT seq, event FROM backtest_events
          WHERE run_id = $1 AND seq > $2 AND (NOT $3 OR event->>'kind' = 'fill')
            AND ($4::date IS NULL OR (to_timestamp((event->>'time')::bigint)
                 AT TIME ZONE 'Asia/Kolkata')::date = $4)
          ORDER BY seq LIMIT 200",
-    ).bind(id).bind(page.after).bind(page.fills).bind(page.session).fetch_all(&pool).await.map_err(database_error)?))
+        )
+        .bind(id)
+        .bind(page.after)
+        .bind(page.fills)
+        .bind(page.session)
+        .fetch_all(&pool)
+        .await
+        .map_err(database_error)?,
+    ))
 }
 
 async fn launch(
@@ -220,9 +249,13 @@ async fn enqueue(
     mut input: Launch,
     expected_build: Option<&str>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let adapter = adapter(&input)?;
-    let version =
-        definition(&input.strategy, input.version).expect("adapters have version definitions");
+    if matches!(input.costs.broker, Some(NativeBroker::Custom { .. })) {
+        return Err(invalid(
+            "Choose a listed broker tariff or use the fixed charge",
+        ));
+    }
+    let version = definition(&input.strategy, input.version)
+        .ok_or_else(|| invalid("Unknown strategy version"))?;
     input.parameters = version.resolve(input.parameters).map_err(invalid)?;
     if input.to < input.from
         || input.stocks.is_empty()
@@ -249,7 +282,7 @@ async fn enqueue(
     }
     // Resolve pinned inputs again in the worker. This check keeps invalid drafts in setup.
     let mut connection = pool.acquire().await.map_err(database_error)?;
-    drop((adapter.prepare)(&mut connection, &input).await?);
+    drop(prepare(&mut connection, &input).await?);
     let id: i64 =
         sqlx::query_scalar("INSERT INTO backtests (inputs, build) VALUES ($1, $2) RETURNING id")
             .bind(DbJson(input))
@@ -261,6 +294,7 @@ async fn enqueue(
 }
 
 pub async fn start_worker(pool: PgPool) -> anyhow::Result<()> {
+    crate::strategies::validate_catalog()?;
     sqlx::query("UPDATE backtests SET status = 'failed', error = 'The server stopped before the result was saved. Run again with the same inputs.' WHERE status = 'running'")
         .execute(&pool).await?;
     tokio::spawn(async move {
@@ -300,11 +334,8 @@ async fn execute_run(pool: &PgPool, run: &Run) -> anyhow::Result<()> {
         "The original backtest build is not available"
     );
     let input = &run.inputs.0;
-    let selected = adapter(input).map_err(api_context)?;
     let mut connection = pool.acquire().await?;
-    let prepared = (selected.prepare)(&mut connection, input)
-        .await
-        .map_err(api_context)?;
+    let prepared = prepare(&mut connection, input).await.map_err(api_context)?;
     drop(connection);
     let output = tokio::task::spawn_blocking(prepared).await??;
     let mut tx = pool.begin().await?;
@@ -392,7 +423,7 @@ mod tests {
             "from":"2025-12-31","to":"2025-12-31","startingCashPaise":100_000,
             "costs":{"chargePaise":15,"slippagePaise":10}
         });
-        let (status, accepted) = call("POST", "/api/backtests".into(), payload).await?;
+        let (status, accepted) = call("POST", "/api/backtests".into(), payload.clone()).await?;
         assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
         let id = accepted["id"].as_i64().unwrap();
         assert!(process_one(&pool).await?);
@@ -412,17 +443,36 @@ mod tests {
 
         let (status, activity) = call("GET", format!("{path}/activity"), Value::Null).await?;
         assert_eq!(status, StatusCode::OK, "{activity}");
-        assert_eq!(activity, json!([{"date":"2025-12-31","symbol":"TITAN","buys":1,"sells":1}]));
+        assert_eq!(
+            activity,
+            json!([{"date":"2025-12-31","symbol":"TITAN","buys":1,"sells":1}])
+        );
         let (status, daily) = call("GET", format!("{path}/candles/TITAN"), Value::Null).await?;
         assert_eq!(status, StatusCode::OK, "{daily}");
-        assert_eq!(daily, json!([{
-            "time":"2025-12-31","open":100.0,"high":105.0,"low":99.0,"close":105.0
-        }]));
-        let (_, session_fills) = call("GET", format!("{path}/events?fills=true&session=2025-12-31"), Value::Null).await?;
+        assert_eq!(
+            daily,
+            json!([{
+                "time":"2025-12-31","open":100.0,"high":105.0,"low":99.0,"close":105.0
+            }])
+        );
+        let (_, session_fills) = call(
+            "GET",
+            format!("{path}/events?fills=true&session=2025-12-31"),
+            Value::Null,
+        )
+        .await?;
         assert_eq!(session_fills[0], fills[0]);
         assert_eq!(session_fills[1]["event"]["realizedPnlPaise"], 50);
-        assert_eq!(session_fills[1]["event"]["decision"], fills[1]["event"]["decision"]);
-        let (_, other_session) = call("GET", format!("{path}/events?fills=true&session=2025-12-30"), Value::Null).await?;
+        assert_eq!(
+            session_fills[1]["event"]["decision"],
+            fills[1]["event"]["decision"]
+        );
+        let (_, other_session) = call(
+            "GET",
+            format!("{path}/events?fills=true&session=2025-12-30"),
+            Value::Null,
+        )
+        .await?;
         assert_eq!(other_session, json!([]));
 
         let (status, again) = call("POST", format!("{path}/rerun"), Value::Null).await?;
@@ -436,6 +486,206 @@ mod tests {
         )
         .await?;
         assert_eq!(repeated["result"], saved["result"]);
+
+        for tariff in ["zerodhaNseCashV1", "growwNseCashV1"] {
+            let mut costed = payload.clone();
+            costed["costs"]["broker"] = json!({"type":tariff});
+            let (status, _) = call("POST", "/api/backtests".into(), costed.clone()).await?;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+            costed["costs"]["chargePaise"] = json!(0);
+            let (status, accepted) = call("POST", "/api/backtests".into(), costed).await?;
+            assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+            assert!(process_one(&pool).await?);
+            let path = format!("/api/backtests/{}", accepted["id"]);
+            let (_, run) = call("GET", path.clone(), Value::Null).await?;
+            assert_eq!(run["status"], "completed", "{run}");
+            assert_eq!(run["inputs"]["costs"]["broker"]["type"], tariff);
+            assert!(run["result"]["benchmark"].is_null());
+            assert!(run["result"]["wins"].is_null());
+            assert_eq!(run["result"]["tradesClosed"], 1);
+            let (_, fills) = call(
+                "GET",
+                format!("{path}/events?fills=true&session=2025-12-31"),
+                Value::Null,
+            )
+            .await?;
+            let buy = &fills[0]["event"]["decision"];
+            let sell = &fills[1]["event"]["decision"];
+            assert!(buy["chargeBreakdown"].is_object());
+            assert!(sell["chargeBreakdown"].is_object());
+            assert!(fills[1]["event"].get("realizedPnlPaise").is_none());
+            let value = |fill: &Value, key: &str| fill[key].as_i64().unwrap();
+            let net = value(sell, "pricePaise")
+                - value(buy, "pricePaise")
+                - value(buy, "chargesPaise")
+                - value(sell, "chargesPaise");
+            assert_eq!(run["result"]["strategy"]["pnlPaise"], net);
+        }
+        Ok(())
+    }
+    #[sqlx::test]
+    #[ignore = "requires a TimescaleDB DATABASE_URL with permission to create test databases"]
+    async fn turn_of_the_month_round_trip_pins_observations(pool: PgPool) -> anyhow::Result<()> {
+        use crate::snapshot_import::Session;
+        use chrono::{Datelike, Days};
+        let from = NaiveDate::from_ymd_opt(2025, 1, 31).unwrap();
+        let to = from + Days::new(3);
+        let open = |date| Session::regular(date).starts_at.timestamp();
+        let actual = (0..=3).map(|offset| {
+            let date = from + Days::new(offset);
+            json!({"sessionDate":date, "kind": if offset == 0 || offset == 3 {"regular"} else {"closed"}})
+        }).collect::<Vec<_>>();
+        let sessions = [(from, 100), (to, 110)].map(|(date, price)| json!({
+            "sessionDate":date,
+            "candles":[{"time":open(date),"open":price,"high":price,"low":price,"close":price,"volume":1000}]
+        }));
+        let router = crate::app(pool.clone(), crate::auth::Auth::Local);
+        let response = router.oneshot(Request::post("/api/market-data/snapshots")
+            .header("Host", "127.0.0.1:8080")
+            .header("Content-Type", "application/json")
+            .body(Body::from(json!({
+                "symbol":"NIFTYBEES","venue":"NSE","interval":"1m","source":"Synthetic ETF candles",
+                "adjustmentPolicy":"raw","sessionKind":"regular","instrument":{"tickSize":"0.05","lotSize":1},
+                "calendar":{"source":"Synthetic exchange calendar","days":actual},"sessions":sessions,
+            }).to_string()))?).await?;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let stored: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 2 * 1024 * 1024).await?)?;
+        let published = (0..=31)
+            .rev()
+            .map(|offset| to - Days::new(offset))
+            .filter(|day| day.weekday().number_from_monday() <= 5)
+            .collect::<Vec<_>>();
+        let turnover: Map<String, Value> = published
+            .iter()
+            .map(|d| (d.to_string(), json!(100_000_000)))
+            .collect();
+        let observations = json!({
+            "source":"Synthetic integration test",
+            "calendars":[{
+                "publishedAt":"2025-01-01T00:00:00Z", "through":"2025-03-31",
+                "sessions":published.iter().map(|d| json!({"date":d,"shortened":false})).collect::<Vec<_>>(),
+            }],
+            "turnoverPaise":turnover,
+            "actionsVerifiedFrom":from, "actionsVerifiedThrough":to, "splitDates":[], "distributions":[],
+        });
+        let mut draft: Launch = serde_json::from_value(json!({
+            "strategy":"turn_of_the_month","version":1,"parameters":{"exitSession":1},
+            "stocks":[{"symbol":"NIFTYBEES","revision":stored["revision"]}],
+            "from":from,"to":to,"startingCashPaise":100_000,
+            "costs":{"chargePaise":10,"slippagePaise":5},
+            "observations":observations,
+        }))?;
+        // Include one more prior session than needed, and a known session in March's horizon.
+        draft.observations["calendars"][0]["sessions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"date":"2025-02-04","shortened":false}));
+        let (_, Json(accepted)) = enqueue(&pool, draft.clone(), None)
+            .await
+            .map_err(api_context)?;
+        assert!(process_one(&pool).await?);
+        let id = accepted["id"].as_i64().unwrap();
+        let run = get_run(&pool, id).await.map_err(api_context)?;
+        assert_eq!(run.status, "completed", "{:?}", run.error);
+        assert_eq!(run.inputs.observations, draft.observations);
+        let result = run.result.unwrap().0;
+        assert_eq!(result["tradesClosed"], 1);
+        assert_eq!(result["openUnits"], 0);
+        assert_eq!(result["strategy"]["pnlPaise"], 8_890);
+        assert!(result["benchmark"].is_object());
+        assert!(result["calendarControl"].is_object());
+        assert_eq!(result["exposureMinutes"], 375);
+        let (code, _) = enqueue(&pool, run.inputs.0, Some(&run.build))
+            .await
+            .map_err(api_context)?;
+        assert_eq!(code, StatusCode::ACCEPTED);
+        Ok(())
+    }
+    #[sqlx::test]
+    #[ignore = "requires a TimescaleDB DATABASE_URL with permission to create test databases"]
+    async fn breakout_launch_reads_warmup_and_saves_trades(pool: PgPool) -> anyhow::Result<()> {
+        use crate::snapshot_import::Session;
+        use chrono::{Datelike, Days};
+        let first = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+        let scored = first + Days::new(30);
+        let dates = (0..=30)
+            .map(|offset| first + Days::new(offset))
+            .collect::<Vec<_>>();
+        let regular = |day: NaiveDate| day.weekday().number_from_monday() <= 5;
+        let calendar = dates
+            .iter()
+            .map(|date| {
+                json!({
+                    "sessionDate":date, "kind": if regular(*date) {"regular"} else {"closed"}
+                })
+            })
+            .collect::<Vec<_>>();
+        let sessions = dates
+            .iter()
+            .filter(|day| regular(**day))
+            .map(|&date| {
+                let open = Session::regular(date).starts_at.timestamp();
+                let candles = (0..15)
+                    .map(|minute| {
+                        let (price, high, low, volume) = match (date == scored, minute) {
+                            (true, 5..=9) => (503, 503, 502, 400),
+                            (true, 10..=14) => (503, 510, 499, 400),
+                            _ => (500, 502, 498, 200),
+                        };
+                        json!({"time":open + minute * 60,"open":price,"close":price,
+                    "high":high,"low":low,"volume":volume})
+                    })
+                    .collect::<Vec<_>>();
+                json!({"sessionDate":date,"candles":candles})
+            })
+            .collect::<Vec<_>>();
+        let rows: Map<String, Value> = dates
+            .iter()
+            .filter(|day| regular(**day))
+            .map(|date| {
+                (
+                    date.to_string(),
+                    json!({"turnoverPaise":20_000_000_000_u64,"eligible":true,"action":false}),
+                )
+            })
+            .collect();
+        let router = crate::app(pool.clone(), crate::auth::Auth::Local);
+        let upload = router.clone().oneshot(Request::post("/api/market-data/snapshots")
+            .header("Host", "127.0.0.1:8080").header("Content-Type", "application/json")
+            .body(Body::from(json!({
+                "symbol":"ACC","venue":"NSE","interval":"1m","source":"Synthetic breakout candles",
+                "adjustmentPolicy":"raw","sessionKind":"regular",
+                "instrument":{"tickSize":"0.05","lotSize":1},
+                "calendar":{"source":"Synthetic exchange schedule","days":calendar},"sessions":sessions,
+            }).to_string()))?).await?;
+        let status = upload.status();
+        let revision: Value =
+            serde_json::from_slice(&to_bytes(upload.into_body(), 2 * 1024 * 1024).await?)?;
+        assert_eq!(status, StatusCode::CREATED, "{revision}");
+        let accepted = router.oneshot(Request::post("/api/backtests")
+            .header("Host", "127.0.0.1:8080").header("Content-Type", "application/json")
+            .body(Body::from(json!({
+                "strategy":"opening_range_breakout","version":1,"parameters":{"rangeBars":1},
+                "stocks":[{"symbol":"ACC","revision":revision["revision"]}],
+                "from":scored,"to":scored,"startingCashPaise":10_000_000,
+                "costs":{"chargePaise":0,"slippagePaise":0},
+                "observations":{"source":"Synthetic research inputs","historyFrom":first,"stocks":{"ACC":rows}},
+            }).to_string()))?).await?;
+        let status = accepted.status();
+        let accepted: Value = serde_json::from_slice(&to_bytes(accepted.into_body(), 4096).await?)?;
+        assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+        assert!(process_one(&pool).await?);
+        let run = get_run(&pool, accepted["id"].as_i64().unwrap())
+            .await
+            .map_err(api_context)?;
+        assert_eq!(run.status, "completed", "{:?}", run.error);
+        let result = run.result.unwrap().0;
+        assert_eq!(result["coverage"][0]["observed"], 15);
+        assert_eq!(result["tradesClosed"], 1);
+        assert_eq!(result["openUnits"], 0);
+        assert!(result["volumeControl"].is_object());
         Ok(())
     }
 }

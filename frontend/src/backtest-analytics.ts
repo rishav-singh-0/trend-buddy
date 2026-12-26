@@ -66,9 +66,9 @@ export function backtestAnalytics(result: NonNullable<Run['result']>, startingCa
   const equity = [{ time: startTime, value: startingCashPaise }, ...result.equity.map(point => ({
     time: point.time, value: point.strategyPaise,
   }))]
-  const benchmark = [{ time: startTime, value: startingCashPaise }, ...result.equity.map(point => ({
+  const benchmark = result.benchmark ? [{ time: startTime, value: startingCashPaise }, ...result.equity.map(point => ({
     time: point.time, value: point.benchmarkPaise,
-  }))]
+  }))] : []
   const sessions = equity.slice(1).map(({ time, value }, index) => ({
     time, date: dateKey.format(time * 1000), change: equity[index].value > 0 ? value / equity[index].value - 1 : null,
   }))

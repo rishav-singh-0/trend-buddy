@@ -2,6 +2,8 @@
   import { onMount } from 'svelte'
   import Holdings from './Holdings.svelte'
   import PaperOrderbook from './PaperOrderbook.svelte'
+  import { backtestRequest, backtestStatuses, inr, isBacktestActive, runUrl, type Run as BacktestRun } from './backtests'
+  import type { Catalog } from './strategy-settings'
   import { isActive, needsFeedReview, paperMoney, strategyLabels, type FeedStatus, type OrderRun, type RunStatus } from './paper-runs'
 
   type Run = OrderRun & {
@@ -24,6 +26,35 @@
   let active = $derived(runs?.filter(isActive) ?? [])
   let issues = $derived(active.filter(run => needsFeedReview(run) || run.status === 'closing' && run.feedStatus === 'exhausted'))
   const request = new AbortController()
+
+  let backtests = $state.raw<BacktestRun[]>()
+  let catalog = $state.raw<Catalog>()
+  let backtestError = $state(false)
+  let backtestTimer: ReturnType<typeof setTimeout> | undefined
+
+  async function loadBacktests() {
+    clearTimeout(backtestTimer)
+    backtestError = false
+    try {
+      const list = await backtestRequest<BacktestRun[]>('', request.signal, onSignedOut)
+      if (!request.signal.aborted) backtests = list.slice(0, 5)
+    } catch {
+      if (!request.signal.aborted) backtestError = true
+    } finally {
+      if (!request.signal.aborted && backtests?.some(isBacktestActive)) {
+        backtestTimer = setTimeout(loadBacktests, 1000)
+      }
+    }
+  }
+
+  async function loadCatalog() {
+    try {
+      const response = await fetch('/api/strategies/catalog', { signal: request.signal, cache: 'no-store' })
+      if (response.ok) catalog = await response.json()
+    } catch {
+      // Strategy IDs still identify runs when the catalog is unavailable.
+    }
+  }
 
   function affectedOrders(run: Run) {
     const pending = run.orders.filter(order => order.status === 'pending')
@@ -56,7 +87,12 @@
 
   onMount(() => {
     void load()
-    return () => request.abort()
+    void loadBacktests()
+    void loadCatalog()
+    return () => {
+      clearTimeout(backtestTimer)
+      request.abort()
+    }
   })
 </script>
 
@@ -98,5 +134,28 @@
 </div>
 <section class="card">
   <div class="card-head"><h2>Recent backtests</h2><a class="text-action" href="/backtests">All backtests</a></div>
-  <p>Saved backtest results are unavailable on this deployment.</p>
+  {#if backtestError}
+    <p role="alert">Could not refresh recent backtests.</p>
+    <button class="text-action" type="button" onclick={loadBacktests}>Retry</button>
+  {/if}
+  {#if backtests?.length}
+    <div class="entries">
+      {#each backtests as run (run.id)}
+        {@const status = backtestStatuses[run.status]}
+        {@const name = catalog?.strategies.find(item => item.id === run.inputs.strategy)?.label ?? run.inputs.strategy}
+        <div class="entry">
+          <div>
+            <h3><a href={runUrl(run.id)}>{name}</a></h3>
+            <p>Backtest #{run.id} · {run.inputs.stocks.map(stock => stock.symbol).join(', ')}</p>
+          </div>
+          <div>
+            {#if run.result}<strong class="amount">{inr(run.result.strategy.pnlPaise)}</strong>{/if}
+            <span class={`pill ${status.color}`}>{status.label}</span>
+          </div>
+        </div>
+      {/each}
+    </div>
+  {:else if !backtestError}
+    <p class="status-empty" role="status">{backtests ? 'No backtests yet.' : 'Loading recent backtests…'}</p>
+  {/if}
 </section>

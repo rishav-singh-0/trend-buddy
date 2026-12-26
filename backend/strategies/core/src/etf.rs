@@ -11,6 +11,22 @@ pub struct EtfOpen {
 }
 
 impl EtfOpen {
+    pub fn new(
+        price: f64,
+        available_cash: f64,
+        turnover: f64,
+        fee_reserve: f64,
+        tradable: bool,
+    ) -> Self {
+        Self {
+            price,
+            available_cash,
+            turnover,
+            fee_reserve,
+            tradable,
+        }
+    }
+
     fn quantity(&self, turnover_cap: f64) -> u64 {
         if !self.tradable
             || !prices(&[self.price, self.turnover, self.available_cash])

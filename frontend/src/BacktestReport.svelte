@@ -15,7 +15,7 @@
   const tone = (value: number | null) => value === null ? '' : value < 0 ? 'stats-loss' : value > 0 ? 'positive' : ''
   const benchmarkLabel = $derived(run.inputs.stocks.length > 1 ? 'Equal-weight basket' : 'Buy and hold')
   const total = $derived(result.strategy.returnPct / 100)
-  const benchmarkTotal = $derived(result.benchmark.returnPct / 100)
+  const benchmarkTotal = $derived(result.benchmark ? result.benchmark.returnPct / 100 : null)
   const metrics = { sharpe: 'Sharpe ratio', volatility: 'Annualised volatility', positive: 'Positive sessions' }
   let metric = $state<keyof typeof metrics>('sharpe')
   let showBenchmark = $state(true)
@@ -26,11 +26,11 @@
     ['Total return', signed(total), tone(total)],
     ['Max drawdown', pct(drawdown), tone(drawdown)],
     ['Sharpe ratio', ratio(stats.summary?.sharpe), ''],
-    ['Trades closed', result.wins.allClosed, ''],
+    ['Trades closed', result.tradesClosed ?? result.wins?.allClosed ?? '—', ''],
   ])
   const facts = $derived([
     ['Starting capital', inr(run.inputs.startingCashPaise)], ['Ending equity', inr(result.strategy.finalEquityPaise)],
-    ['Benchmark return', signed(benchmarkTotal)], ['Excess return', `${(result.strategy.returnPct - result.benchmark.returnPct).toFixed(2)} pp`],
+    ['Benchmark return', signed(benchmarkTotal)], ['Excess return', result.benchmark ? `${(result.strategy.returnPct - result.benchmark.returnPct).toFixed(2)} pp` : '—'],
     ['Annualised volatility', pct(stats.summary?.volatility)], ['Positive sessions', pct(stats.summary?.positive)],
     ['Best session', signed(stats.best)], ['Worst session', pct(stats.worst)],
     ['Longest losing streak', stats.longest === null ? '—' : `${stats.longest} sessions`],
@@ -68,13 +68,13 @@
   {#if result.equity.length}
     <div class="stats-chart-tools">
       <span class="stats-key">Strategy</span>
-      <label class="stats-key benchmark"><input type="checkbox" bind:checked={showBenchmark} /> {benchmarkLabel} benchmark</label>
+      {#if result.benchmark}<label class="stats-key benchmark"><input type="checkbox" bind:checked={showBenchmark} /> {benchmarkLabel} benchmark</label>{/if}
     </div>
     <Chart id="equity-chart" label={`Strategy equity ends at ${inr(result.strategy.finalEquityPaise)}.`}
       times={stats.equity.map(point => point.time)} format={value => currency.format(value / 100)}
       lines={[
         { values: stats.equity.map(point => point.value), color: '--accent', fill: true },
-        ...(showBenchmark ? [{ values: stats.benchmark.map(point => point.value), color: '--blue-text', dashed: true }] : []),
+        ...(result.benchmark && showBenchmark ? [{ values: stats.benchmark.map(point => point.value), color: '--blue-text', dashed: true }] : []),
       ]} />
   {:else}
     <p class="stats-subtitle">No session-end equity points were recorded.</p>
@@ -137,9 +137,21 @@
   <div class="stats-season">
     <div><h3>Monthly returns</h3>{@render heatmap(stats.monthly)}</div>
     <div><h3>Weekly returns <small>Week starting · latest 12</small></h3>{@render heatmap(stats.weekly)}</div>
-    <div><h3>Benchmark comparison <small>Full run</small></h3>
+    {#if result.benchmark}<div><h3>Benchmark comparison <small>Full run</small></h3>
       {@render heatmap([{ key: 'strategy', label: 'Strategy', value: total }, { key: 'benchmark', label: benchmarkLabel, value: benchmarkTotal }])}
-    </div>
+    </div>{:else if run.inputs.costs.broker}<p class="stats-subtitle">A buy-and-hold benchmark and win rates are unavailable for broker tariff runs.</p>{/if}
+    {#if result.volumeControl}
+      <div><h3>Volume filter comparison <small>Full run</small></h3>
+        {@render heatmap([{ key: 'strategy', label: 'With volume filter', value: total }, { key: 'control', label: 'Without volume filter', value: result.volumeControl.returnPct / 100 }])}
+      </div>
+      {#if result.openUnits}<p class="stats-subtitle">{result.openUnits} shares remain open: a flatten order could not execute before the run ended.</p>{/if}
+    {/if}
+    {#if result.calendarControl}
+      <div><h3>Calendar control <small>Full run</small></h3>
+        {@render heatmap([{ key: 'strategy', label: 'Month-end entry', value: total }, { key: 'control', label: '10th session entry', value: result.calendarControl.returnPct / 100 }])}
+      </div>
+      <p class="stats-subtitle">ETF exposure: {result.exposureMinutes?.toLocaleString()} market minutes. Units still held at the end: {result.openUnits?.toLocaleString()}. Distribution cash and receivables are included in equity, not attributed to individual trades.</p>
+    {/if}
   </div>
 </section>
 

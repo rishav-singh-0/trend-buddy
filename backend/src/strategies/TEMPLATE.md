@@ -31,7 +31,7 @@ specific data requirements.
 
 ## Evaluating the built-in research strategies
 
-- `GET /api/strategies/research` lists the ten IDs in research order and their
+- `GET /api/strategies/research` lists the research IDs and their
   data requirements. `POST /api/strategies/research/evaluate` takes
   `{"strategy":"<id>","input":{...}}`. Both use the application's existing
   API authorization.
@@ -105,3 +105,48 @@ executables from the same directory as the server. Build them together with
 `cargo build --manifest-path backend/Cargo.toml --locked --workspace --bins`.
 The Docker image bundles the executables; the API returns HTTP 503 if a
 requested executable is missing.
+
+## Adding a scheduled-close backtest strategy
+
+Use the [SMA crate](../../strategies/sma-crossover/) as the example. In a new
+directory under [strategies](../../strategies/), add a Cargo library that
+depends on the shared strategy core and exports `src/backtest.rs` from its
+library. That file exports `BACKTEST: CloseBacktest` with the versioned
+definition, order tag, and per-run configuration. Its per-symbol
+`CloseSignal` receives completed one-minute closes and the actual share count.
+It starts fresh on a candle gap, buys one share from flat, or sells that share.
+The shared Nautilus replay owns next-open execution, costs, cutoff liquidation,
+and saved results.
+
+The backend build includes the opted-in source module and publishes its
+catalog entry and backtest capability. Keep its imports to the standard
+library and the shared strategy core; this path composes source modules,
+not arbitrary crate dependencies. Run Cargo once without `--locked` to
+refresh the workspace lockfile when adding a package. No handwritten server,
+catalog, or browser registrations are needed.
+
+This seam is for the scheduled-close, one-share model. It does not implement
+other decision clocks, dated auxiliary observations, or new execution models.
+
+## Adding a historical strategy with auxiliary observations
+
+Keep the evaluator, version definition, observation schema, replay policy, and
+strategy-specific fixtures in the same crate. Export `historical_backtest` from
+the library and define its `BACKTEST: HistoricalBacktest` in
+`src/historical_backtest.rs`. This is an opt-in entry point; do not add a
+registry entry, server dependency, or strategy-specific form.
+
+- `prepare` receives the resolved settings, requested dates, and observation
+  JSON. Parse and validate observations, then return the first required candle
+  date (including any warm-up) and an input-binding callback.
+- The host loads the pinned candle revisions. The callback validates those
+  candles against the strategy's input contract, then returns an executable
+  replay. Leave database access, scheduling, and persistence in the host.
+- Use the shared replay data, costs, and report functions. Specify execution
+  timestamps and benchmark options with the report model rather than branching
+  in the host on strategy IDs. Document and test any simulator assumptions that
+  differ from NautilusTrader. An observation-backed simulator is not automatically
+  eligible for paper trading.
+- Provide observation guidance alongside the registration. Verify that the
+  catalog exposes the version, the setup page can launch it, and the saved
+  result preserves its inputs, timing, and costs.

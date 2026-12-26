@@ -114,13 +114,36 @@ async fn reads_only_the_selected_archive_session_with_upload_coverage_semantics(
             (snapshot_revision_id, series_id, starts_at, open_price, high_price,
              low_price, close_price, volume)
         SELECT snapshot_revision_id, series_id, candles.starts_at, 10000, 10100, 9900, 10000, 10
-        FROM snapshot_series CROSS JOIN (VALUES ('2025-12-30 09:15+05:30'::timestamptz),
+        FROM snapshot_series CROSS JOIN (VALUES ('2025-12-29 09:15+05:30'::timestamptz),
+            ('2025-12-29 15:29+05:30'), ('2025-12-29 15:30+05:30'),
+            ('2025-12-30 18:15+05:30'),
             ('2025-12-31 09:16+05:30'), ('2025-12-31 09:18+05:30'),
             ('2025-12-31 15:30+05:30')) AS candles(starts_at);
         "#,
     )
     .execute(&pool)
     .await?;
+    let (_, candles, sessions, _) = crate::snapshot_import::backtest_range(
+        &mut *pool.acquire().await?,
+        &revision,
+        "2025-12-29".parse()?,
+        "2025-12-31".parse()?,
+    )
+    .await
+    .map_err(|(_, body)| anyhow::anyhow!("{}", body.error))?;
+    assert_eq!(
+        sessions
+            .iter()
+            .map(|session| session.date.to_string())
+            .collect::<Vec<_>>(),
+        ["2025-12-29", "2025-12-31"],
+    );
+    assert_eq!(candles.len(), 4);
+    assert_eq!(
+        candles[1].starts_at.timestamp(),
+        sessions[0].ends_at.timestamp() - 60
+    );
+
     let router = app(pool, Auth::Local);
     let historical_path = format!("/api/market-data/snapshots/{revision}");
     let read = |path: String| async {

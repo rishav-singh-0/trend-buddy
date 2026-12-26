@@ -1,9 +1,8 @@
-//! Native SMA adapter: batch NSE closes, then submit eligible orders against simulated opening quotes.
+//! Replay scheduled NSE closes and execute resulting intents against simulated opening quotes.
 
 use std::{
     cell::RefCell,
-    cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     ops::Range,
     rc::Rc,
 };
@@ -34,120 +33,37 @@ use nautilus_trading::{
     nautilus_strategy,
     strategy::{Strategy, StrategyConfig, StrategyCore},
 };
-use serde::{Deserialize, Serialize};
+use trend_buddy_strategy_core::scheduled_close::{CloseDecision, CloseRun, CloseSignal, Side};
 
 #[path = "native_costs.rs"]
 mod native_costs;
-pub use native_costs::NativeChargeBreakdown;
+
 use native_costs::{BrokerLedger, BrokerQuote, CashEquityTariff};
 
-pub(super) const MAX_FIXED_COST_PAISE: u64 = 1_000_000;
+use trend_buddy_strategy_core::replay::*;
+
+#[cfg(test)]
+use trend_buddy_strategy_core::replay::NativeChargeBreakdown;
 #[cfg(test)]
 const INITIAL_CASH_PAISE: u64 = 1_000_000;
 const MINUTE: i64 = 60;
-const MAX_SESSION_MINUTES: usize = 375;
+const MAX_LOOKBACK_MINUTES: usize = 375;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct NativeCosts {
-    pub charge_paise: u64,
-    pub slippage_paise: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub broker: Option<NativeBroker>,
+pub fn validate_candles(costs: NativeCosts, candles: &[NativeCandle]) -> anyhow::Result<()> {
+    costs.validate()?;
+    for reference in candles
+        .iter()
+        .map(|candle| candle.open_paise)
+        .chain(candles.last().map(|candle| candle.close_paise))
+    {
+        let (_, ask) = costs.bid_ask(reference)?;
+        price(ask)?;
+    }
+    Ok(())
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(
-    tag = "type",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-pub enum NativeBroker {
-    Custom {
-        buy_charge_paise: u64,
-        sell_charge_paise: u64,
-    },
-    ZerodhaNseCashV1,
-    GrowwNseCashV1,
-}
-
-impl NativeCosts {
-    pub fn validate(self) -> anyhow::Result<()> {
-        ensure!(
-            self.charge_paise <= MAX_FIXED_COST_PAISE
-                && self.slippage_paise <= MAX_FIXED_COST_PAISE,
-            "Each cost must be between 0 and {MAX_FIXED_COST_PAISE} paise"
-        );
-        ensure!(
-            self.broker.is_none() || self.charge_paise == 0,
-            "A broker tariff cannot be combined with the legacy fixed charge"
-        );
-        if let Some(NativeBroker::Custom {
-            buy_charge_paise,
-            sell_charge_paise,
-        }) = self.broker
-        {
-            ensure!(
-                buy_charge_paise <= MAX_FIXED_COST_PAISE
-                    && sell_charge_paise <= MAX_FIXED_COST_PAISE,
-                "Each cost must be between 0 and {MAX_FIXED_COST_PAISE} paise"
-            );
-        }
-        Ok(())
-    }
-
-    fn fixed_charge(self, side: NativeSide) -> u64 {
-        match (self.broker, side) {
-            (
-                Some(NativeBroker::Custom {
-                    buy_charge_paise, ..
-                }),
-                NativeSide::Buy,
-            ) => buy_charge_paise,
-            (
-                Some(NativeBroker::Custom {
-                    sell_charge_paise, ..
-                }),
-                NativeSide::Sell,
-            ) => sell_charge_paise,
-            _ => self.charge_paise,
-        }
-    }
-
-    pub(super) fn bid_ask(self, reference: u64) -> anyhow::Result<(u64, u64)> {
-        let bid = reference
-            .checked_sub(self.slippage_paise)
-            .unwrap_or_default();
-        ensure!(
-            bid > 0,
-            "Slippage leaves a nonpositive simulated sell price"
-        );
-        ensure!(
-            bid >= self.charge_paise,
-            "The fixed charge exceeds simulated sale proceeds"
-        );
-        let ask = reference
-            .checked_add(self.slippage_paise)
-            .context("Slippage overflowed the simulated buy price")?;
-        Ok((bid, ask))
-    }
-
-    pub fn validate_candles(self, candles: &[NativeCandle]) -> anyhow::Result<()> {
-        self.validate()?;
-        for reference in candles
-            .iter()
-            .map(|candle| candle.open_paise)
-            .chain(candles.last().map(|candle| candle.close_paise))
-        {
-            let (_, ask) = self.bid_ask(reference)?;
-            price(ask)?;
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Copy, Debug)]
+#[cfg(test)]
 pub struct NativeConfig {
     pub fast_period: usize,
     pub slow_period: usize,
@@ -163,146 +79,34 @@ impl Default for NativeConfig {
     }
 }
 
+#[cfg(test)]
 impl NativeConfig {
-    pub fn validate(self, session_minutes: usize) -> anyhow::Result<()> {
-        ensure!(
-            self.fast_period > 0
-                && self.fast_period < self.slow_period
-                && self.slow_period <= session_minutes.min(MAX_SESSION_MINUTES),
-            "Lookbacks must satisfy 0 < fast < slow <= the backtest length in minutes"
-        );
-        Ok(())
+    fn run(self) -> CloseRun {
+        let strategy = crate::strategies::DISCOVERED
+            .iter()
+            .find(|item| item.definition.id == crate::strategies::SMA)
+            .unwrap();
+        let parameters =
+            serde_json::json!({"fastPeriod": self.fast_period, "slowPeriod": self.slow_period});
+        (strategy.configure)(parameters.as_object().unwrap())
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct NativeCandle {
-    /// UTC Unix seconds at the start of the minute.
-    pub time: i64,
-    pub open_paise: u64,
-    pub high_paise: u64,
-    pub low_paise: u64,
-    pub close_paise: u64,
-    pub volume: u64,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct NativeFrame {
-    /// UTC Unix seconds at the scheduled close. Fill events retain the execution candle time.
-    pub time: i64,
-    pub candle: Option<NativeCandle>,
-    pub events: Vec<NativeEvent>,
-    pub cash_paise: u64,
-    pub spendable_cash_paise: u64,
-    pub shares: u64,
-    /// Cash plus any held share marked at the latest completed candle close.
-    pub equity_paise: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stock_pool: Option<StockPoolFrame>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct StockPoolFrame {
-    pub stocks: Vec<StockFrame>,
-    pub events: Vec<StockEvent>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct StockFrame {
-    pub symbol: String,
-    pub candle: Option<NativeCandle>,
-    pub shares: u64,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct StockEvent {
-    pub symbol: String,
-    #[serde(flatten)]
-    pub event: NativeEvent,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(
-    tag = "type",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-pub enum NativeEvent {
-    Hold {
-        fast_paise: u64,
-        slow_paise: u64,
-        reason: String,
-    },
-    Skipped {
-        required_candles: usize,
-        consecutive_candles: usize,
-        reason: String,
-    },
-    Signal {
-        side: NativeSide,
-        fast_paise: u64,
-        slow_paise: u64,
-    },
-    Intent {
-        order_id: String,
-        side: NativeSide,
-        status: IntentStatus,
-    },
-    OpeningMissed {
-        order_id: String,
-        scheduled_open_time: i64,
-    },
-    Fill {
-        order_id: String,
-        side: NativeSide,
-        shares: u64,
-        price_paise: u64,
-        charges_paise: i64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        charge_breakdown: Option<NativeChargeBreakdown>,
-        slippage_paise: u64,
-        /// Candle start. A cutoff fill can refer to an earlier candle across a missing interval.
-        execution_candle_time: i64,
-        cutoff: bool,
-    },
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub enum IntentStatus {
-    Queued,
-    Submitted,
-    MissingOpen,
-    InsufficientCash,
-    CanceledAtCutoff,
-    LiquidatingAtCutoff,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub enum NativeSide {
-    Buy,
-    Sell,
-}
-
-impl From<NativeSide> for OrderSide {
-    fn from(side: NativeSide) -> Self {
-        match side {
-            NativeSide::Buy => Self::Buy,
-            NativeSide::Sell => Self::Sell,
-        }
+fn order_side(side: NativeSide) -> OrderSide {
+    match side {
+        NativeSide::Buy => OrderSide::Buy,
+        NativeSide::Sell => OrderSide::Sell,
     }
+}
+
+fn trading_date(time: i64) -> i64 {
+    (time + 330 * MINUTE).div_euclid(24 * 60 * MINUTE)
 }
 
 pub fn validate_schedule(
     candles: &[NativeCandle],
     sessions: &[Range<i64>],
-    config: NativeConfig,
+    lookback: usize,
 ) -> anyhow::Result<()> {
     ensure!(
         !sessions.is_empty(),
@@ -320,29 +124,34 @@ pub fn validate_schedule(
             session.end > session.start && previous_end.is_none_or(|end| session.start > end),
             "Native sessions must be nonempty and in ascending order"
         );
-        let minutes = usize::try_from((session.end - session.start) / MINUTE)?;
-        ensure!(
-            minutes <= MAX_SESSION_MINUTES,
-            "Each session can contain at most 375 minutes"
-        );
-        scheduled_minutes += minutes;
+        scheduled_minutes += usize::try_from((session.end - session.start) / MINUTE)?;
         previous_end = Some(session.end);
     }
-    config.validate(scheduled_minutes)?;
     ensure!(
-        candles.len() <= scheduled_minutes,
-        "Native has more candles than scheduled minutes"
+        (1..=scheduled_minutes.min(MAX_LOOKBACK_MINUTES)).contains(&lookback),
+        "Lookback must fit within the backtest length in minutes"
     );
-
+    let mut windows = sessions.iter().peekable();
     let mut previous_time = None;
     for candle in candles {
         ensure!(
-            sessions
-                .iter()
-                .any(|session| session.contains(&candle.time))
-                && candle.time % MINUTE == 0
+            candle.time % MINUTE == 0
                 && previous_time.is_none_or(|previous| candle.time > previous),
             "Candles must be in ascending minute order within the backtest"
+        );
+        while windows
+            .peek()
+            .is_some_and(|window| candle.time >= window.end)
+        {
+            windows.next();
+        }
+        ensure!(
+            windows
+                .peek()
+                .is_some_and(|window| window.contains(&candle.time)),
+            "Candle at {} is outside the scheduled trading windows",
+            chrono::DateTime::from_timestamp(candle.time, 0)
+                .map_or_else(|| candle.time.to_string(), |time| time.to_rfc3339())
         );
         ensure!(
             candle.low_paise > 0
@@ -398,7 +207,8 @@ fn run_scheduled_backtest_with_costs(
     run_inputs(
         &[(instrument_id, candles)],
         sessions,
-        config,
+        config.run(),
+        "SMA",
         false,
         OpeningFramePlacement::ByIntent,
         costs,
@@ -445,7 +255,8 @@ fn run_stock_pool_with_costs(
     run_inputs(
         inputs,
         sessions,
-        config,
+        config.run(),
+        "SMA",
         true,
         opening_frame,
         costs,
@@ -456,14 +267,16 @@ fn run_stock_pool_with_costs(
 pub(super) fn simulate(
     inputs: &[(InstrumentId, &[NativeCandle])],
     sessions: &[Range<i64>],
-    config: NativeConfig,
+    run: CloseRun,
+    order_tag: &'static str,
     costs: NativeCosts,
     starting_cash: u64,
 ) -> anyhow::Result<Vec<NativeFrame>> {
     run_inputs(
         inputs,
         sessions,
-        config,
+        run,
+        order_tag,
         true,
         OpeningFramePlacement::BySession,
         costs,
@@ -474,12 +287,14 @@ pub(super) fn simulate(
 fn run_inputs(
     inputs: &[(InstrumentId, &[NativeCandle])],
     sessions: &[Range<i64>],
-    config: NativeConfig,
+    run: CloseRun,
+    order_tag: &'static str,
     stock_pool: bool,
     opening_frame: OpeningFramePlacement,
     costs: NativeCosts,
     starting_cash: u64,
 ) -> anyhow::Result<Vec<NativeFrame>> {
+    let lookback = run.lookback;
     let venue = inputs[0].0.venue;
     let mut instruments = BTreeSet::new();
     for &(instrument, candles) in inputs {
@@ -487,8 +302,8 @@ fn run_inputs(
             instrument.venue == venue && instruments.insert(instrument),
             "Stock pool instruments must be distinct and share a venue"
         );
-        validate_schedule(candles, sessions, config)?;
-        costs.validate_candles(candles)?;
+        validate_schedule(candles, sessions, lookback)?;
+        validate_candles(costs, candles)?;
     }
     let end_time = sessions.last().expect("validated backtest schedule").end;
     let next_session: BTreeMap<_, _> = sessions
@@ -590,9 +405,8 @@ fn run_inputs(
                 bar_type,
                 opens,
                 last_candle_time: last_candle.time,
-                closes: VecDeque::with_capacity(config.slow_period),
+                signal: (run.signal)(),
                 last_completed: None,
-                previous_relation: None,
                 pending: None,
             },
         );
@@ -601,7 +415,7 @@ fn run_inputs(
         return frames(
             inputs,
             sessions,
-            config,
+            lookback,
             BTreeMap::new(),
             stock_pool,
             starting_cash,
@@ -612,12 +426,16 @@ fn run_inputs(
     let trace = Rc::new(RefCell::new(Trace::new(starting_cash)));
     engine.add_strategy(NativeStrategy {
         core: StrategyCore::new(StrategyConfig {
-            strategy_id: Some(StrategyId::from("INFY-SMA")),
+            strategy_id: Some(StrategyId::from(format!("INFY-{order_tag}").as_str())),
             order_id_tag: Some("001".to_owned()),
             ..Default::default()
         }),
-        config,
-        session_starts: sessions.iter().map(|session| session.start).collect(),
+        run,
+        order_tag,
+        session_starts: sessions
+            .chunk_by(|left, right| trading_date(left.start) == trading_date(right.start))
+            .map(|day| day[0].start)
+            .collect(),
         end_time,
         next_session,
         previous_session_close,
@@ -677,7 +495,7 @@ fn run_inputs(
     frames(
         inputs,
         sessions,
-        config,
+        lookback,
         std::mem::take(&mut trace.events),
         stock_pool,
         starting_cash,
@@ -870,7 +688,8 @@ struct QuotedCharges {
 #[derive(Debug)]
 struct NativeStrategy {
     core: StrategyCore,
-    config: NativeConfig,
+    run: CloseRun,
+    order_tag: &'static str,
     session_starts: Vec<i64>,
     end_time: i64,
     next_session: BTreeMap<i64, i64>,
@@ -890,9 +709,8 @@ struct StockState {
     bar_type: BarType,
     opens: BTreeSet<i64>,
     last_candle_time: i64,
-    closes: VecDeque<u64>,
+    signal: Box<dyn CloseSignal>,
     last_completed: Option<i64>,
-    previous_relation: Option<Ordering>,
     pending: Option<Intent>,
 }
 
@@ -1041,80 +859,51 @@ impl NativeStrategy {
             .previous_session_close
             .get(&(time - MINUTE))
             .copied()
+            .filter(|&close| trading_date(close - MINUTE) != trading_date(time - MINUTE))
             .unwrap_or(time - MINUTE);
         if stock.last_completed != Some(preceding_close) {
-            stock.closes.clear();
-            stock.previous_relation = None;
+            stock.signal = (self.run.signal)();
         }
         stock.last_completed = Some(time);
         let close = price_paise(bar.close)?;
-        if stock.closes.len() == self.config.slow_period {
-            stock.closes.pop_front();
-        }
-        stock.closes.push_back(close);
-        if stock.closes.len() < self.config.slow_period {
-            self.trace.borrow_mut().record(
-                instrument,
-                time,
-                skipped(
-                    self.config.slow_period,
-                    stock.closes.len(),
-                    "Warming up after backtest start or a gap",
-                ),
-            );
-            return Ok(());
-        }
-
-        let fast_count = self.config.fast_period as u64;
-        let slow_count = self.config.slow_period as u64;
-        let fast_sum = stock
-            .closes
-            .iter()
-            .rev()
-            .take(self.config.fast_period)
-            .sum::<u64>();
-        let slow_sum = stock.closes.iter().sum::<u64>();
-        // Compare the exact averages; only their displayed values are rounded to paise.
-        let relation = (fast_sum * slow_count).cmp(&(slow_sum * fast_count));
-        let previous = stock.previous_relation.replace(relation);
-        let fast_paise = (fast_sum + fast_count / 2) / fast_count;
-        let slow_paise = (slow_sum + slow_count / 2) / slow_count;
         let mut trace = self.trace.borrow_mut();
-        let (side, hold_reason) = match (previous, relation, trace.shares(instrument)) {
-            (Some(Ordering::Less | Ordering::Equal), Ordering::Greater, 0) => {
-                (Some(NativeSide::Buy), "")
+        let (side, metrics) = match stock.signal.on_close(close, trace.shares(instrument)) {
+            CloseDecision::WarmingUp { consecutive } => {
+                trace.record(
+                    instrument,
+                    time,
+                    skipped(
+                        self.run.lookback,
+                        consecutive,
+                        "Warming up after backtest start or a gap",
+                    ),
+                );
+                return Ok(());
             }
-            (Some(Ordering::Greater | Ordering::Equal), Ordering::Less, 1) => {
-                (Some(NativeSide::Sell), "")
+            CloseDecision::Hold { reason, metrics } => {
+                trace.record(
+                    instrument,
+                    time,
+                    NativeEvent::Hold {
+                        metrics,
+                        reason: reason.to_owned(),
+                    },
+                );
+                return Ok(());
             }
-            (None, _, _) => (
-                None,
-                "First complete lookback establishes the crossover baseline",
-            ),
-            (_, _, _) => (None, "No crossover that changes this strategy's position"),
-        };
-
-        let Some(side) = side else {
-            trace.record(
-                instrument,
-                time,
-                NativeEvent::Hold {
-                    fast_paise,
-                    slow_paise,
-                    reason: hold_reason.to_owned(),
+            CloseDecision::Order { side, metrics } => (
+                match side {
+                    Side::Buy => NativeSide::Buy,
+                    Side::Sell => NativeSide::Sell,
                 },
-            );
-            return Ok(());
+                metrics,
+            ),
         };
-        trace.record(
-            instrument,
-            time,
-            NativeEvent::Signal {
-                side,
-                fast_paise,
-                slow_paise,
-            },
+        ensure!(
+            trace.shares(instrument) == u64::from(side == NativeSide::Sell),
+            "Strategy must buy from flat or sell its one share"
         );
+        trace.record(instrument, time, NativeEvent::Signal { side, metrics });
         let overnight_open = self.next_session.get(&time).copied();
         let due_time = overnight_open.unwrap_or(time);
         let reserved_paise = if side == NativeSide::Buy {
@@ -1134,7 +923,7 @@ impl NativeStrategy {
             0
         };
         let intent = Intent {
-            id: order_id(self.stock_pool, instrument, "SMA", time),
+            id: order_id(self.stock_pool, instrument, self.order_tag, time),
             side,
             due_time,
             overnight: overnight_open.is_some(),
@@ -1212,7 +1001,7 @@ impl NativeStrategy {
 
         let order = self.order().market(
             instrument,
-            execution.intent.side.into(),
+            order_side(execution.intent.side),
             Quantity::from(1),
             Some(TimeInForce::Ioc),
             None,
@@ -1249,7 +1038,7 @@ impl NativeStrategy {
                 && fill.instrument_id == execution.instrument
                 && price_paise == execution.price_paise
                 && fill.client_order_id.as_str() == execution.intent.id
-                && fill.order_side == execution.intent.side.into()
+                && fill.order_side == order_side(execution.intent.side)
                 && fill.last_qty == Quantity::from(1)
                 && fill.commission == Some(self.commission),
             "Native fill did not match the authorized timing, price, side, size or commission"
@@ -1334,7 +1123,7 @@ fn order_id(stock_pool: bool, instrument: InstrumentId, kind: &str, time: i64) -
 fn frames(
     inputs: &[(InstrumentId, &[NativeCandle])],
     sessions: &[Range<i64>],
-    config: NativeConfig,
+    lookback: usize,
     mut events: BTreeMap<i64, FrameTrace>,
     stock_pool: bool,
     starting_cash: u64,
@@ -1372,7 +1161,7 @@ fn frames(
                 } else {
                     missing.push((
                         instrument,
-                        skipped(config.slow_period, 0, "One-minute candle is missing"),
+                        skipped(lookback, 0, "One-minute candle is missing"),
                     ));
                 }
                 StockFrame {
@@ -1583,6 +1372,41 @@ mod tests {
         )));
         assert_eq!(frames[2].cash_paise, 98_931);
         assert_eq!(frames[3].cash_paise, 599_225);
+        Ok(())
+    }
+
+    #[test]
+    fn reopening_has_no_halt_frames_and_keeps_same_day_charges() -> anyhow::Result<()> {
+        let mut candles = crossover();
+        candles.push(candle(3, 900_000, 500_000));
+        candles.push(candle(60, 500_000, 500_000));
+        let reopen = START + 60 * MINUTE;
+        let sessions = [START..START + 4 * MINUTE, reopen..reopen + MINUTE];
+        let frames = run_scheduled_backtest_with_costs(
+            InstrumentId::from("INFY.NSE"),
+            &candles,
+            &sessions,
+            CONFIG,
+            NativeCosts {
+                broker: Some(NativeBroker::ZerodhaNseCashV1),
+                ..NativeCosts::default()
+            },
+        )?;
+        assert_eq!(frames.len(), 5);
+        assert_eq!(frames[4].time, reopen + MINUTE);
+        assert!(frames[4].events.iter().any(|event| matches!(
+            event,
+            NativeEvent::Fill {
+                side: NativeSide::Sell,
+                charge_breakdown: Some(NativeChargeBreakdown {
+                    stt_paise: -700,
+                    dp_paise: 0,
+                    ..
+                }),
+                cutoff: true,
+                ..
+            }
+        )));
         Ok(())
     }
 

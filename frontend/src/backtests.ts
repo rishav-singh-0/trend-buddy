@@ -1,11 +1,13 @@
 import type { Parameters } from './strategy-settings'
 
-export type Costs = { chargePaise: number; slippagePaise: number }
+export type BrokerTariff = { type: 'zerodhaNseCashV1' | 'growwNseCashV1' }
+export type Costs = { chargePaise: number; slippagePaise: number; broker?: BrokerTariff }
 export type Input = {
   strategy: string
   version: number
   parameters: Parameters
   stocks: { symbol: string; revision: string }[]
+  observations?: Record<string, unknown>
   from: string
   to: string
   startingCashPaise: number
@@ -26,14 +28,27 @@ export type Run = {
   build: string
   error?: string
   result?: {
-    model: string; eventCount: number; strategy: Metrics; benchmark: Metrics
+    model: string; eventCount: number; strategy: Metrics; benchmark: Metrics | null
     coverage: Coverage[]
-    wins: { strategy: number; strategyClosed: number; all: number; allClosed: number }
-    equity: { time: number; strategyPaise: number; benchmarkPaise: number }[]
+    wins: { strategy: number; strategyClosed: number; all: number; allClosed: number } | null
+    tradesClosed?: number
+    openUnits?: number
+    exposureMinutes?: number
+    calendarControl?: Metrics
+    volumeControl?: Metrics
+    equity: { time: number; strategyPaise: number; benchmarkPaise: number | null }[]
   }
 }
+export const backtestStatuses = {
+  queued: { label: 'Queued', color: 'amber' },
+  running: { label: 'Running', color: 'blue' },
+  completed: { label: 'Completed', color: 'green' },
+  failed: { label: 'Failed', color: 'amber' },
+}
+export const isBacktestActive = (run: Run) => run.status === 'queued' || run.status === 'running'
+
 export type EventRow = { seq: number; event: { time: number; decision: { symbol: string; type: string; [key: string]: unknown } } }
-export type Capabilities = { versions: { strategy: string; version: number }[]; maxCostPaise: number }
+export type Capabilities = { versions: { strategy: string; version: number; observationFile?: boolean; observationHelp?: string; supportsBrokerTariffs?: boolean }[]; maxCostPaise: number; brokerTariffs?: { id: BrokerTariff; label: string }[] }
 
 export async function backtestRequest<T>(path: string, signal: AbortSignal, onSignedOut: () => void, init?: RequestInit): Promise<T> {
   const response = await fetch('/api/backtests' + path, { cache: 'no-store', ...init, signal })
@@ -59,11 +74,13 @@ export const dateTime = (seconds: number) => new Intl.DateTimeFormat('en-IN', {
   dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Kolkata',
 }).format(seconds * 1000)
 
-export function setupUrl(input: Input) {
+export function setupUrl(input: Input, runId: number) {
   return '/backtests/setup?' + new URLSearchParams({
+    observationsFromRun: String(runId),
     strategy: input.strategy, version: String(input.version), symbols: input.stocks.map(stock => stock.symbol).join(','),
     parameters: JSON.stringify(input.parameters), revisions: JSON.stringify(input.stocks.map(stock => stock.revision)),
     sessionDate: input.from, endSessionDate: input.to, amount: String(input.startingCashPaise / 100),
+    costProfile: input.costs.broker?.type ?? (input.costs.chargePaise ? 'fixed' : 'none'),
     charge: String(input.costs.chargePaise / 100), slippage: String(input.costs.slippagePaise / 100),
   })
 }

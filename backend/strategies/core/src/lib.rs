@@ -205,3 +205,6 @@ pub mod intraday;
 pub mod portfolios;
 
 pub mod settings;
+pub mod scheduled_close;
+
+pub mod replay;

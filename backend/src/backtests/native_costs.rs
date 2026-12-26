@@ -1,54 +1,12 @@
-//! NSE cash-equity tariffs for the SMA adapter's one-share orders.
+//! NSE cash-equity tariffs for scheduled-close one-share orders.
 
 use std::collections::BTreeMap;
 
 use anyhow::Context;
 use nautilus_model::identifiers::InstrumentId;
-use serde::{Deserialize, Serialize};
 
 use super::NativeSide;
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct NativeChargeBreakdown {
-    pub brokerage_paise: i64,
-    pub stt_paise: i64,
-    pub exchange_paise: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ipft_paise: Option<i64>,
-    pub sebi_paise: i64,
-    pub gst_paise: i64,
-    pub stamp_duty_paise: i64,
-    pub dp_paise: i64,
-}
-
-impl NativeChargeBreakdown {
-    pub(super) fn total(self) -> i64 {
-        self.brokerage_paise
-            + self.stt_paise
-            + self.exchange_paise
-            + self.ipft_paise.unwrap_or_default()
-            + self.sebi_paise
-            + self.gst_paise
-            + self.stamp_duty_paise
-            + self.dp_paise
-    }
-
-    fn difference(self, previous: Self) -> Self {
-        Self {
-            brokerage_paise: self.brokerage_paise - previous.brokerage_paise,
-            stt_paise: self.stt_paise - previous.stt_paise,
-            exchange_paise: self.exchange_paise - previous.exchange_paise,
-            ipft_paise: self
-                .ipft_paise
-                .map(|amount| amount - previous.ipft_paise.unwrap_or_default()),
-            sebi_paise: self.sebi_paise - previous.sebi_paise,
-            gst_paise: self.gst_paise - previous.gst_paise,
-            stamp_duty_paise: self.stamp_duty_paise - previous.stamp_duty_paise,
-            dp_paise: self.dp_paise - previous.dp_paise,
-        }
-    }
-}
+use trend_buddy_strategy_core::replay::NativeChargeBreakdown;
 
 // Rates in rupees per crore, applied to turnover measured in paise.
 const CRORE: i128 = 10_000_000;

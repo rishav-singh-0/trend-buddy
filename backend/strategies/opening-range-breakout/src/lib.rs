@@ -3,6 +3,102 @@ use trend_buddy_strategy_core::intraday::*;
 use trend_buddy_strategy_core::settings::*;
 use trend_buddy_strategy_core::*;
 
+pub mod historical_backtest;
+
+const OR_BARS: Field = Field {
+    key: "rangeBars",
+    label: "Opening range",
+    unit: "5-minute bars",
+    default: 6.,
+    min: 1.,
+    max: 74.,
+    integer: true,
+    advanced: false,
+};
+
+const OR_LIMIT: Field = Field {
+    key: "dailyEntries",
+    label: "Maximum daily entries",
+    unit: "",
+    default: 3.,
+    min: 1.,
+    max: 100.,
+    integer: true,
+    advanced: false,
+};
+
+const OR_CUTOFF: Field = Field {
+    key: "entryCutoff",
+    label: "Signal cutoff",
+    unit: "IST minutes after midnight",
+    default: 660.,
+    min: 560.,
+    max: 930.,
+    integer: true,
+    advanced: true,
+};
+
+const WIDTH_MIN: Field = Field {
+    key: "minRangeWidth",
+    label: "Minimum range width",
+    unit: "fraction of open",
+    default: 0.005,
+    min: 0.,
+    max: 1.,
+    integer: false,
+    advanced: false,
+};
+
+const WIDTH_MAX: Field = Field {
+    key: "maxRangeWidth",
+    label: "Maximum range width",
+    unit: "fraction of open",
+    default: 0.02,
+    min: 0.,
+    max: 1.,
+    integer: false,
+    advanced: false,
+};
+
+const VOLUME_MULTIPLE: Field = Field {
+    key: "volumeMultiple",
+    label: "Breakout volume multiple",
+    unit: "times median",
+    default: 1.5,
+    min: 0.01,
+    max: 100.,
+    integer: false,
+    advanced: false,
+};
+
+pub const DEFINITION: Definition = Definition {
+    id: "opening_range_breakout",
+    version: 1,
+    label: "Opening range breakout",
+    summary: "Buy a volume-confirmed break above the opening range at the next eligible open.",
+    requires: "Point-in-time Nifty 100 EQ, five-minute bars, same-slot volume history and executable openings.",
+    research: true,
+    fixed_symbol: None,
+    fields: &[
+        OR_BARS,
+        WIDTH_MIN,
+        WIDTH_MAX,
+        VOLUME_MULTIPLE,
+        OR_LIMIT,
+        OR_CUTOFF,
+        TURNOVER,
+        PARTICIPATION,
+        VOLUME_LOOKBACK,
+        SLOT_CAP,
+        TRADE_RISK,
+        TRADE_CAP,
+        ENTRY_BAND,
+        REWARD,
+    ],
+    constraints: &[(WIDTH_MIN.key, 0., WIDTH_MAX.key)],
+    strict_constraints: &[],
+};
+
 #[derive(Deserialize)]
 pub struct OpeningRange {
     #[serde(flatten)]
@@ -14,7 +110,10 @@ pub fn evaluate(input: OpeningRange) -> Decision {
 }
 
 pub fn evaluate_configured(input: OpeningRange, settings: &Settings) -> Decision {
-    let s = input.setup;
+    evaluate_setup(&input.setup, settings, true)
+}
+
+pub fn evaluate_setup(s: &Setup, settings: &Settings, volume_filter: bool) -> Decision {
     let range = settings.count(&OR_BARS);
     if !s.eligible
         || s.turnover < settings.number(&TURNOVER)
@@ -37,6 +136,9 @@ pub fn evaluate_configured(input: OpeningRange, settings: &Settings) -> Decision
     {
         if bar.close <= high {
             continue;
+        }
+        if !volume_filter {
+            return s.trade(bar, Side::Buy, (high + low) / 2.0, high, 1.0, settings);
         }
         let Some(median) = median_volume(&bar.prior_volumes, settings.count(&VOLUME_LOOKBACK))
         else {

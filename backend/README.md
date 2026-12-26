@@ -106,20 +106,57 @@ with regular sessions on 23 and 25 November.
 
 Use the name or URL of the exchange source as the reference. Include each
 calendar date from the first to the last entry in `sessions` exactly once.
-Include a `sessions` entry for each `regular` date and omit `closed` dates
-from `sessions`. The importer supports completed regular NSE equity hours
-of 09:15–15:30 IST. The trader declares the exchange schedule. The app checks
-its consistency with the selected sessions and candles.
+Include a `sessions` entry for each open date and omit `closed` dates.
+A `regular` date uses 09:15–15:30 IST. A `special` date replaces those hours
+with the exchange-published normal-market window, for example
+`{"sessionDate":"2022-10-24","kind":"special","opensAt":"18:15","closesAt":"19:15"}`
+from [NSE/CMTR/54023](https://archives.nseindia.com/content/circulars/CMTR54023.pdf).
+Use `HH:MM` in IST for the bounds and UTC epoch seconds for candle starts.
+The end is exclusive; the last expected minute in this example starts at 19:14 IST.
 
 The upload returns the first session and the shared revision ID.
 `GET /api/market-data/snapshots/{revision}?sessionDate=2026-11-30`
 reads just the selected day's candles and gaps. The `range` field on each
-response includes the calendar ID and the dates with their half-open trading
-windows. Closed days have null bounds. Trader-declared calendars include
+response includes the calendar ID and the dates with their outer half-open bounds.
+Closed days have null bounds. A split day also returns `tradingWindows` for
+the selected date, in UTC epoch seconds. Trader-declared calendars include
 `range.calendarSource` and have a calendar ID derived from the source
 reference and normalized schedule. Changes to the schedule, reference, or
 candles publish a new revision. Retrying the same normalized input reuses
 the existing revision.
+
+### Publish a calendar for an existing archive
+
+`POST /api/market-data/snapshots/{archiveRevision}/publish-calendar`
+uses the candles already stored for that revision. Send a `calendar` covering
+every date of the original archive (up to 2,192 calendar dates), including any
+closed dates at the ends. Reuse the same verified calendar for all symbols
+that will trade together. No candle data is uploaded.
+
+For a date with a trading halt or a split session, supply an ordered `windows`
+array instead of the single pair of bounds. Use only normal-market hours. For
+example, the NSE outage on 24 February 2021 had the following windows
+([SEBI halt report](https://www.sebi.gov.in/sebi_data/attachdocs/feb-2021/1614256948318.pdf),
+[NSE 2021 annual report](https://nsearchives.nseindia.com/s3fs-public/inline-files/NSE%20Annual%20Report%202021_0.pdf#page=148)):
+
+```json
+{
+  "sessionDate": "2021-02-24",
+  "kind": "special",
+  "windows": [
+    {"opensAt": "09:15", "closesAt": "11:40"},
+    {"opensAt": "15:45", "closesAt": "17:00"}
+  ]
+}
+```
+
+If the archive contains a candle outside the verified windows, publication
+fails unless the request includes it in `exclusions` as
+`{"time": 1614160800, "reason": "Reopening pre-open, not continuous trading"}`.
+Use each row's exact UTC epoch seconds, not a time range. Exclusions cannot
+remove an executable candle. The new revision records its source archive and
+the reasons; the original stays unchanged. Identical requests reuse the same
+revision. Select the new revision for each symbol in Backtest setup.
 
 ## Indian equity research strategies
 
