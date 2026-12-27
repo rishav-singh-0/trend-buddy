@@ -43,6 +43,55 @@ Each recorded fill below was for one share with ₹0.00 commission. Times are ev
 
 ### Import multiple sessions
 
+Historical imports also populate an instrument/time index per source, interval
+and adjustment policy. Overlaps use the newest imported revision for each
+timestamp; an omitted candle does not remove an earlier observation. Publishing
+a calendar for an older archive updates the index's schedule, not its prices.
+Calendar windows determine which stored observations are eligible for a
+backtest. Verified closures and open days with no observations remain distinct.
+The built-in `recorded-demo` / `synthetic` series is excluded from the index.
+Overlapping calendars take the newest calendar revision for each date. Legacy
+revision reads continue to return their original values. The migration blocks
+legacy candle and calendar writes while it backfills the index.
+An old process already running can still write imports after migration 0021;
+restarting an older binary against the upgraded database is not supported
+because SQLx rejects migrations missing from that binary. Do not run the old
+and new backtest workers together during rollout: each worker executes only
+its own build.
+
+For date-based backtests, assign one historical series to each instrument
+before launching. In Backtest Setup, expand **Import candle data** and select
+**Use this series as the backtest source** when uploading a range with a verified
+calendar. This replaces any current assignment for that symbol. An archive
+without a calendar is not enough to run a date-based backtest.
+
+To assign an already-imported series directly in the database, replace the
+symbol and source in this example:
+
+```sql
+INSERT INTO instrument_history_assignments (instrument_id, series_id)
+SELECT i.id, s.id FROM candle_series s
+JOIN instruments i ON i.id = s.instrument_id
+JOIN venues v ON v.id = i.venue_id
+JOIN data_sources d ON d.id = s.data_source_id
+WHERE v.code = 'NSE' AND i.asset_class = 'equity' AND i.symbol = 'INFY'
+  AND d.code = 'Trader archive' AND s.interval_code = '1m' AND s.adjustment_policy = 'raw'
+ON CONFLICT (instrument_id) DO UPDATE SET series_id = EXCLUDED.series_id;
+```
+
+Backtest Setup checks the assigned series for every requested date, including
+strategy warm-up dates. It will not queue a run if a calendar day is unverified
+or a trading window has missing candles. It pins a private copy of the inputs
+and the source calendar ID for each date so later corrections cannot alter a
+saved run. Outside the bundled calendar, the import needs a source-backed
+calendar even when the `sessions` array contains only one session. Declare
+verified closures before or after the open sessions when the requested range
+includes those dates.
+
+Automatic provider backfill is not yet connected; populate missing historical
+data and retry. Saved legacy runs retain their original revisions, and reruns
+require the original worker build.
+
 The Market Data JSON uploader and `POST /api/market-data/snapshots` also accept
 one NSE cash-equity range. Keep the single-session metadata and use a
 `sessions` array in place of the top-level `sessionDate` and `candles`.
@@ -165,3 +214,56 @@ as standalone Cargo binaries. See the
 [strategy template and API contract](src/strategies/TEMPLATE.md) and the
 [original rules](../lab/indian-equity-strategies/README.md). These evaluators
 produce decisions from supplied inputs; they do not run a backtest or place live orders.
+
+## Paper deployment with a recorded source
+
+Without configuration, the paper worker uses the bundled synthetic INFY
+fixture. Set `PAPER_RECORDING_PATH` to either a JSON recording or a directory
+of JSON recordings (one file per NSE instrument). The server maps the strategy's
+selected instruments to those files automatically. Deployment review shows
+the recording revision for each instrument. This is replay, not a live
+provider or a broker connection.
+
+Each file contains a `revision`, an `instrument` such as `BEL.NSE`, and
+time-ordered `frames`. Each quoted frame carries a `quote` with
+`bidPaise`, `askPaise`, `bidShares`, and `askShares`. A frame that also
+delivers a completed one-minute candle supplies `closePaise` and uses the
+minute-end UTC timestamp in `time`. Provide enough consecutive closes for
+the strategy's lookback. The runtime merges recordings by timestamp; a quote
+is never reused for a different stock or used to fill the decision that was
+generated on its frame.
+
+Start playback from Deploy, then confirm your strategy from Strategies.
+Confirmation launches all selected stocks together and splits the starting
+allocation evenly by instrument. Each stock has its own orders and position;
+the deployment page links the stock runs. Every run pins its build and
+recording hash. Replacing files does not migrate existing runs to new sources.
+
+For Docker Compose, mount the recordings directory read-only into the app
+container and set `PAPER_RECORDING_PATH` to the mounted path in the app's
+environment.
+
+### Workspace data providers
+
+In Settings, choose Live data, Historical data, and Execution broker independently.
+Upstox incoming quotes are for private paper trading. Set `UPSTOX_ACCESS_TOKEN`
+on the server (not in browser settings), then pick Upstox for Live data. Update the
+server token when it expires. The preview verifies the selected NSE symbols against
+Upstox; a deployment outside market hours waits for the exchange to open and gets
+consecutive completed minute closes before evaluating. Use `feed=replay` on the
+deployment review URL only for recorded testing.
+
+New backtests automatically try the selected historical provider and, if enabled,
+yfinance. The currently registered backtest adapters read native one-minute NSE
+candles. The opening-range adapter uses its required earlier warm-up date. Each
+provider must cover the whole required range before the backtest can pin it. Readable
+pre-existing imports and saved revisions are kept; an incomplete download never
+replaces an assignment. Zerodha history needs the existing Kite login and a plan
+with historical API access. The container ships yfinance; for a native server
+install `yfinance==1.8.0` into a virtualenv and set `YFINANCE_PYTHON` to its Python.
+
+Coverage is verified independently of returned prices. A native server may set
+`NSE_CALENDAR_PATH` to a JSON calendar declaration (the same `source` and `days`
+object accepted by snapshot imports). Otherwise the acquisition uses consistently
+declared NSE sessions already in the workspace and queries the public Upstox
+timings endpoint for missing dates. An unverified date is not inferred from missing prices.

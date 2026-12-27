@@ -1,8 +1,11 @@
+mod live;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, anyhow, ensure};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -11,34 +14,64 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use trend_buddy_strategy_core::scheduled_close::{
+    CloseBacktest, CloseDecision, Side as SignalSide,
+};
 
 use crate::paper_matcher::{Quote, Side, match_ioc};
+use crate::strategies::{self, recorded_entry};
 
 const MAX_SHARES: i64 = 100;
 const BUY_PRICE_CAP_PAISE: i64 = 152_000;
 const PAUSE_INTERVAL: Duration = Duration::from_secs(2);
 const RETAINED_LIST_LIMIT: usize = 25;
 
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 enum Strategy {
     #[serde(rename = "recorded-infosys-entry-v1")]
     EntryOne,
     #[serde(rename = "recorded-infosys-entry-v2")]
     EntryTwo,
+    #[serde(untagged)]
+    Compiled(String),
 }
 
 impl Strategy {
-    fn name(self) -> &'static str {
+    fn name(&self) -> &str {
         match self {
             Self::EntryOne => "recorded-infosys-entry-v1",
             Self::EntryTwo => "recorded-infosys-entry-v2",
+            Self::Compiled(key) => key,
         }
     }
 
-    fn entry_threshold(self) -> i64 {
+    fn fixture(&self) -> Option<(u32, i64)> {
         match self {
-            Self::EntryOne => 150_000,
-            Self::EntryTwo => 150_050,
+            Self::EntryOne => Some((1, 150_000)),
+            Self::EntryTwo => Some((2, 150_050)),
+            Self::Compiled(_) => None,
+        }
+    }
+
+    fn compiled(&self) -> Option<(&'static str, &'static CloseBacktest)> {
+        let Self::Compiled(key) = self else {
+            return None;
+        };
+        let (id, version) = key.rsplit_once('@')?;
+        let version = version.parse::<u32>().ok()?;
+        strategies::CLOSE_BUILDS
+            .iter()
+            .copied()
+            .find(|(_, strategy)| {
+                strategy.definition.id == id && strategy.definition.version == version
+            })
+    }
+
+    fn build(&self) -> Option<&'static str> {
+        if self.fixture().is_some() {
+            Some(recorded_entry::build())
+        } else {
+            self.compiled().map(|(build, _)| build)
         }
     }
 }
@@ -56,10 +89,111 @@ fn default_shares() -> i64 {
     20
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum Execution {
+    Market {},
+    Limit {
+        limit_paise: i64,
+    },
+    StopLimit {
+        trigger_paise: i64,
+        limit_paise: i64,
+    },
+    StopMarket {
+        trigger_paise: i64,
+    },
+}
+
+impl Default for Execution {
+    fn default() -> Self {
+        Self::Market {}
+    }
+}
+
+impl Execution {
+    fn validate_buy(self, fixture: bool) -> Result<(), ApiError> {
+        let price = |paise: i64| {
+            if fixture {
+                (5..=BUY_PRICE_CAP_PAISE).contains(&paise) && paise % 5 == 0
+            } else {
+                (1..=i32::MAX as i64).contains(&paise)
+            }
+        };
+        let valid = match self {
+            Self::Market {} => true,
+            Self::Limit { limit_paise } => price(limit_paise),
+            Self::StopMarket { trigger_paise } => price(trigger_paise),
+            Self::StopLimit {
+                trigger_paise,
+                limit_paise,
+            } => price(trigger_paise) && price(limit_paise) && trigger_paise <= limit_paise,
+        };
+        if !valid {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Use a positive price in the recording’s supported range; a buy limit must not be below its trigger",
+            ));
+        }
+        Ok(())
+    }
+
+    fn activated(self, ask: i64) -> bool {
+        match self {
+            Self::StopLimit { trigger_paise, .. } | Self::StopMarket { trigger_paise } => {
+                ask >= trigger_paise
+            }
+            _ => true,
+        }
+    }
+
+    fn crosses(self, ask: i64) -> bool {
+        match self {
+            Self::Limit { limit_paise } | Self::StopLimit { limit_paise, .. } => ask <= limit_paise,
+            _ => true,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Selection {
+    strategy: String,
+    version: u32,
+    symbols: Vec<String>,
+    parameters: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PaperPlan {
+    build: String,
+    feed_hash: String,
+    parameters: serde_json::Map<String, serde_json::Value>,
+    execution: Execution,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Confirm {
+    selection: Selection,
+    build: String,
+    feed_hash: String,
+    allocation_paise: i64,
+    shares: i64,
+    execution: Execution,
+}
+
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum Action {
     Pause,
+    CancelOrder,
     Reconcile,
     Resume,
     SoftClose,
@@ -75,6 +209,7 @@ struct Change {
     expected_position_shares: Option<i64>,
     expected_blocked_paise: Option<i64>,
     expected_event_count: Option<usize>,
+    expected_order_id: Option<i64>,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -90,6 +225,8 @@ enum RunStatus {
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 enum FeedStatus {
+    WaitingForMarket,
+    WaitingForData,
     Available,
     Interrupted,
     AwaitingReview,
@@ -133,6 +270,7 @@ struct Frame {
     entry_two: bool,
     #[serde(default)]
     close_only: bool,
+    close_paise: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -145,26 +283,158 @@ struct Recording {
     hash: String,
 }
 
-fn recording() -> &'static Recording {
-    static RECORDING: OnceLock<Recording> = OnceLock::new();
-    RECORDING.get_or_init(|| {
-        let bytes = include_bytes!("paper_recording.json");
-        let mut recording: Recording =
-            serde_json::from_slice(bytes).expect("bundled quote recording");
-        recording.hash = format!("{:x}", Sha256::digest(bytes));
-        assert!(!recording.frames.is_empty());
-        for (index, frame) in recording.frames.iter().enumerate() {
-            if index > 0 {
-                assert!(recording.frames[index - 1].time < frame.time);
+struct RecordingSet {
+    revision: String,
+    hash: String,
+    sources: BTreeMap<String, Recording>,
+    frames: Vec<PlaybackFrame>,
+    entry_end: usize,
+}
+
+struct PlaybackFrame {
+    time: DateTime<Utc>,
+    frames: BTreeMap<String, usize>,
+    close_only: bool,
+}
+
+impl RecordingSet {
+    fn new(recordings: Vec<Recording>) -> anyhow::Result<Self> {
+        let mut sources = BTreeMap::new();
+        for source in recordings {
+            let instrument = source.instrument.clone();
+            ensure!(
+                sources.insert(instrument.clone(), source).is_none(),
+                "Multiple paper recordings are configured for {instrument}"
+            );
+        }
+        let first = sources
+            .values()
+            .next()
+            .context("No paper recordings found")?;
+        let (revision, hash) = if sources.len() == 1 {
+            (first.revision.clone(), first.hash.clone())
+        } else {
+            let mut hash = Sha256::new();
+            for source in sources.values() {
+                hash.update(&source.hash);
             }
-            if let Some(quote) = frame.quote {
-                assert!(quote.bid_paise > 0 && quote.ask_paise >= quote.bid_paise);
-                assert!(quote.ask_paise <= BUY_PRICE_CAP_PAISE);
-                assert!(quote.bid_shares >= 0 && quote.ask_shares >= 0);
+            (
+                "Workspace recordings".into(),
+                format!("{:x}", hash.finalize()),
+            )
+        };
+        let mut timeline = BTreeMap::new();
+        for (instrument, source) in &sources {
+            for (index, frame) in source.frames.iter().enumerate() {
+                let entry = timeline.entry(frame.time).or_insert_with(|| PlaybackFrame {
+                    time: frame.time,
+                    frames: BTreeMap::new(),
+                    close_only: true,
+                });
+                entry.frames.insert(instrument.clone(), index);
+                entry.close_only &= frame.close_only;
             }
         }
-        recording
+        let frames: Vec<_> = timeline.into_values().collect();
+        let entry_end = frames
+            .iter()
+            .rposition(|frame| !frame.close_only)
+            .map_or(0, |i| i + 1);
+        Ok(Self {
+            revision,
+            hash,
+            sources,
+            frames,
+            entry_end,
+        })
+    }
+
+    fn at(&self, tick: &PlaybackFrame, instrument: &str) -> Option<&Frame> {
+        let index = *tick.frames.get(instrument)?;
+        self.sources.get(instrument)?.frames.get(index)
+    }
+}
+
+static CONFIGURED_RECORDING: OnceLock<RecordingSet> = OnceLock::new();
+
+pub(crate) fn configure_recording() -> anyhow::Result<()> {
+    if let Some(path) = std::env::var_os("PAPER_RECORDING_PATH") {
+        let path = std::path::PathBuf::from(path);
+        let paths = if path.is_dir() {
+            let mut paths = Vec::new();
+            for entry in std::fs::read_dir(&path)? {
+                let entry = entry?;
+                if entry.file_type()?.is_file()
+                    && entry.path().extension().is_some_and(|ext| ext == "json")
+                {
+                    paths.push(entry.path());
+                }
+            }
+            paths
+        } else {
+            vec![path]
+        };
+        let tapes = paths
+            .iter()
+            .map(|path| {
+                let bytes = std::fs::read(path)
+                    .with_context(|| format!("Reading paper recording {path:?}"))?;
+                parse_recording(&bytes).with_context(|| format!("Invalid paper recording {path:?}"))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        ensure!(
+            CONFIGURED_RECORDING.set(RecordingSet::new(tapes)?).is_ok(),
+            "Paper recordings already configured"
+        );
+    }
+    Ok(())
+}
+
+fn recording() -> &'static RecordingSet {
+    static RECORDING: OnceLock<RecordingSet> = OnceLock::new();
+    CONFIGURED_RECORDING.get().unwrap_or_else(|| {
+        RECORDING.get_or_init(|| {
+            let tape = parse_recording(include_bytes!("paper_recording.json"))
+                .expect("bundled quote recording");
+            RecordingSet::new(vec![tape]).expect("bundled recording set")
+        })
     })
+}
+
+fn parse_recording(bytes: &[u8]) -> anyhow::Result<Recording> {
+    let mut tape: Recording = serde_json::from_slice(bytes).context("Invalid paper recording")?;
+    tape.hash = format!("{:x}", Sha256::digest(bytes));
+    ensure!(
+        !tape.revision.trim().is_empty()
+            && tape.instrument.ends_with(".NSE")
+            && !tape.frames.is_empty(),
+        "Recording requires a revision, NSE instrument and frames"
+    );
+    ensure!(
+        tape.frames
+            .windows(2)
+            .all(|pair| pair[0].time < pair[1].time),
+        "Recording times must increase"
+    );
+    for frame in &tape.frames {
+        if let Some(quote) = frame.quote {
+            ensure!(
+                quote.bid_paise > 0
+                    && quote.bid_paise <= quote.ask_paise
+                    && quote.ask_paise <= i32::MAX as i64
+                    && quote.bid_shares >= 0
+                    && quote.ask_shares >= 0,
+                "Invalid recorded quote"
+            );
+        }
+        if let Some(close) = frame.close_paise {
+            ensure!(
+                (1..=i32::MAX as u64).contains(&close) && frame.time.timestamp() % 60 == 0,
+                "Recorded close must be positive, fit in 32 bits and be aligned to a minute boundary"
+            );
+        }
+    }
+    Ok(tape)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -190,6 +460,8 @@ struct Order {
     canceled_shares: i64,
     reserved_paise: i64,
     fills: Vec<Fill>,
+    #[serde(default)]
+    execution: Execution,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -204,10 +476,18 @@ struct Event {
 #[serde(rename_all = "camelCase")]
 struct Run {
     id: i64,
+    #[serde(skip_deserializing, default)]
+    incoming: bool,
     strategy: Strategy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pool_run_id: Option<i64>,
+    #[serde(skip_deserializing, skip_serializing_if = "Vec::is_empty")]
+    pool_members: Vec<PoolMember>,
     status: RunStatus,
     #[serde(skip_deserializing, default)]
     strategy_active: bool,
+    #[serde(skip_deserializing, default)]
+    build_available: bool,
     feed_status: FeedStatus,
     feed_revision: String,
     instrument: String,
@@ -227,6 +507,14 @@ struct Run {
     soft_close_snapshot: Option<SoftCloseSnapshot>,
     orders: Vec<Order>,
     events: Vec<Event>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deployment: Option<PaperPlan>,
+}
+
+#[derive(Serialize)]
+struct PoolMember {
+    id: i64,
+    instrument: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -242,10 +530,14 @@ struct SoftCloseSnapshot {
 
 #[derive(Deserialize, Serialize)]
 struct StoredRun {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    live_key: Option<String>,
     cursor: usize,
     gap_unresolved: bool,
     #[serde(default)]
     closing_retained: bool,
+    #[serde(default)]
+    close_state: Option<(DateTime<Utc>, serde_json::Value)>,
     cost_paise: i64,
     cash_delta_paise: i64,
     view: Run,
@@ -285,16 +577,16 @@ struct PlaybackView {
 
 impl Playback {
     fn matches_current(&self) -> bool {
-        let recording = recording();
+        self.matches(recording())
+    }
+
+    fn matches(&self, recording: &RecordingSet) -> bool {
         self.revision.as_deref() == Some(&recording.revision)
             && self.hash.as_deref() == Some(&recording.hash)
     }
 
     fn entry_exhausted(&self) -> bool {
-        recording()
-            .frames
-            .get(self.cursor)
-            .is_none_or(|frame| frame.close_only)
+        self.cursor >= recording().entry_end
     }
 
     fn view(&self) -> PlaybackView {
@@ -356,24 +648,42 @@ impl AccountState {
         }
     }
 
-    fn strategy_exposure(&self, strategy: Strategy) -> i64 {
+    fn strategy_exposure(&self, strategy: &Strategy, instrument: &str) -> i64 {
         self.runs
             .iter()
-            .filter(|run| run.view.strategy == strategy)
+            .filter(|run| &run.view.strategy == strategy && run.view.instrument == instrument)
             .map(|run| run.cost_paise + run.view.blocked_paise - run.view.realized_pnl_paise)
             .sum()
     }
 
     fn spendable(&self, run: &StoredRun, available_cash: i64) -> i64 {
-        (run.view.allocation_paise - self.strategy_exposure(run.view.strategy))
-            .min(available_cash)
-            .max(0)
+        (run.view.allocation_paise
+            - self.strategy_exposure(&run.view.strategy, &run.view.instrument))
+        .min(available_cash)
+        .max(0)
     }
 
     fn update_view_balances(&mut self, index: usize, available_cash: i64) {
         let spendable = self.spendable(&self.runs[index], available_cash);
+        let members = self.runs[index]
+            .view
+            .pool_run_id
+            .map(|id| {
+                self.runs
+                    .iter()
+                    .filter(|run| run.view.pool_run_id == Some(id))
+                    .map(|run| PoolMember {
+                        id: run.view.id,
+                        instrument: run.view.instrument.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let run = &mut self.runs[index];
+        run.view.pool_members = members;
         run.view.strategy_active = run.strategy_active();
+        run.view.build_available = run.has_build();
+        run.view.incoming = run.live_key.is_some();
         run.view.available_paise = spendable;
         run.view.net_cash_movement_paise = run.cash_delta_paise;
     }
@@ -426,19 +736,30 @@ impl AccountState {
 impl StoredRun {
     fn new(input: Start) -> Self {
         let mut run = Self {
+            live_key: None,
             cursor: 0,
             gap_unresolved: false,
             closing_retained: false,
+            close_state: None,
             cost_paise: 0,
             cash_delta_paise: 0,
             view: Run {
                 id: 0,
+                incoming: false,
                 strategy: input.strategy,
+                pool_run_id: None,
+                pool_members: Vec::new(),
                 status: RunStatus::Running,
                 strategy_active: true,
+                build_available: true,
                 feed_status: FeedStatus::Available,
                 feed_revision: recording().revision.clone(),
-                instrument: recording().instrument.clone(),
+                instrument: recording()
+                    .sources
+                    .keys()
+                    .next()
+                    .expect("recorded instrument")
+                    .clone(),
                 allocation_paise: input.allocation_paise,
                 available_paise: 0,
                 net_cash_movement_paise: 0,
@@ -452,6 +773,7 @@ impl StoredRun {
                 soft_close_snapshot: None,
                 orders: Vec::new(),
                 events: Vec::new(),
+                deployment: None,
             },
         };
         run.event(
@@ -460,6 +782,29 @@ impl StoredRun {
             None,
         );
         run
+    }
+
+    fn has_recording(&self) -> bool {
+        self.has_source(recording())
+    }
+
+    fn has_source(&self, set: &RecordingSet) -> bool {
+        set.sources
+            .get(&self.view.instrument)
+            .is_some_and(|source| {
+                source.revision == self.view.feed_revision
+                    && self.view.deployment.as_ref().map_or_else(
+                        || is_fixture_recording(set),
+                        |plan| plan.feed_hash == source.hash,
+                    )
+            })
+    }
+
+    fn has_build(&self) -> bool {
+        self.view
+            .deployment
+            .as_ref()
+            .is_none_or(|plan| self.view.strategy.build() == Some(plan.build.as_str()))
     }
 
     fn active(&self) -> bool {
@@ -500,6 +845,14 @@ impl StoredRun {
             canceled_shares: 0,
             reserved_paise: reserved,
             fills: Vec::new(),
+            execution: if side == OrderSide::Buy {
+                self.view
+                    .deployment
+                    .as_ref()
+                    .map_or(Execution::Market {}, |plan| plan.execution)
+            } else {
+                Execution::Market {}
+            },
         });
         if side == OrderSide::Buy {
             self.event(
@@ -536,6 +889,21 @@ impl StoredRun {
     ) -> anyhow::Result<()> {
         let order = self.view.orders.last_mut().context("No pending IOC")?;
         ensure!(order.status == OrderStatus::Pending, "IOC already settled");
+        if !order.execution.activated(quote.ask_paise) {
+            return Ok(());
+        }
+        if !order.execution.crosses(quote.ask_paise) {
+            self.cancel_pending("The eligible quote exceeded the buy limit; no shares filled.");
+            return Ok(());
+        }
+        if order.side == OrderSide::Buy
+            && quote.ask_paise > order.reserved_paise / order.requested_shares
+        {
+            self.cancel_pending(
+                "The eligible quote exceeded the reserved price; no shares filled.",
+            );
+            return Ok(());
+        }
         let side = match order.side {
             OrderSide::Buy => Side::Buy,
             OrderSide::Sell => Side::Sell,
@@ -561,7 +929,7 @@ impl StoredRun {
             let value = shares * price_paise;
             match order.side {
                 OrderSide::Buy => {
-                    ensure!(price_paise <= BUY_PRICE_CAP_PAISE);
+                    ensure!(value <= order.reserved_paise);
                     remaining.ask_shares -= shares;
                     self.view.position_shares += shares;
                     self.cash_delta_paise -= value;
@@ -606,8 +974,9 @@ impl StoredRun {
         Ok(())
     }
 
-    fn can_consume(&self) -> bool {
+    fn can_consume(&self, set: &RecordingSet) -> bool {
         self.active()
+            && self.has_source(set)
             && self.view.feed_status == FeedStatus::Available
             && (self.view.status != RunStatus::Paused || self.pending())
     }
@@ -621,6 +990,16 @@ impl StoredRun {
         spendable: i64,
     ) -> anyhow::Result<()> {
         self.cursor = index + 1;
+        let had_pending = self.pending();
+        if had_pending
+            && self.view.strategy.fixture().is_none()
+            && self
+                .view
+                .valuation_time
+                .is_some_and(|prior| frame.time - prior > chrono::TimeDelta::minutes(1))
+        {
+            self.cancel_pending("The scheduled paper order expired across a gap in the recording.");
+        }
         if self.pending() {
             self.execute(quote, remaining, frame.time)?;
         } else if self.view.status == RunStatus::Closing && self.view.position_shares > 0 {
@@ -631,41 +1010,24 @@ impl StoredRun {
                 Some(frame.time),
             );
             self.execute(quote, remaining, frame.time)?;
-        } else if self.view.status == RunStatus::Running
-            && match self.view.strategy {
-                Strategy::EntryOne => frame.entry_one,
-                Strategy::EntryTwo => frame.entry_two,
-            }
-            && quote.ask_paise <= self.view.strategy.entry_threshold()
-        {
-            let shares = self
-                .view
-                .requested_shares
-                .min(spendable / BUY_PRICE_CAP_PAISE);
-            if shares > 0 {
-                self.place(
-                    OrderSide::Buy,
-                    shares,
-                    shares * BUY_PRICE_CAP_PAISE,
-                    Some(frame.time),
-                );
-            } else {
-                let id = self.view.orders.len() as i64 + 1;
-                self.view.orders.push(Order {
-                    id,
-                    side: OrderSide::Buy,
-                    status: OrderStatus::Rejected,
-                    requested_shares: self.view.requested_shares,
-                    filled_shares: 0,
-                    canceled_shares: 0,
-                    reserved_paise: 0,
-                    fills: Vec::new(),
-                });
-                self.event(
-                    "orderRejected",
-                    "Available paper buying power could not fund one share.",
-                    Some(frame.time),
-                );
+        }
+        if !frame.close_only && self.view.status == RunStatus::Running && self.has_build() {
+            let decision = self.decision(frame, quote)?;
+            if !self.pending() && (!had_pending || self.view.strategy.fixture().is_none()) {
+                match decision {
+                    Some(OrderSide::Buy) => {
+                        self.reserve_buy(frame.time, quote.ask_paise, spendable)
+                    }
+                    Some(OrderSide::Sell) if self.view.position_shares > 0 => {
+                        self.place(
+                            OrderSide::Sell,
+                            self.view.position_shares,
+                            0,
+                            Some(frame.time),
+                        );
+                    }
+                    _ => {}
+                }
             }
         }
         self.mark(quote.bid_paise, frame.time);
@@ -680,7 +1042,129 @@ impl StoredRun {
         Ok(())
     }
 
+    fn decision(&mut self, frame: &Frame, quote: TopOfBook) -> anyhow::Result<Option<OrderSide>> {
+        if let Some((version, threshold)) = self.view.strategy.fixture() {
+            let ceiling = self
+                .view
+                .deployment
+                .as_ref()
+                .and_then(|plan| plan.parameters.get("entryCeilingPaise"))
+                .and_then(serde_json::Value::as_f64)
+                .map_or(threshold, |price| price as i64);
+            return Ok(recorded_entry::entry(
+                version,
+                frame.entry_one,
+                frame.entry_two,
+                quote.ask_paise,
+                ceiling,
+            )
+            .then_some(OrderSide::Buy));
+        }
+        let Some(close) = frame.close_paise else {
+            return Ok(None);
+        };
+        let Some((_, strategy)) = self.view.strategy.compiled() else {
+            return Ok(None);
+        };
+        let plan = self
+            .view
+            .deployment
+            .as_ref()
+            .context("Missing deployment plan")?;
+        let configured = (strategy.configure)(&plan.parameters);
+        let close_time = if self.live_key.is_some() {
+            DateTime::from_timestamp(frame.time.timestamp().div_euclid(60) * 60, 0)
+                .context("Invalid close timestamp")?
+        } else {
+            frame.time
+        };
+        let mut signal = match self.close_state.take() {
+            Some((prior, state)) if close_time - prior == chrono::TimeDelta::minutes(1) => {
+                (configured.restore)(state)?
+            }
+            _ => (configured.signal)(),
+        };
+        let decision = signal.on_close(close, self.view.position_shares.try_into()?);
+        self.close_state = Some((close_time, signal.checkpoint()?));
+        let (side, message) = match decision {
+            CloseDecision::WarmingUp { consecutive } => (
+                None,
+                format!("Warming up: {consecutive}/{} closes", configured.lookback),
+            ),
+            CloseDecision::Hold { reason, metrics } => (
+                None,
+                format!("{reason}. {}", serde_json::to_string(&metrics)?),
+            ),
+            CloseDecision::Order { side, metrics } => {
+                let order_side = match side {
+                    SignalSide::Buy => OrderSide::Buy,
+                    SignalSide::Sell => OrderSide::Sell,
+                };
+                (
+                    Some(order_side),
+                    format!("{side:?}. {}", serde_json::to_string(&metrics)?),
+                )
+            }
+        };
+        self.event("strategyDecision", message, Some(frame.time));
+        Ok(side)
+    }
+
+    fn minimum_buy_price(&self) -> i64 {
+        if self.view.strategy.fixture().is_some() {
+            BUY_PRICE_CAP_PAISE
+        } else {
+            1
+        }
+    }
+
+    fn reserve_buy(&mut self, time: DateTime<Utc>, ask: i64, spendable: i64) {
+        let execution = self
+            .view
+            .deployment
+            .as_ref()
+            .map_or(Execution::default(), |plan| plan.execution);
+        let price = if self.view.strategy.fixture().is_some() {
+            BUY_PRICE_CAP_PAISE
+        } else {
+            match execution {
+                Execution::Limit { limit_paise } | Execution::StopLimit { limit_paise, .. } => {
+                    limit_paise
+                }
+                Execution::StopMarket { trigger_paise } => ask.max(trigger_paise),
+                Execution::Market {} => ask,
+            }
+        };
+        let shares = self.view.requested_shares.min(spendable / price);
+        if shares > 0 {
+            self.place(OrderSide::Buy, shares, shares * price, Some(time));
+        } else {
+            let id = self.view.orders.len() as i64 + 1;
+            self.view.orders.push(Order {
+                id,
+                side: OrderSide::Buy,
+                status: OrderStatus::Rejected,
+                requested_shares: self.view.requested_shares,
+                filled_shares: 0,
+                canceled_shares: 0,
+                reserved_paise: 0,
+                fills: Vec::new(),
+                execution: self
+                    .view
+                    .deployment
+                    .as_ref()
+                    .map_or(Execution::Market {}, |plan| plan.execution),
+            });
+            self.event(
+                "orderRejected",
+                "Available paper buying power could not fund one share.",
+                Some(time),
+            );
+        }
+    }
+
     fn interrupt(&mut self, reason: &str, time: Option<DateTime<Utc>>) {
+        self.close_state = None;
         if self.view.status == RunStatus::Running {
             self.view.status = RunStatus::Paused;
         }
@@ -689,15 +1173,15 @@ impl StoredRun {
     }
 }
 
-struct ApiError(StatusCode, &'static str);
+struct ApiError(StatusCode, String);
 
 impl ApiError {
-    fn new(status: StatusCode, message: &'static str) -> Self {
-        Self(status, message)
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self(status, message.into())
     }
 
-    fn conflict(message: &'static str) -> Self {
-        Self(StatusCode::CONFLICT, message)
+    fn conflict(message: impl Into<String>) -> Self {
+        Self(StatusCode::CONFLICT, message.into())
     }
 }
 
@@ -706,7 +1190,7 @@ impl From<anyhow::Error> for ApiError {
         eprintln!("paper-run transaction: {error:#}");
         Self(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "Paper run could not be saved",
+            "Paper run could not be saved".into(),
         )
     }
 }
@@ -726,6 +1210,8 @@ impl IntoResponse for ApiError {
 pub(crate) fn routes(pool: PgPool) -> Router {
     Router::new()
         .route("/paper-runs", get(list).post(start))
+        .route("/paper-runs/review", post(review))
+        .route("/paper-runs/confirm", post(confirm))
         .route("/paper-runs/pause-all", post(pause_all))
         .route("/paper-runs/playback", post(reset_playback))
         .route("/paper-runs/{id}", get(detail))
@@ -782,7 +1268,11 @@ async fn save_playback(tx: &mut PgConnection, playback: &Playback) -> anyhow::Re
 
 async fn reset_playback(State(pool): State<PgPool>) -> Result<Json<RunsResponse>, ApiError> {
     let (mut tx, mut state) = load(&pool).await?;
-    if state.runs.iter().any(StoredRun::active) {
+    if state
+        .runs
+        .iter()
+        .any(|run| run.live_key.is_none() && run.active())
+    {
         return Err(ApiError::conflict(
             "Close the active runs before starting another recorded playback",
         ));
@@ -794,7 +1284,7 @@ async fn reset_playback(State(pool): State<PgPool>) -> Result<Json<RunsResponse>
         ..Playback::default()
     };
     for run in &mut state.runs {
-        if run.view.status == RunStatus::SoftClosed {
+        if run.live_key.is_none() && run.view.status == RunStatus::SoftClosed {
             run.view.feed_status = FeedStatus::Available;
             run.gap_unresolved = false;
             run.cursor = 0;
@@ -835,18 +1325,280 @@ async fn start(
     State(pool): State<PgPool>,
     Json(input): Json<Start>,
 ) -> Result<(StatusCode, Json<RunResponse>), ApiError> {
-    let (mut tx, mut state) = load(&pool).await?;
-    validate_allocation(input.allocation_paise, state.initial_cash)?;
-    if !(1..=MAX_SHARES).contains(&input.shares) {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "Shares must be between 1 and 100",
+    if input.strategy.fixture().is_none() || !is_fixture_recording(recording()) {
+        return Err(ApiError::conflict(
+            "Start this strategy from Strategies so the build and inputs can be reviewed",
         ));
     }
-    if !state.playback.started
-        || !state.playback.matches_current()
-        || state.playback.interrupted
-        || state.playback.entry_exhausted()
+    let sources = recording().sources.values().collect::<Vec<_>>();
+    create(&pool, input, None, &sources, None).await
+}
+
+struct Resolved<'a> {
+    strategy: Strategy,
+    parameters: serde_json::Map<String, serde_json::Value>,
+    sources: Vec<&'a Recording>,
+}
+
+impl Selection {
+    fn resolve<'a>(self, set: &'a RecordingSet) -> Result<Resolved<'a>, ApiError> {
+        let definition = strategies::definition(&self.strategy, self.version).ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, "Strategy version is unavailable")
+        })?;
+        let parameters = definition
+            .resolve(self.parameters)
+            .map_err(|message| ApiError::new(StatusCode::BAD_REQUEST, message))?;
+        if self.symbols.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Select at least one stock",
+            ));
+        }
+        if strategies::HISTORICAL.iter().any(|item| {
+            item.definition.id == definition.id && item.definition.version == definition.version
+        }) {
+            return Err(ApiError::conflict(format!(
+                "{}: no current source is connected for {}",
+                self.symbols.join(", "),
+                definition.requires
+            )));
+        }
+        let strategy = if definition.id == recorded_entry::DEFINITIONS[0].id {
+            match definition.version {
+                1 => Strategy::EntryOne,
+                2 => Strategy::EntryTwo,
+                _ => {
+                    return Err(ApiError::conflict(
+                        "The recorded fixture version is unavailable",
+                    ));
+                }
+            }
+        } else {
+            Strategy::Compiled(format!("{}@{}", definition.id, definition.version))
+        };
+        let symbols: BTreeSet<_> = self
+            .symbols
+            .iter()
+            .map(|symbol| format!("{symbol}.NSE"))
+            .collect();
+        if symbols.len() != self.symbols.len() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Select each stock only once",
+            ));
+        }
+        let mut sources = Vec::new();
+        let mut missing = Vec::new();
+        for instrument in &symbols {
+            match set.sources.get(instrument) {
+                Some(source) => sources.push(source),
+                None => missing.push(instrument.trim_end_matches(".NSE")),
+            }
+        }
+        if !missing.is_empty() {
+            return Err(ApiError::conflict(format!(
+                "{}: no paper quote source is connected. Connect a source in workspace configuration; deployment picks it automatically.",
+                missing.join(", ")
+            )));
+        }
+        if let Some((_, compiled)) = strategy.compiled() {
+            let required = (compiled.configure)(&parameters).lookback;
+            for tape in &sources {
+                let mut consecutive = 0;
+                let mut prior = None;
+                let mut longest = 0;
+                for frame in tape.frames.iter().take_while(|frame| !frame.close_only) {
+                    if frame.quote.is_none() {
+                        prior = None;
+                        consecutive = 0;
+                    } else if frame.close_paise.is_some() {
+                        consecutive = if prior
+                            .is_some_and(|time| frame.time - time == chrono::TimeDelta::minutes(1))
+                        {
+                            consecutive + 1
+                        } else {
+                            1
+                        };
+                        prior = Some(frame.time);
+                        longest = longest.max(consecutive);
+                    }
+                }
+                if longest < required {
+                    return Err(ApiError::conflict(format!(
+                        "{}: this recording has {longest} consecutive one-minute closes; {} needs {required} to warm up.",
+                        tape.instrument, definition.label
+                    )));
+                }
+            }
+        } else if strategy.fixture().is_none() {
+            return Err(ApiError::conflict(format!(
+                "{} has no compiled backtest evaluator",
+                definition.label
+            )));
+        } else if !is_fixture_recording(set) {
+            return Err(ApiError::conflict(
+                "The bundled synthetic fixture is not the configured paper recording",
+            ));
+        }
+        Ok(Resolved {
+            strategy,
+            parameters,
+            sources,
+        })
+    }
+}
+
+fn is_fixture_recording(tape: &RecordingSet) -> bool {
+    static HASH: OnceLock<String> = OnceLock::new();
+    tape.hash
+        == *HASH.get_or_init(|| {
+            format!(
+                "{:x}",
+                Sha256::digest(include_bytes!("paper_recording.json"))
+            )
+        })
+}
+
+#[derive(Deserialize)]
+struct Mode {
+    #[serde(default)]
+    replay: bool,
+}
+
+async fn review(
+    State(pool): State<PgPool>,
+    Query(mode): Query<Mode>,
+    Json(selection): Json<Selection>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let label =
+        strategies::definition(&selection.strategy, selection.version).map(|item| item.label);
+    if !mode.replay {
+        let review = live::review(&pool, selection).await?;
+        return Ok(Json(serde_json::json!({
+            "strategy": review.strategy.name(), "label": label, "fixture": false,
+            "parameters": review.parameters, "feedRevision": live::REVISION, "feedHash": review.hash,
+            "instrument": review.keys.keys().cloned().collect::<Vec<_>>().join(", "),
+            "sources": review.keys.keys().map(|instrument| serde_json::json!({
+                "instrument": instrument, "revision": live::REVISION
+            })).collect::<Vec<_>>(),
+            "build": review.strategy.build(), "incoming": true, "marketOpen": review.open,
+        })));
+    }
+    let tape = recording();
+    let Resolved {
+        strategy,
+        parameters,
+        sources,
+    } = selection.resolve(tape)?;
+    Ok(Json(serde_json::json!({
+        "strategy": strategy.name(),
+        "label": label,
+        "fixture": strategy.fixture().is_some(),
+        "parameters": parameters,
+        "instrument": sources.iter().map(|source| source.instrument.as_str()).collect::<Vec<_>>().join(", "),
+        "sources": sources.iter().map(|source| serde_json::json!({ "instrument": source.instrument, "revision": source.revision })).collect::<Vec<_>>(),
+        "feedRevision": tape.revision,
+        "feedHash": tape.hash,
+        "build": strategy.build(),
+    })))
+}
+
+async fn confirm(
+    State(pool): State<PgPool>,
+    Query(mode): Query<Mode>,
+    Json(input): Json<Confirm>,
+) -> Result<(StatusCode, Json<RunResponse>), ApiError> {
+    if !mode.replay {
+        let review = live::review(&pool, input.selection).await?;
+        if review.strategy.build() != Some(input.build.as_str()) || review.hash != input.feed_hash {
+            return Err(ApiError::conflict(
+                "The strategy build or live source changed. Reload deployment review.",
+            ));
+        }
+        input.execution.validate_buy(false)?;
+        let plan = PaperPlan {
+            build: input.build,
+            feed_hash: input.feed_hash,
+            parameters: review.parameters,
+            execution: input.execution,
+        };
+        return create(
+            &pool,
+            Start {
+                strategy: review.strategy,
+                allocation_paise: input.allocation_paise,
+                shares: input.shares,
+            },
+            Some(plan),
+            &review.sources.iter().collect::<Vec<_>>(),
+            Some((&review.keys, review.open)),
+        )
+        .await;
+    }
+    let tape = recording();
+    let Resolved {
+        strategy,
+        parameters,
+        sources,
+    } = input.selection.resolve(tape)?;
+    if strategy.build() != Some(input.build.as_str()) || input.feed_hash != tape.hash {
+        return Err(ApiError::conflict(
+            "The build or recording changed. Reload deployment review.",
+        ));
+    }
+    let fixture = strategy.fixture().is_some();
+    input.execution.validate_buy(fixture)?;
+    if fixture && input.allocation_paise < BUY_PRICE_CAP_PAISE {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Allocate at least ₹1,520 to cover one share at the synthetic price cap",
+        ));
+    }
+    let plan = PaperPlan {
+        build: input.build,
+        feed_hash: input.feed_hash,
+        parameters,
+        execution: input.execution,
+    };
+    create(
+        &pool,
+        Start {
+            strategy,
+            allocation_paise: input.allocation_paise,
+            shares: input.shares,
+        },
+        Some(plan),
+        &sources,
+        None,
+    )
+    .await
+}
+
+async fn create(
+    pool: &PgPool,
+    input: Start,
+    deployment: Option<PaperPlan>,
+    sources: &[&Recording],
+    incoming: Option<(&BTreeMap<String, String>, bool)>,
+) -> Result<(StatusCode, Json<RunResponse>), ApiError> {
+    let (mut tx, mut state) = load(pool).await?;
+    validate_allocation(input.allocation_paise, state.initial_cash)?;
+    let maximum = if input.strategy.fixture().is_some() {
+        MAX_SHARES
+    } else {
+        i64::from(i32::MAX)
+    };
+    if !(1..=maximum).contains(&input.shares) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("Shares must be between 1 and {maximum}"),
+        ));
+    }
+    if incoming.is_none()
+        && (!state.playback.started
+            || !state.playback.matches_current()
+            || state.playback.interrupted
+            || state.playback.entry_exhausted())
     {
         return Err(ApiError::conflict(
             "Start or resume a recorded playback before joining",
@@ -861,20 +1613,77 @@ async fn start(
             "This strategy already has an active paper run",
         ));
     }
-    let mut run = StoredRun::new(input);
-    run.cursor = state.playback.cursor;
-    run.view.id = sqlx::query_scalar(
-        "INSERT INTO paper_runs (strategy, strategy_active, state)
-         VALUES ($1, true, '{}'::jsonb) RETURNING id",
-    )
-    .bind(run.view.strategy.name())
-    .fetch_one(&mut *tx)
-    .await?;
-    let id = run.view.id;
-    save(&mut tx, &run).await?;
+    if incoming.is_none() {
+        let next_time = recording().frames[state.playback.cursor].time;
+        for source in sources {
+            if !source
+                .frames
+                .iter()
+                .any(|frame| frame.time >= next_time && !frame.close_only && frame.quote.is_some())
+            {
+                return Err(ApiError::conflict(format!(
+                    "{}: no entry quotes remain in this playback. Restart the recording.",
+                    source.instrument
+                )));
+            }
+        }
+    }
+    let count = sources.len() as i64;
+    if input.allocation_paise < count {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Allocate at least one paise per stock",
+        ));
+    }
+    let mut first = None;
+    for (index, source) in sources.iter().enumerate() {
+        let allocation_paise = input.allocation_paise / count
+            + i64::from((index as i64) < input.allocation_paise % count);
+        let mut run = StoredRun::new(Start {
+            strategy: input.strategy.clone(),
+            allocation_paise,
+            shares: input.shares,
+        });
+        if let Some((keys, open)) = incoming {
+            run.live_key = keys.get(&source.instrument).cloned();
+            run.view.feed_status = if open {
+                FeedStatus::WaitingForData
+            } else {
+                FeedStatus::WaitingForMarket
+            };
+            run.view.events.clear();
+            run.event("runStarted", "Paper deployment pinned to incoming Upstox quotes. Waiting for fresh market inputs.", None);
+        } else {
+            run.cursor = state.playback.cursor;
+        }
+        run.view.instrument.clone_from(&source.instrument);
+        run.view.feed_revision.clone_from(&source.revision);
+        run.view.deployment = deployment.clone().map(|mut plan| {
+            plan.feed_hash.clone_from(&source.hash);
+            plan
+        });
+        let key = if input.strategy.fixture().is_some() {
+            input.strategy.name().to_owned()
+        } else {
+            format!("{}/{}", input.strategy.name(), source.instrument)
+        };
+        run.view.id = sqlx::query_scalar(
+            "INSERT INTO paper_runs (strategy, strategy_active, state)
+             VALUES ($1, true, '{}'::jsonb) RETURNING id",
+        )
+        .bind(key)
+        .fetch_one(&mut *tx)
+        .await?;
+        let leader = *first.get_or_insert(run.view.id);
+        run.view.pool_run_id = (count > 1).then_some(leader);
+        save(&mut tx, &run).await?;
+        state.runs.push(run);
+    }
     tx.commit().await?;
-    state.runs.push(run);
-    Ok((StatusCode::CREATED, Json(state.one(id)?)))
+    Ok((
+        StatusCode::CREATED,
+        Json(state.one(first.expect("review resolved sources"))?),
+    ))
 }
 
 async fn pause_all(State(pool): State<PgPool>) -> Result<Json<RunsResponse>, ApiError> {
@@ -906,33 +1715,53 @@ async fn change(
         .position(|run| run.view.id == id)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Paper run was not found"))?;
     let run = &state.runs[index];
-    let exposure_before_order = state.strategy_exposure(run.view.strategy) - run.view.blocked_paise;
+    let exposure_before_order =
+        state.strategy_exposure(&run.view.strategy, &run.view.instrument) - run.view.blocked_paise;
     if let Some(amount) = change.allocation_paise {
         validate_allocation(amount, state.initial_cash)?;
     }
     let action = change.action;
-    if matches!(action, Action::Resume | Action::SquareOff) && !state.playback.matches_current() {
+    if matches!(action, Action::Resume) && run.view.status == RunStatus::Paused && !run.has_build()
+    {
+        return Err(ApiError::conflict(
+            "The pinned strategy build is unavailable. You can still close the run.",
+        ));
+    }
+    let incoming = run.live_key.is_some();
+    if !incoming
+        && matches!(action, Action::Resume | Action::SquareOff)
+        && (!state.playback.matches_current() || !run.has_recording())
+    {
         return Err(ApiError::conflict(
             "The pinned quote recording is unavailable. Soft close the run to retain its holdings",
         ));
     }
     let run = &mut state.runs[index];
-    if matches!(action, Action::Reconcile | Action::Resume) && run.cursor < state.playback.cursor {
+    if !incoming
+        && matches!(action, Action::Reconcile | Action::Resume)
+        && run.cursor < state.playback.cursor
+    {
         run.gap_unresolved = true;
     }
     apply_change(run, change, exposure_before_order)?;
-    if matches!(action, Action::Resume) {
+    if incoming && matches!(action, Action::Resume) {
+        run.close_state = None;
+        run.view.feed_status = FeedStatus::WaitingForData;
+    } else if matches!(action, Action::Resume) {
         if run.gap_unresolved {
             run.cancel_pending(
                 "Canceled the undispatched IOC after its scheduled quote passed during the pause.",
             );
             run.gap_unresolved = false;
         }
+        if run.cursor != state.playback.cursor {
+            run.close_state = None;
+        }
         run.cursor = state.playback.cursor;
         state.playback.interrupted = false;
         save_playback(&mut tx, &state.playback).await?;
     }
-    if matches!(action, Action::SquareOff) && run.view.status == RunStatus::Closing {
+    if !incoming && matches!(action, Action::SquareOff) && run.view.status == RunStatus::Closing {
         if state.playback.interrupted {
             run.view.feed_status = FeedStatus::Interrupted;
         } else if run.view.status == RunStatus::Closing
@@ -980,13 +1809,24 @@ fn apply_change(
     }
     if matches!(change.action, Action::Resume)
         && run.view.status == RunStatus::Paused
-        && run.view.allocation_paise - exposure_before_order < BUY_PRICE_CAP_PAISE
+        && run.view.allocation_paise - exposure_before_order < run.minimum_buy_price()
     {
         return Err(ApiError::conflict(
             "Increase the strategy allocation before resuming",
         ));
     }
     match change.action {
+        Action::CancelOrder
+            if run.pending()
+                && run.view.orders.last().map(|order| order.id) == change.expected_order_id =>
+        {
+            run.cancel_pending("The trader canceled the pending paper order.");
+        }
+        Action::CancelOrder => {
+            return Err(ApiError::conflict(
+                "That paper order is no longer open. Refresh before trying again.",
+            ));
+        }
         Action::Pause if run.view.status == RunStatus::Running => {
             run.view.status = RunStatus::Paused;
             run.event(
@@ -1011,14 +1851,17 @@ fn apply_change(
             if matches!(run.view.status, RunStatus::Paused | RunStatus::Closing)
                 && matches!(
                     run.view.feed_status,
-                    FeedStatus::Available | FeedStatus::AwaitingReview
+                    FeedStatus::Available
+                        | FeedStatus::AwaitingReview
+                        | FeedStatus::WaitingForMarket
+                        | FeedStatus::WaitingForData
                 ) =>
         {
             if run.view.status == RunStatus::Paused {
                 run.view.status = RunStatus::Running;
             }
             run.view.feed_status = FeedStatus::Available;
-            run.event("runResumed", "Recorded quote processing resumed.", None);
+            run.event("runResumed", "Paper quote processing resumed.", None);
         }
         Action::SoftClose if run.active() => {
             run.cancel_pending("Canceled the undispatched IOC and released its reservation.");
@@ -1056,7 +1899,7 @@ fn apply_change(
                 }
                 run.event(
                     "squareOffStarted",
-                    "Square-off will use upcoming recorded bids for this run's shares.",
+                    "Square-off will use upcoming eligible bids for this run's shares.",
                     None,
                 );
             }
@@ -1073,18 +1916,20 @@ fn apply_change(
             run.view.allocation_paise = allocation;
             let remaining = (allocation - exposure_before_order).max(0);
             if run.pending() && run.view.blocked_paise > remaining {
-                let new_shares = remaining / BUY_PRICE_CAP_PAISE;
+                let order = run.view.orders.last().expect("pending order exists");
+                let price = order.reserved_paise / order.requested_shares;
+                let new_shares = remaining / price;
                 if new_shares == 0 {
                     run.cancel_pending("Allocation reduction canceled the undispatched buy.");
                 } else {
                     let order = run.view.orders.last_mut().expect("pending order exists");
                     order.requested_shares = new_shares;
-                    order.reserved_paise = new_shares * BUY_PRICE_CAP_PAISE;
+                    order.reserved_paise = new_shares * price;
                     run.view.blocked_paise = order.reserved_paise;
                     run.event("orderAmended", format!("Allocation reduction resized the undispatched buy to {new_shares} shares."), None);
                 }
             }
-            if remaining < BUY_PRICE_CAP_PAISE {
+            if remaining < run.minimum_buy_price() {
                 run.view.status = RunStatus::Paused;
             }
             run.event(
@@ -1105,23 +1950,39 @@ fn apply_change(
 pub(crate) async fn start_worker(pool: PgPool) -> anyhow::Result<()> {
     let (mut tx, mut state) = load(&pool).await?;
     for run in &mut state.runs {
-        if run.active() && !state.playback.matches_current() {
+        let mut changed = false;
+        if run.view.status == RunStatus::Running && !run.has_build() {
+            run.view.status = RunStatus::Paused;
+            run.event(
+                "buildUnavailable",
+                "The pinned strategy build is unavailable. This run can still be closed.",
+                None,
+            );
+            changed = true;
+        }
+        if run.live_key.is_none()
+            && run.active()
+            && (!state.playback.matches_current() || !run.has_recording())
+        {
             run.interrupt("The pinned quote recording is unavailable. Soft close to keep the existing evidence and positions.", None);
-            save(&mut tx, run).await?;
+            changed = true;
         } else if run.active() && run.view.feed_status == FeedStatus::Available {
+            run.gap_unresolved |= run.pending();
             run.interrupt("Paper worker restarted. Review the committed cursor, orders, and reservations before resuming.", None);
+            changed = true;
+        }
+        if changed {
             save(&mut tx, run).await?;
         }
     }
-    if state
-        .runs
-        .iter()
-        .any(|run| run.active() && run.view.feed_status == FeedStatus::Interrupted)
-    {
+    if state.runs.iter().any(|run| {
+        run.live_key.is_none() && run.active() && run.view.feed_status == FeedStatus::Interrupted
+    }) {
         state.playback.interrupted = true;
         save_playback(&mut tx, &state.playback).await?;
     }
     tx.commit().await?;
+    tokio::spawn(live::worker(pool.clone()));
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(PAUSE_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1137,11 +1998,13 @@ pub(crate) async fn start_worker(pool: PgPool) -> anyhow::Result<()> {
 
 async fn tick(pool: &PgPool) -> anyhow::Result<()> {
     let (mut tx, mut state) = load(pool).await?;
+    let cursor = state.playback.cursor;
     let changed = state.advance()?;
-    if !changed.is_empty() {
-        for index in changed {
-            save(&mut tx, &state.runs[index]).await?;
-        }
+    let dirty = cursor != state.playback.cursor || !changed.is_empty();
+    for index in changed {
+        save(&mut tx, &state.runs[index]).await?;
+    }
+    if dirty {
         save_playback(&mut tx, &state.playback).await?;
     }
     tx.commit().await?;
@@ -1150,26 +2013,33 @@ async fn tick(pool: &PgPool) -> anyhow::Result<()> {
 
 impl AccountState {
     fn advance(&mut self) -> anyhow::Result<Vec<usize>> {
+        self.advance_recordings(recording())
+    }
+
+    fn advance_recordings(&mut self, set: &RecordingSet) -> anyhow::Result<Vec<usize>> {
         let mut changed = Vec::new();
         if !self.playback.started
-            || !self.playback.matches_current()
+            || !self.playback.matches(set)
             || self.playback.interrupted
-            || !self.runs.iter().any(StoredRun::can_consume)
+            || !self.runs.iter().any(|run| run.can_consume(set))
         {
             return Ok(changed);
         }
         let index = self.playback.cursor;
-        let frame = recording().frames.get(index);
-        if frame.is_none_or(|frame| {
-            frame.close_only
+        let frame = set.frames.get(index);
+        if frame.is_none()
+            || (index >= set.entry_end
                 && !self
                     .runs
                     .iter()
-                    .any(|run| run.view.status == RunStatus::Closing && run.can_consume())
-        }) {
+                    .any(|run| run.view.status == RunStatus::Closing && run.can_consume(set)))
+        {
             for (run_index, run) in self.runs.iter_mut().enumerate() {
-                if run.can_consume() {
+                if run.can_consume(set) {
                     run.view.feed_status = FeedStatus::Exhausted;
+                    run.cancel_pending(
+                        "Canceled the pending paper order because the recording ended.",
+                    );
                     run.event(
                         "recordingEnded",
                         "Entry playback reached the end of the recording.",
@@ -1182,10 +2052,18 @@ impl AccountState {
         }
         let frame = frame.expect("remaining frame");
         self.playback.cursor += 1;
-        let Some(quote) = frame.quote else {
+        if self.runs.iter().any(|run| {
+            run.can_consume(set)
+                && set
+                    .at(frame, &run.view.instrument)
+                    .is_some_and(|frame| frame.quote.is_none())
+        }) {
             self.playback.interrupted = true;
             for (run_index, run) in self.runs.iter_mut().enumerate() {
-                if run.active() && run.view.feed_status == FeedStatus::Available {
+                if run.live_key.is_none()
+                    && run.active()
+                    && run.view.feed_status == FeedStatus::Available
+                {
                     run.cursor = self.playback.cursor;
                     run.gap_unresolved = true;
                     let message = if run.pending() {
@@ -1198,15 +2076,31 @@ impl AccountState {
                 }
             }
             return Ok(changed);
-        };
-        self.playback.latest_quote_time = Some(frame.time);
-        let mut remaining = quote;
+        }
+        let mut books = BTreeMap::new();
         for run_index in 0..self.runs.len() {
             let run = &self.runs[run_index];
-            if run.can_consume() {
+            let Some(observation) = set.at(frame, &run.view.instrument) else {
+                continue;
+            };
+            let Some(quote) = observation.quote else {
+                continue;
+            };
+            if run.can_consume(set) {
+                if observation.close_only && run.view.status != RunStatus::Closing {
+                    continue;
+                }
+                self.playback.latest_quote_time = Some(frame.time);
+                let remaining = books.entry(run.view.instrument.clone()).or_insert(quote);
                 let spendable = self.spendable(run, self.balance().available_paise);
-                self.runs[run_index].apply_frame(frame, index, quote, &mut remaining, spendable)?;
-            } else if run.view.position_shares > 0 {
+                self.runs[run_index].apply_frame(
+                    observation,
+                    index,
+                    quote,
+                    remaining,
+                    spendable,
+                )?;
+            } else if run.has_source(set) && run.view.position_shares > 0 {
                 self.runs[run_index].mark(quote.bid_paise, frame.time);
             } else {
                 continue;
@@ -1251,10 +2145,384 @@ mod tests {
                 expected_position_shares: Some(run.view.position_shares),
                 expected_blocked_paise: Some(run.view.blocked_paise),
                 expected_event_count: Some(run.view.events.len()),
+                expected_order_id: None,
             },
             run.cost_paise,
         )
         .is_ok()
+    }
+
+    #[test]
+    fn paper_execution_types_use_only_eligible_recorded_quotes() {
+        let cases = [
+            (Execution::Market {}, OrderStatus::Partial, 8),
+            (
+                Execution::Limit {
+                    limit_paise: 150_000,
+                },
+                OrderStatus::Canceled,
+                0,
+            ),
+            (
+                Execution::Limit {
+                    limit_paise: 150_050,
+                },
+                OrderStatus::Partial,
+                8,
+            ),
+            (
+                Execution::StopLimit {
+                    trigger_paise: 150_000,
+                    limit_paise: 150_000,
+                },
+                OrderStatus::Canceled,
+                0,
+            ),
+            (
+                Execution::StopMarket {
+                    trigger_paise: 150_050,
+                },
+                OrderStatus::Partial,
+                8,
+            ),
+            (
+                Execution::StopMarket {
+                    trigger_paise: 150_100,
+                },
+                OrderStatus::Pending,
+                0,
+            ),
+        ];
+        for (execution, expected, shares) in cases {
+            assert!(execution.validate_buy(true).is_ok());
+            let mut run = test_run(Strategy::EntryOne);
+            run.view.deployment = Some(PaperPlan {
+                build: recorded_entry::build().into(),
+                feed_hash: recording().hash.clone(),
+                parameters: serde_json::Map::new(),
+                execution,
+            });
+            let mut state = account(vec![run]);
+            state.advance().unwrap();
+            let checkpoint = serde_json::to_string(&state.runs[0]).unwrap();
+            state.runs[0] = serde_json::from_str(&checkpoint).unwrap();
+            state.advance().unwrap();
+            let run = &state.runs[0];
+            assert_eq!(run.view.position_shares, shares, "{execution:?}");
+            assert!(run.view.orders[0].status == expected, "{execution:?}");
+            assert_eq!(run.view.blocked_paise > 0, expected == OrderStatus::Pending);
+        }
+        assert!(
+            Execution::Limit {
+                limit_paise: 150_001
+            }
+            .validate_buy(true)
+            .is_err()
+        );
+        assert!(
+            Execution::StopLimit {
+                trigger_paise: 150_050,
+                limit_paise: 150_000
+            }
+            .validate_buy(true)
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<Execution>(r#"{"type":"market","limitPaise":150000}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn discovered_sma_trades_bel_from_closes_and_fills_on_later_quotes() -> anyhow::Result<()> {
+        use serde_json::json;
+        let start = DateTime::parse_from_rfc3339("2026-01-06T03:46:00Z")?.to_utc();
+        let frames = [100, 100, 100, 100, 90, 120, 120, 80, 80]
+            .into_iter()
+            .enumerate()
+            .map(|(i, price)| json!({
+                "time": start + chrono::TimeDelta::minutes(i as i64),
+                "closePaise": price * 100,
+                "quote": {"bidPaise": 10000, "askPaise": 10000, "bidShares": 10, "askShares": 10}
+            }))
+            .collect::<Vec<_>>();
+        let tape = parse_recording(&serde_json::to_vec(&json!({
+            "revision": "bel-test", "instrument": "BEL.NSE", "frames": frames
+        }))?)?;
+        let selection = || {
+            serde_json::from_value::<Selection>(json!({
+                "strategy": "infosys-sma-cross-v1", "version": 1, "symbols": ["BEL"],
+                "parameters": {"fastPeriod": 2, "slowPeriod": 5}
+            }))
+            .unwrap()
+        };
+        let error = selection().resolve(recording()).err().unwrap();
+        assert_eq!(error.0, StatusCode::CONFLICT);
+        assert!(error.1.contains("BEL: no paper quote source"));
+        let set = RecordingSet::new(vec![tape])?;
+        let Resolved {
+            strategy,
+            parameters,
+            sources,
+        } = selection()
+            .resolve(&set)
+            .map_err(|error| anyhow!(error.1))?;
+        let tape = sources[0];
+        let build = strategy.build().unwrap().to_owned();
+        let mut run = test_run(strategy);
+        run.view.deployment = Some(PaperPlan {
+            build,
+            feed_hash: tape.hash.clone(),
+            parameters,
+            execution: Execution::Market {},
+        });
+        for (i, frame) in tape.frames.iter().enumerate() {
+            let quote = frame.quote.unwrap();
+            let mut remaining = quote;
+            run.apply_frame(frame, i, quote, &mut remaining, 100_000)?;
+            match i {
+                0..=4 => assert!(run.view.orders.is_empty()),
+                5 | 7 => assert!(run.pending()),
+                6 => assert_eq!(run.view.position_shares, 10),
+                8 => assert_eq!(run.view.position_shares, 0),
+                _ => unreachable!(),
+            }
+            run = serde_json::from_slice(&serde_json::to_vec(&run)?)?;
+        }
+        assert_eq!(run.view.orders[0].fills[0].quote_time, tape.frames[6].time);
+        assert_eq!(run.view.orders[1].fills[0].quote_time, tape.frames[8].time);
+        assert_eq!(
+            run.view
+                .events
+                .iter()
+                .filter(|event| event.kind == "strategyDecision")
+                .count(),
+            9
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pool_resolves_and_matches_each_stock_against_its_own_quotes() -> anyhow::Result<()> {
+        use serde_json::json;
+        let start = DateTime::parse_from_rfc3339("2026-01-06T03:46:00Z")?.to_utc();
+        let tape = |instrument: &str, price: i64, size: i64, offset: i64| {
+            let frames: Vec<_> = [100, 100, 100, 100, 90, 120, 120]
+                .into_iter().enumerate().flat_map(|(i, close)| {
+                    // Extra quote-only ticks on the second source do not interrupt the first.
+                    let time = start + chrono::TimeDelta::seconds(i as i64 * 60);
+                    let quote = json!({"bidPaise": price, "askPaise": price, "bidShares": size, "askShares": size});
+                    let mut frames = vec![json!({"time": time, "closePaise": close * 100, "quote": quote})];
+                    if offset > 0 {
+                        frames.push(json!({"time": time + chrono::TimeDelta::seconds(offset), "quote": quote}));
+                    }
+                    frames
+                }).collect();
+            parse_recording(&serde_json::to_vec(&json!({
+                "revision": format!("{instrument}-test"), "instrument": instrument, "frames": frames
+            }))?)
+        };
+        let set = RecordingSet::new(vec![
+            tape("ADANIPORTS.NSE", 10000, 3, 0)?,
+            tape("TITAN.NSE", 25000, 7, 5)?,
+        ])?;
+        let selection: Selection = serde_json::from_value(json!({
+            "strategy": "infosys-sma-cross-v1", "version": 1, "symbols": ["TITAN", "ADANIPORTS"],
+            "parameters": {"fastPeriod": 2, "slowPeriod": 5}
+        }))?;
+        let Resolved {
+            strategy,
+            parameters,
+            sources,
+        } = selection.resolve(&set).map_err(|err| anyhow!(err.1))?;
+        let build = strategy.build().unwrap().to_owned();
+        let runs = sources
+            .into_iter()
+            .map(|source| {
+                let mut run = test_run(strategy.clone());
+                run.view.instrument.clone_from(&source.instrument);
+                run.view.feed_revision.clone_from(&source.revision);
+                run.view.deployment = Some(PaperPlan {
+                    build: build.clone(),
+                    parameters: parameters.clone(),
+                    feed_hash: source.hash.clone(),
+                    execution: Execution::Market {},
+                });
+                run
+            })
+            .collect();
+        let mut state = account(runs);
+        state.playback.revision = Some(set.revision.clone());
+        state.playback.hash = Some(set.hash.clone());
+        for _ in &set.frames {
+            state.advance_recordings(&set)?;
+        }
+        assert!(!state.playback.interrupted);
+        for (run, price, size) in [(&state.runs[0], 10000, 3), (&state.runs[1], 25000, 7)] {
+            let fill = &run.view.orders[0].fills[0];
+            assert_eq!((fill.price_paise, fill.shares), (price, size));
+            assert_eq!(run.view.position_shares, size);
+        }
+        assert_eq!(
+            state.balance().cash_paise,
+            10_000_000 - 3 * 10000 - 7 * 25000
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deployment_review_and_confirmation_check_the_compiled_selection() -> anyhow::Result<()>
+    {
+        use axum::body::{Body, to_bytes};
+        use axum::http::Request;
+        use serde_json::{Value, json};
+        use tower::ServiceExt;
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/trend_buddy")?;
+        let api = crate::app(pool, crate::auth::Auth::Local);
+        let post = |path: &str, value: Value| {
+            Request::post(path)
+                .header("Host", "127.0.0.1:8080")
+                .header("Content-Type", "application/json")
+                .body(Body::from(value.to_string()))
+        };
+        let mut selection = json!({
+            "strategy": "recorded-infosys-entry", "version": 2, "symbols": ["INFY"], "parameters": {}
+        });
+        let response = api
+            .clone()
+            .oneshot(post(
+                "/api/paper-runs/review?replay=true",
+                selection.clone(),
+            )?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let review: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+        assert_eq!(
+            review["parameters"]["entryCeilingPaise"].as_f64(),
+            Some(150_050.)
+        );
+        assert_eq!(review["instrument"], "INFY.NSE");
+
+        let stale = json!({
+            "selection": selection, "build": "old-build", "feedHash": review["feedHash"],
+            "allocationPaise": 5_000_000, "shares": 20, "execution": {"type": "market"}
+        });
+        let response = api
+            .clone()
+            .oneshot(post("/api/paper-runs/confirm?replay=true", stale)?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        selection["symbols"] = json!(["RELIANCE"]);
+        let response = api
+            .oneshot(post("/api/paper-runs/review?replay=true", selection)?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        Ok(())
+    }
+
+    #[sqlx::test]
+    #[ignore = "requires a TimescaleDB DATABASE_URL with permission to create test databases"]
+    async fn confirmed_run_persists_pin_fills_and_explicit_cancellation(
+        pool: PgPool,
+    ) -> anyhow::Result<()> {
+        use axum::body::{Body, to_bytes};
+        use axum::http::Request;
+        use serde_json::{Value, json};
+        use tower::ServiceExt;
+
+        let api = crate::app(pool.clone(), crate::auth::Auth::Local);
+        let request = |method, path: &str, value: Value| {
+            let api = api.clone();
+            let path = path.to_owned();
+            async move {
+                let response = api
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(path)
+                            .header("Host", "127.0.0.1:8080")
+                            .header("Content-Type", "application/json")
+                            .body(Body::from(value.to_string()))?,
+                    )
+                    .await?;
+                let status = response.status();
+                let bytes = to_bytes(response.into_body(), 64 * 1024).await?;
+                anyhow::Ok((status, serde_json::from_slice::<Value>(&bytes)?))
+            }
+        };
+        let (status, _) = request("POST", "/api/paper-runs/playback", Value::Null).await?;
+        assert_eq!(status, StatusCode::OK);
+        let selection = json!({
+            "strategy": "recorded-infosys-entry", "version": 1, "symbols": ["INFY"],
+            "parameters": {"entryCeilingPaise": 150_025},
+        });
+        let (status, reviewed) = request(
+            "POST",
+            "/api/paper-runs/review?replay=true",
+            selection.clone(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let confirmation = json!({
+            "selection": selection, "build": reviewed["build"], "feedHash": reviewed["feedHash"],
+            "allocationPaise": 6_000_000, "shares": 20,
+            "execution": {"type": "stopMarket", "triggerPaise": 150_050}
+        });
+        let (status, started) = request(
+            "POST",
+            "/api/paper-runs/confirm?replay=true",
+            confirmation.clone(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{started}");
+        let (status, _) =
+            request("POST", "/api/paper-runs/confirm?replay=true", confirmation).await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let id = started["run"]["id"].as_i64().unwrap();
+
+        // Each tick loads persisted state and commits without any browser request.
+        tick(&pool).await?;
+        tick(&pool).await?;
+        tick(&pool).await?;
+        let detail = format!("/api/paper-runs/{id}");
+        let (status, fetched) = request("GET", detail.as_str(), Value::Null).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fetched["run"]["deployment"]["build"], reviewed["build"]);
+        assert_eq!(
+            fetched["run"]["deployment"]["feedHash"],
+            reviewed["feedHash"]
+        );
+        assert_eq!(
+            fetched["run"]["deployment"]["parameters"]["entryCeilingPaise"],
+            150_025
+        );
+        assert_eq!(fetched["run"]["orders"][0]["filledShares"], 8);
+        assert_eq!(fetched["run"]["orders"][0]["canceledShares"], 12);
+        assert_eq!(fetched["run"]["orders"][1]["status"], "pending");
+        let actions = format!("{detail}/actions");
+        let (status, _) = request(
+            "POST",
+            actions.as_str(),
+            json!({
+                "action": "cancelOrder", "expectedOrderId": 1
+            }),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, canceled) = request(
+            "POST",
+            actions.as_str(),
+            json!({
+                "action": "cancelOrder", "expectedOrderId": 2
+            }),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(canceled["run"]["positionShares"], 8);
+        assert_eq!(canceled["run"]["blockedPaise"], 0);
+        assert_eq!(canceled["run"]["orders"][1]["status"], "canceled");
+        Ok(())
     }
 
     #[test]

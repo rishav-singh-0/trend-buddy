@@ -12,7 +12,8 @@ use tokio::{io::AsyncWriteExt, process::Command};
 use trend_buddy_strategy_core::settings::{CATALOG, Definition};
 
 mod discovered;
-pub(crate) use discovered::{DISCOVERED, HISTORICAL};
+pub(crate) mod recorded_entry;
+pub(crate) use discovered::{CLOSE_BUILDS, DISCOVERED, HISTORICAL};
 
 pub(crate) const SMA: &str = "infosys-sma-cross-v1";
 
@@ -22,6 +23,7 @@ fn catalog() -> impl Iterator<Item = &'static Definition> {
         .map(|strategy| &strategy.definition)
         .chain(HISTORICAL.iter().map(|item| item.definition))
         .chain(CATALOG)
+        .chain(recorded_entry::DEFINITIONS)
 }
 
 pub(crate) fn definition(id: &str, version: u32) -> Option<&'static Definition> {

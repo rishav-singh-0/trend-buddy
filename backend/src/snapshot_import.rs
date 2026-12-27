@@ -1,3 +1,6 @@
+mod provider_history;
+pub(crate) use provider_history::pin_history;
+
 use std::collections::BTreeMap;
 use std::ops::{Bound, Range};
 use std::time::SystemTime;
@@ -11,9 +14,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256, digest::Output};
 use sqlx::postgres::types::PgRange;
-use sqlx::{FromRow, PgConnection, PgPool, Postgres, QueryBuilder, Transaction};
+use sqlx::{FromRow, PgConnection, PgPool, Postgres, QueryBuilder};
 
 use crate::market_data::{self, StoredCandle};
+
+mod time_series;
+pub(crate) use time_series::pin_range;
 
 const MINUTE: i64 = 60;
 use trend_buddy_strategy_core::intraday::REGULAR_MINUTES;
@@ -26,6 +32,13 @@ const LAST_VERIFIED_DAY: u32 = 30;
 const DEFAULT_PRICE_SCALE: i16 = 6;
 const RECORDED_SOURCE: &str = "recorded-demo";
 const RECORDED_POLICY: &str = "synthetic";
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportOptions {
+    #[serde(default)]
+    assign_history: bool,
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -272,10 +285,16 @@ pub(crate) type ApiError = (StatusCode, Json<ErrorBody>);
 
 pub async fn publish(
     State(pool): State<PgPool>,
+    Query(options): Query<ImportOptions>,
     payload: Result<Json<Upload>, JsonRejection>,
 ) -> Result<(StatusCode, Json<PublishedSnapshot>), ApiError> {
     let Json(upload) = payload.map_err(|error| api_error(error.status(), error.body_text()))?;
     let (inputs, range) = validate_upload(&upload)?;
+    if options.assign_history && range.is_none() {
+        return Err(invalid(
+            "Import a candle range with a verified calendar to assign a backtest source",
+        ));
+    }
     let registration = upload
         .instrument
         .as_ref()
@@ -380,15 +399,29 @@ pub async fn publish(
         adjustment_policy: upload.adjustment_policy,
         price_scale: series.price_scale,
     };
-    publish_revision(
-        transaction,
+    let published = publish_revision(
+        &mut transaction,
         series.id,
         metadata,
         session_candles,
         range,
         None,
+        None,
     )
-    .await
+    .await?;
+    if options.assign_history {
+        sqlx::query(
+            "INSERT INTO instrument_history_assignments (instrument_id, series_id) VALUES ($1, $2)
+             ON CONFLICT (instrument_id) DO UPDATE SET series_id = EXCLUDED.series_id",
+        )
+        .bind(instrument.id)
+        .bind(series.id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(database_error)?;
+    }
+    transaction.commit().await.map_err(database_error)?;
+    Ok(published)
 }
 
 #[derive(Deserialize)]
@@ -433,7 +466,7 @@ pub async fn publish_archive(
             "An archive publication supports up to 2192 calendar dates",
         ));
     }
-    let schedule = declared_schedule(&input.calendar, first, last)?;
+    let schedule = declared_schedule(&input.calendar, first..=last, false)?;
     let mut days = Vec::with_capacity(schedule.len());
     let mut sessions = Vec::new();
     for (date, session) in schedule {
@@ -520,30 +553,43 @@ pub async fn publish_archive(
         revision: revision.to_ascii_lowercase(),
         exclusions,
     };
-    publish_revision(
-        transaction,
+    let published = publish_revision(
+        &mut transaction,
         stored.series_id,
         stored.metadata,
         sessions,
         Some(coverage),
         Some(lineage),
+        None,
     )
-    .await
+    .await?;
+    transaction.commit().await.map_err(database_error)?;
+    Ok(published)
 }
 
 async fn publish_revision(
-    mut transaction: Transaction<'_, Postgres>,
+    connection: &mut PgConnection,
     series_id: i64,
     metadata: SnapshotMetadata,
     sessions: Vec<(Session, Vec<StoredCandle>)>,
     range: Option<RangeCoverage>,
     archive: Option<ArchiveLineage>,
+    pinned_calendar_ids: Option<&BTreeMap<NaiveDate, String>>,
 ) -> Result<(StatusCode, Json<PublishedSnapshot>), ApiError> {
     let (first, first_candles) = sessions.first().expect("validated session input");
     let (last, _) = sessions.last().expect("validated session input");
     let hash = if let Some(coverage) = &range {
         let mut hash = Sha256::new();
         hash.update(b"trend-buddy/historical-range-snapshot/v1\0");
+        if let Some(ids) = pinned_calendar_ids {
+            hash.update(b"backtest-input/v1\0");
+            hash.update((ids.len() as u32).to_be_bytes());
+            for (date, id) in ids {
+                hash.update(date.num_days_from_ce().to_be_bytes());
+                hash.update((id.len() as u32).to_be_bytes());
+                hash.update(id.as_bytes());
+            }
+        }
         hash.update((coverage.calendar_id.len() as u32).to_be_bytes());
         hash.update(coverage.calendar_id.as_bytes());
         // Each open session contributes its bounds and normalized candles.
@@ -572,11 +618,19 @@ async fn publish_revision(
          ON CONFLICT (content_hash) DO NOTHING RETURNING id",
     )
     .bind(&hash[..])
-    .fetch_optional(&mut *transaction)
+    .fetch_optional(&mut *connection)
     .await
     .map_err(database_error)?;
 
     if let Some(revision_id) = revision {
+        if let Some(ids) = pinned_calendar_ids {
+            sqlx::query("INSERT INTO backtest_input_pins (snapshot_revision_id, calendar_ids) VALUES ($1, $2)")
+                .bind(revision_id)
+                .bind(sqlx::types::Json(ids))
+                .execute(&mut *connection)
+                .await
+                .map_err(database_error)?;
+        }
         sqlx::query(
             "INSERT INTO snapshot_series (snapshot_revision_id, series_id, starts_at, ends_at)
              VALUES ($1, $2, $3, $4)",
@@ -607,7 +661,7 @@ async fn publish_revision(
                 local_midnight(date) + Duration::days(1)
             }
         }))
-        .execute(&mut *transaction)
+        .execute(&mut *connection)
         .await
         .map_err(database_error)?;
 
@@ -620,7 +674,7 @@ async fn publish_revision(
             .bind(series_id)
             .bind(&coverage.calendar_id)
             .bind(&coverage.calendar_source)
-            .execute(&mut *transaction)
+            .execute(&mut *connection)
             .await
             .map_err(database_error)?;
 
@@ -639,7 +693,7 @@ async fn publish_revision(
                 insert
                     .build()
                     .persistent(false)
-                    .execute(&mut *transaction)
+                    .execute(&mut *connection)
                     .await
                     .map_err(database_error)?;
             }
@@ -653,7 +707,7 @@ async fn publish_revision(
             .bind(revision_id)
             .bind(archive.id)
             .bind(sqlx::types::Json(archive.exclusions))
-            .execute(&mut *transaction)
+            .execute(&mut *connection)
             .await
             .map_err(database_error)?;
         }
@@ -677,13 +731,12 @@ async fn publish_revision(
             insert
                 .build()
                 .persistent(false)
-                .execute(&mut *transaction)
+                .execute(&mut *connection)
                 .await
                 .map_err(database_error)?;
         }
     }
 
-    transaction.commit().await.map_err(database_error)?;
     let created = revision.is_some();
     let (session, candles) = sessions
         .into_iter()
@@ -730,6 +783,7 @@ pub(crate) struct CatalogEntry {
     revision: String,
     first_date: NaiveDate,
     last_date: NaiveDate,
+    backtest_source: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     session_dates: Option<Vec<NaiveDate>>,
 }
@@ -742,6 +796,9 @@ pub(crate) async fn catalog(
                 encode(revision.content_hash, 'hex') AS revision,
                 (coverage.starts_at AT TIME ZONE 'Asia/Kolkata')::date AS first_date,
                 ((coverage.ends_at - interval '1 microsecond') AT TIME ZONE 'Asia/Kolkata')::date AS last_date,
+                (EXISTS (SELECT 1 FROM instrument_history_assignments a WHERE a.series_id = series.id)
+                 AND EXISTS (SELECT 1 FROM historical_series_days d WHERE d.series_id = series.id
+                             AND d.starts_at IS NOT NULL)) AS backtest_source,
                 (SELECT array_agg(day.session_date ORDER BY day.session_date)
                  FROM snapshot_range_days day
                  WHERE day.snapshot_revision_id = revision.id AND day.starts_at IS NOT NULL) AS session_dates
@@ -752,6 +809,9 @@ pub(crate) async fn catalog(
          JOIN venues venue ON venue.id = instrument.venue_id
          JOIN data_sources source ON source.id = series.data_source_id
          WHERE venue.code = 'NSE' AND instrument.asset_class = 'equity'
+           AND NOT EXISTS (
+               SELECT 1 FROM backtest_input_pins pin WHERE pin.snapshot_revision_id = revision.id
+           )
            AND instrument.currency = 'INR' AND series.interval_code = '1m'
            AND series.quantity_scale = 0
            AND (source.code <> $1 OR series.adjustment_policy <> $2)
@@ -1055,10 +1115,14 @@ fn validate_range<'a>(
     days: &'a [DailyUpload],
     declaration: Option<&CalendarDeclaration>,
 ) -> Result<(Vec<DailyInput<'a>>, Option<RangeCoverage>), ApiError> {
-    let limit = if declaration.is_some() { 366 } else { 5 };
-    if !(2..=limit).contains(&days.len()) {
+    let (minimum, limit) = if declaration.is_some() {
+        (1, 366)
+    } else {
+        (2, 5)
+    };
+    if !(minimum..=limit).contains(&days.len()) {
         return Err(invalid(format!(
-            "Provide 2 to {limit} daily sessions for this range import"
+            "Provide {minimum} to {limit} daily sessions for this range import"
         )));
     }
     let mut listed = Vec::with_capacity(days.len());
@@ -1081,7 +1145,7 @@ fn validate_range<'a>(
     let first = listed.first().expect("validated range length").0;
     let last = listed.last().expect("validated range length").0;
     let schedule = match declaration {
-        Some(calendar) => declared_schedule(calendar, first, last)?,
+        Some(calendar) => declared_schedule(calendar, first..=last, true)?,
         None => first
             .iter_days()
             .take_while(|date| *date <= last)
@@ -1138,8 +1202,8 @@ fn validate_range<'a>(
 
 fn declared_schedule(
     calendar: &CalendarDeclaration,
-    first: NaiveDate,
-    last: NaiveDate,
+    dates: std::ops::RangeInclusive<NaiveDate>,
+    allow_edge_closures: bool,
 ) -> Result<BTreeMap<NaiveDate, Option<Session>>, ApiError> {
     if calendar.source.is_empty()
         || calendar.source.len() > 512
@@ -1153,7 +1217,8 @@ fn declared_schedule(
     let mut schedule = BTreeMap::new();
     for day in &calendar.days {
         let date = upload_date(&day.session_date)?;
-        if date < first || date > last {
+        if !dates.contains(&date) && !(allow_edge_closures && matches!(day.kind, DayKind::Closed)) {
+            let (first, last) = (dates.start(), dates.end());
             return Err(invalid(format!(
                 "Calendar date {date} falls outside the first and last selected sessions ({first} to {last})",
             )));
@@ -1185,6 +1250,12 @@ fn declared_schedule(
             return Err(invalid(format!("Declare calendar date {date} only once")));
         }
     }
+    let first = schedule
+        .first_key_value()
+        .map_or(*dates.start(), |(&date, _)| date.min(*dates.start()));
+    let last = schedule
+        .last_key_value()
+        .map_or(*dates.end(), |(&date, _)| date.max(*dates.end()));
     if let Some(missing) = first
         .iter_days()
         .take_while(|date| *date <= last)
@@ -1540,6 +1611,16 @@ pub(crate) fn api_error(status: StatusCode, error: impl Into<String>) -> ApiErro
 }
 
 pub(crate) fn database_error(error: sqlx::Error) -> ApiError {
+    if error
+        .as_database_error()
+        .and_then(|error| error.code())
+        .is_some_and(|code| code == "40001" || code == "40P01")
+    {
+        return api_error(
+            StatusCode::CONFLICT,
+            "Market data changed concurrently. Retry the request.",
+        );
+    }
     eprintln!("Snapshot storage failed: {error}");
     match error {
         sqlx::Error::PoolClosed
@@ -1603,6 +1684,75 @@ mod tests {
 
     #[sqlx::test]
     #[ignore = "requires a TimescaleDB DATABASE_URL with permission to create test databases"]
+    async fn overlapping_imports_update_series_without_rewriting_revisions(
+        pool: PgPool,
+    ) -> anyhow::Result<()> {
+        let router = crate::app(pool.clone(), crate::auth::Auth::Local);
+        let mut file = json!({
+            "symbol": "INFY", "venue": "NSE", "interval": "1m",
+            "source": "Trader archive", "adjustmentPolicy": "raw",
+            "sessionDate": "2025-12-31", "sessionKind": "regular",
+            "instrument": {"tickSize": "0.05", "lotSize": 1},
+            "candles": [
+                {"time": 1767152700, "open": 100, "high": 100, "low": 100, "close": 100, "volume": 10},
+                {"time": 1767152760, "open": 100, "high": 100, "low": 100, "close": 100, "volume": 20}
+            ]
+        });
+        let original = file.clone();
+        let (status, first) = upload(&router, &file).await?;
+        assert_eq!(status, StatusCode::CREATED, "{first}");
+        file["candles"].as_array_mut().unwrap().pop();
+        file["candles"][0]["volume"] = json!(30);
+        let (status, correction) = upload(&router, &file).await?;
+        assert_eq!(status, StatusCode::CREATED, "{correction}");
+        assert_eq!(upload(&router, &original).await?.0, StatusCode::OK);
+
+        file["source"] = json!(RECORDED_SOURCE);
+        assert_eq!(upload(&router, &file).await?.0, StatusCode::CREATED);
+        let mut aborted = pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO historical_candles
+             SELECT h.snapshot_revision_id, h.series_id, h.starts_at + interval '2 minutes',
+                    h.open_price, h.high_price, h.low_price, h.close_price, 99
+             FROM historical_candles h
+             JOIN snapshot_revisions r ON r.id = h.snapshot_revision_id
+             WHERE r.content_hash = decode($1, 'hex') ORDER BY h.starts_at LIMIT 1",
+        )
+        .bind(first["revision"].as_str().unwrap())
+        .execute(&mut *aborted)
+        .await?;
+        aborted.rollback().await?;
+        let indexed: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT d.code, c.volume FROM historical_series_candles c
+             JOIN candle_series s ON s.id = c.series_id
+             JOIN data_sources d ON d.id = s.data_source_id
+             WHERE d.code IN ('recorded-demo', 'Trader archive')
+             ORDER BY d.code COLLATE \"C\", c.starts_at",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(
+            indexed,
+            vec![
+                ("Trader archive".into(), 30),
+                ("Trader archive".into(), 20),
+                (RECORDED_SOURCE.into(), 30),
+            ]
+        );
+        let (_, saved) = request(
+            &router,
+            Method::GET,
+            &format!("{SNAPSHOTS}/{}", first["revision"].as_str().unwrap()),
+            Body::empty(),
+        )
+        .await?;
+        assert_eq!(saved["candles"][0]["volume"], 10);
+        assert_eq!(saved["candles"][1]["volume"], 20);
+        Ok(())
+    }
+
+    #[sqlx::test]
+    #[ignore = "requires a TimescaleDB DATABASE_URL with permission to create test databases"]
     async fn archive_publication_preserves_reopening_and_audits_exclusions(
         pool: PgPool,
     ) -> anyhow::Result<()> {
@@ -1620,7 +1770,7 @@ mod tests {
             epoch("15:45"),
             epoch("17:00"),
         );
-        let file = json!({
+        let mut file = json!({
             "symbol": "INFY", "venue": "NSE", "interval": "1m", "source": "Test archive",
             "adjustmentPolicy": "raw", "sessionKind": "regular", "sessionDate": day,
             "instrument": {"tickSize": "0.05", "lotSize": 1},
@@ -1648,6 +1798,8 @@ mod tests {
             .execute(&pool)
             .await?;
         }
+        file["candles"][0]["volume"] = json!(30);
+        assert_eq!(upload(&router, &file).await?.0, StatusCode::CREATED);
 
         let path = format!("{SNAPSHOTS}/{archive}/publish-calendar");
         let mut input = json!({
@@ -1703,6 +1855,53 @@ mod tests {
         .await?;
         assert_eq!(original_count, 3);
 
+        for rebuild in [false, true] {
+            if rebuild {
+                let mut tx = pool.begin().await?;
+                sqlx::raw_sql(
+                    "DROP TRIGGER historical_import_inserted ON historical_candles;
+                     DROP TRIGGER historical_calendar_inserted ON snapshot_range_days;
+                     DROP FUNCTION index_historical_import(), index_historical_calendar();
+                     DROP TABLE instrument_history_assignments;
+                     DROP INDEX candle_series_instrument_series_key;
+                     DROP TABLE backtest_input_pins;
+                     DROP TABLE historical_series_candles, historical_series_days;",
+                )
+                .execute(&mut *tx)
+                .await?;
+                sqlx::raw_sql(include_str!(
+                    "../migrations/0021_historical_time_series.sql"
+                ))
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+            }
+            let volume: i64 = sqlx::query_scalar(
+                "SELECT volume FROM historical_series_candles
+                 WHERE series_id = $1 AND starts_at = to_timestamp($2::bigint)",
+            )
+            .bind(stored.series_id)
+            .bind(open)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                volume, 30,
+                "calendar publication must not undo an observation correction"
+            );
+            let indexed: RangeDay = sqlx::query_as(
+                "SELECT session_date, starts_at, ends_at, breaks FROM historical_series_days
+                 WHERE series_id = $1 AND session_date = $2",
+            )
+            .bind(stored.series_id)
+            .bind(day.parse::<NaiveDate>()?)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                indexed.session().unwrap().windows().collect::<Vec<_>>(),
+                [open..halt, reopen..close]
+            );
+        }
+
         let mut connection = pool.acquire().await?;
         let (_, candles, sessions, _) =
             backtest_range(&mut connection, revision, day.parse()?, day.parse()?)
@@ -1728,7 +1927,13 @@ mod tests {
         });
         let (status, launched) =
             request(&router, Method::POST, "/api/backtests", body(&launch)).await?;
-        assert_eq!(status, StatusCode::ACCEPTED, "{launched}");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{launched}");
+        assert!(
+            launched["error"]
+                .as_str()
+                .unwrap()
+                .contains("Omit candle revisions")
+        );
         Ok(())
     }
 
@@ -1817,7 +2022,7 @@ mod tests {
     async fn range_revision_opens_each_declared_day_independently(
         pool: PgPool,
     ) -> anyhow::Result<()> {
-        let router = crate::app(pool, crate::auth::Auth::Local);
+        let router = crate::app(pool.clone(), crate::auth::Auth::Local);
         let mut file = json!({
             "symbol": "INFY", "venue": "NSE", "interval": "1m",
             "source": "Test archive", "adjustmentPolicy": "raw", "sessionKind": "regular",
@@ -1908,6 +2113,28 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(original["observedCount"], 1);
         assert_eq!(original["candles"][0]["volume"], 11);
+
+        let days: Vec<(NaiveDate, bool, i64)> = sqlx::query_as(
+            "SELECT d.session_date, d.starts_at IS NOT NULL, count(c.starts_at)
+             FROM historical_series_days d JOIN candle_series s ON s.id = d.series_id
+             JOIN data_sources source ON source.id = s.data_source_id
+             LEFT JOIN historical_series_candles c ON c.series_id = d.series_id
+                 AND c.starts_at >= d.starts_at AND c.starts_at < d.ends_at
+             WHERE source.code = 'Test archive'
+             GROUP BY d.session_date, d.starts_at ORDER BY d.session_date",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(
+            days,
+            [
+                ("2026-11-26".parse()?, true, 1),
+                ("2026-11-27".parse()?, true, 0),
+                ("2026-11-28".parse()?, false, 0),
+                ("2026-11-29".parse()?, false, 0),
+                ("2026-11-30".parse()?, true, 1),
+            ]
+        );
 
         Ok(())
     }
@@ -2081,7 +2308,7 @@ mod tests {
         outside["calendar"]["days"]
             .as_array_mut()
             .unwrap()
-            .push(json!({"sessionDate": "2025-12-27", "kind": "closed"}));
+            .push(json!({"sessionDate": "2025-12-27", "kind": "regular"}));
         let mut missing_source = file.clone();
         missing_source["calendar"]["source"] = json!(" ");
         let mut unsupported = file.clone();
@@ -2133,7 +2360,12 @@ mod tests {
                 })
                 .to_string(),
             )?;
-            let Err((status, Json(body))) = publish(State(pool.clone()), Ok(Json(upload))).await
+            let Err((status, Json(body))) = publish(
+                State(pool.clone()),
+                Query(ImportOptions::default()),
+                Ok(Json(upload)),
+            )
+            .await
             else {
                 panic!("the date {date} should be rejected");
             };
@@ -2161,7 +2393,12 @@ mod tests {
             .unwrap();
         pool.close().await;
 
-        let result = publish(State(pool), Ok(Json(upload))).await;
+        let result = publish(
+            State(pool),
+            Query(ImportOptions::default()),
+            Ok(Json(upload)),
+        )
+        .await;
         assert!(matches!(result, Err((StatusCode::UNPROCESSABLE_ENTITY, _))));
     }
 }

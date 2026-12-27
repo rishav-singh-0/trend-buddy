@@ -18,12 +18,17 @@ mod broker;
 mod market_data;
 mod paper_matcher;
 mod paper_runs;
+mod providers;
 mod snapshot_import;
 mod strategies;
 mod strategy_presets;
 
 fn app(pool: PgPool, auth: auth::Auth) -> Router {
     let api = Router::new()
+        .route(
+            "/settings/providers",
+            get(providers::read).put(providers::save),
+        )
         .route(
             "/market-data/snapshots",
             get(snapshot_import::catalog)
@@ -103,6 +108,7 @@ async fn main() -> Result<()> {
         .run(&pool)
         .await
         .context("Could not migrate the market data database")?;
+    paper_runs::configure_recording()?;
     paper_runs::start_worker(pool.clone()).await?;
     backtests::start_worker(pool.clone()).await?;
 

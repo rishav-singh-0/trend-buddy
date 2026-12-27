@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="900" viewBox="0 0 1200 900" role="img" aria-labelledby="title description">
+  <title id="title">Trend Buddy: How strategies become backtests</title>
+  <desc id="description">At build time, Cargo runs build.rs to scan strategy folders, generate Rust module declarations and two adapter lists, and write them into OUT_DIR. The backend compiles the generated file into its strategy registry. At runtime, the API uses both lists for metadata and chooses a scheduled-close or historical adapter by strategy ID and version.</desc>
+  <defs>
+    <style>
+      text { font-family: Roboto, "Helvetica Neue", Arial, sans-serif; fill: #1d1b20; }
+      .headline { font-size: 42px; font-weight: 700; letter-spacing: -.8px; }
+      .subtitle { font-size: 18px; fill: #49454f; }
+      .section { font-size: 13px; font-weight: 700; letter-spacing: 1.4px; }
+      .card-title { font-size: 21px; font-weight: 700; }
+      .body { font-size: 15px; fill: #49454f; }
+      .code { font-family: "SF Mono", Menlo, Consolas, monospace; font-size: 13px; }
+      .purple { fill: #4f378b; }
+      .teal { fill: #005047; }
+      .flow { fill: none; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; }
+    </style>
+    <marker id="arrow-purple" viewBox="0 0 10 10" markerWidth="7" markerHeight="7" refX="9" refY="5" orient="auto">
+      <path d="M0 0L10 5L0 10Z" fill="#6750a4"/>
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" markerWidth="7" markerHeight="7" refX="9" refY="5" orient="auto">
+      <path d="M0 0L10 5L0 10Z" fill="#006b5f"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="900" fill="#fffbfe"/>
+  <text x="48" y="52" class="section purple">TREND BUDDY · BACKEND</text>
+  <text x="48" y="106" class="headline">How strategies become backtests</text>
+  <text x="48" y="139" class="subtitle">Cargo finds the adapters at build time. The API picks the right one at runtime.</text>
+
+  <rect x="48" y="170" width="1104" height="222" rx="28" fill="#f1ebfa"/>
+  <text x="72" y="203" class="section purple">BUILD TIME · CARGO</text>
+
+  <g class="flow" stroke="#6750a4" marker-end="url(#arrow-purple)">
+    <path d="M384 294H423"/>
+    <path d="M772 294H811"/>
+  </g>
+
+  <g transform="translate(72 222)">
+    <rect width="312" height="145" rx="20" fill="#fffbfe"/>
+    <rect x="20" y="17" width="31" height="31" rx="10" fill="#eaddff"/>
+    <path d="M26 28v12h19V28H35l-3-3h-6z" fill="none" stroke="#4f378b" stroke-width="1.7" stroke-linejoin="round"/>
+    <text x="63" y="39" class="card-title">Strategy folders</text>
+    <text x="20" y="73" class="code purple">backend/strategies/*</text>
+    <text x="20" y="101" class="body">A folder needs Cargo.toml and</text>
+    <text x="20" y="123" class="body">at least one backtest adapter.</text>
+  </g>
+
+  <g transform="translate(428 222)">
+    <rect width="344" height="145" rx="20" fill="#eaddff"/>
+    <rect x="20" y="17" width="31" height="31" rx="10" fill="#fffbfe"/>
+    <path d="M32 27l-5 5 5 5m7-10 5 5-5 5m-2-12-3 15" fill="none" stroke="#4f378b" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="63" y="39" class="card-title">Discovery script</text>
+    <text x="20" y="73" class="code purple">backend/build.rs</text>
+    <text x="20" y="101" class="body">Sorts folders and checks for</text>
+    <text x="20" y="123" class="code purple">backtest.rs / historical_backtest.rs</text>
+  </g>
+
+  <g transform="translate(816 222)">
+    <rect width="312" height="145" rx="20" fill="#fffbfe"/>
+    <rect x="20" y="17" width="31" height="31" rx="10" fill="#eaddff"/>
+    <path d="M29 24h9l5 5v12H29zm9 0v6h5m-10 4h6m-6 3h6" fill="none" stroke="#4f378b" stroke-width="1.7" stroke-linejoin="round"/>
+    <text x="63" y="39" class="card-title">Generated Rust</text>
+    <text x="20" y="73" class="code purple">OUT_DIR/strategies.rs</text>
+    <text x="20" y="101" class="body">Declares each matching library module</text>
+    <text x="20" y="123" class="body">and puts its adapters in two lists.</text>
+  </g>
+
+  <rect x="48" y="441" width="1104" height="402" rx="28" fill="#e9f4f0"/>
+  <path d="M1080 367V484" class="flow" stroke="#6750a4" marker-end="url(#arrow-purple)"/>
+  <rect x="944" y="401" width="116" height="30" rx="15" fill="#eaddff"/>
+  <text x="1002" y="421" text-anchor="middle" class="body purple">Compiled in</text>
+  <text x="72" y="474" class="section teal">BACKEND · RUNTIME</text>
+
+  <path d="M600 591V623H240V668M600 623V668M600 623H960V668" class="flow" stroke="#006b5f"/>
+  <g class="flow" stroke="#006b5f" marker-end="url(#arrow-teal)">
+    <path d="M240 650V668"/><path d="M600 650V668"/><path d="M960 650V668"/>
+  </g>
+  <rect x="72" y="490" width="1056" height="101" rx="20" fill="#c4f2e5"/>
+  <text x="96" y="526" class="card-title">Compiled strategy registry</text>
+  <text x="96" y="553" class="code teal">src/strategies/discovered.rs</text>
+  <rect x="766" y="522" width="160" height="37" rx="18.5" fill="#f6fffb"/>
+  <rect x="942" y="522" width="160" height="37" rx="18.5" fill="#f6fffb"/>
+  <text x="846" y="545" text-anchor="middle" class="code teal">DISCOVERED</text>
+  <text x="1022" y="545" text-anchor="middle" class="code teal">HISTORICAL</text>
+
+  <g transform="translate(72 674)">
+    <rect width="336" height="145" rx="20" fill="#fffbfe"/>
+    <text x="20" y="28" class="section teal">BOTH LISTS</text>
+    <text x="20" y="57" class="card-title">API metadata</text>
+    <text x="20" y="86" class="body">Strategy catalog and backtest capabilities.</text>
+    <text x="20" y="109" class="body">The catalog also includes core definitions.</text>
+  </g>
+  <g transform="translate(432 674)">
+    <rect width="336" height="145" rx="20" fill="#fffbfe"/>
+    <text x="20" y="28" class="code teal">DISCOVERED</text>
+    <text x="20" y="57" class="card-title">Scheduled-close backtest</text>
+    <text x="20" y="86" class="body">SMA Crossover</text>
+    <text x="20" y="109" class="body">Replays candles in session windows.</text>
+    <text x="20" y="130" class="body">No observation file.</text>
+  </g>
+  <g transform="translate(792 674)">
+    <rect width="336" height="145" rx="20" fill="#fffbfe"/>
+    <text x="20" y="28" class="code teal">HISTORICAL</text>
+    <text x="20" y="57" class="card-title">Historical backtest</text>
+    <text x="20" y="86" class="body">Opening Range Breakout · Turn of the Month</text>
+    <text x="20" y="109" class="body">Uses candles plus strategy-specific</text>
+    <text x="20" y="130" class="body">observations.</text>
+  </g>
+
+  <text x="48" y="873" class="body">Backtest requests select an adapter by strategy ID and version.</text>
+</svg>

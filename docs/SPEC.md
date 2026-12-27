@@ -10,11 +10,15 @@ Trend Buddy is an open-source tool for traders who write their own strategies. I
 
 Trend Buddy is a private, desktop-first browser app for one configured GitHub user who writes strategies in Rust. The trader can backtest strategies against historical NSE cash equities and operate strategies on paper with live candlestick charts. Paper operation requires a suitable market data feed. Show the execution mode on every result.
 
-The trader chooses an NSE candle snapshot and one or more sessions for a backtest. The moving-average strategy evaluates the crossover at each candle close. The trader can inspect holds, skipped evaluations, and next-open fills, then change a lookback and run it again.
+The trader chooses stocks and a date range for a backtest. Starting from Strategies checks the interval and warm-up the selected version requires and fetches missing historical data automatically. The moving-average strategy evaluates the crossover at each candle close. The trader can inspect holds, skipped evaluations, and next-open fills, then change a lookback and run it again.
 
 Simulated orders follow Zerodha cash-and-carry rules. The trader pays for purchases in full and can hold shares overnight. Zerodha applies intraday brokerage when the trader buys and sells the same shares on the same day. [Zerodha product definitions](https://support.zerodha.com/category/trading-and-markets/charts-and-orders/order/articles/what-does-cnc-mis-and-nrml-mean)
 
-The release includes private historical backtesting, live candlestick charts, and paper trading on a permitted live feed. Historical backtesting is the first implementation priority. Interactive Replay is future work.
+The release includes private historical backtesting, live candlestick charts, paper trading on a permitted live feed, and real-money NSE cash-equity execution through Zerodha. Historical backtesting is the first implementation priority. Interactive Replay is future work.
+
+### Settings
+
+Provide separate lists for the workspace’s live data provider, historical data provider, and execution broker. A connected broker can appear in either data list where it offers eligible coverage; selecting an execution broker does not change either data selection. Offer yfinance as a historical fallback, never as a live paper quote source. Normal paper deployment uses incoming quotes, not recorded playback. If the workspace has no eligible live paper connection, show one setup message with a link to Settings.
 
 ### Dashboard
 
@@ -22,7 +26,7 @@ Open Dashboard to review the latest holding account totals, explore holdings by 
 
 ### Broker connection and market data
 
-The first real broker connection is Zerodha. The trader can connect it for holdings, market data, and order integration, and can select a different market data source without changing the connected broker. A broker connection does not turn a paper run into a live run. The app tracks only real orders it placed; orders placed manually at the broker or by another app do not appear in Trend Buddy's order book, counts, or run statistics. The initial order integration is read-only. Until Trend Buddy can place real orders, its live order book can be empty even when the broker account has activity. The scope of future real-money order actions remains open.
+The first real broker connection is Zerodha. The trader can connect it for holdings, market data, and order execution, and can select a different market data source without changing the connected broker. Connecting a broker does not authorize a live deployment. The app tracks only real orders it placed; orders placed manually at the broker or by another app do not appear in Trend Buddy's order book, counts, or run statistics. The broker release covers Longterm (CNC), Intraday (MIS), and MTF with Market, Limit, Stop-loss limit, and Stop-loss market orders, subject to account, instrument, and broker eligibility. It is not limited to a pilot strategy, symbol, or product.
 
 ### Insights
 
@@ -40,7 +44,13 @@ For a fresh configuration, default to the newest runnable version and let the tr
 
 The first release configures existing compiled Rust strategies; it does not author new rules in the browser. Each strategy version declares the inputs and settings it supports. Show advanced settings only when the selected version supports them. See the [strategy authoring decision](adr/0003-rust-strategies-for-replay.md).
 
-**Continue to backtest** creates a draft with the selected strategy version, effective parameters, and resolved symbols. Backtest setup owns the historical dates, candle snapshot revisions, starting capital, and execution costs. Keep the draft while the trader imports candles or when setup fails. Later changes to a preset or basket do not silently change the draft; the trader can explicitly reload those inputs. The trader reviews and starts the backtest in Backtest setup. Starting a paper run remains a separate workflow and is not part of this first release.
+**Continue to backtest** creates a draft with the selected strategy version, effective parameters, and resolved symbols. Backtest setup owns the historical dates, candle snapshot revisions, starting capital, and execution costs. Keep the draft while the trader imports candles or when setup fails. Later changes to a preset or basket do not silently change the draft; the trader can explicitly reload those inputs. The trader reviews and starts the backtest in Backtest setup.
+
+**Continue to deploy** carries the selected strategy version, effective parameters, and resolved symbols to Deployment review. There the trader selects the paper account or a specific broker account and explicitly confirms the start. Use a single deployment action without separate Backtest, Paper, or Live readiness subheadings. Explain destination-specific blockers in the review. A saved backtest or paper result is not required to start a deployment. Deploy monitors and controls existing runs; switching account views does not start a run, send an order, or change a run's destination.
+
+Every backtestable compiled strategy version must also be selectable for deployment. Adding a strategy version must not require adding its name or symbols to a deployment allowlist. A deployment can still be blocked by a missing required input or an incompatible execution destination. Report the specific blocker; do not silently substitute a strategy, symbol, or feed.
+
+A deployment keeps its selected build, settings, symbols, data sources, and execution destination. Changes to presets, builds, or data-source assignments apply to new deployments. Existing orders and positions stay with the deployment that owns them.
 
 Changing parameters for a backtest does not update a saved preset. **Update preset** and **Save as new preset** are separate, explicit actions.
 
@@ -88,7 +98,7 @@ Changing the selection leaves existing shares and open orders in place unless th
 
 If a strategy allows a partial pool, it can evaluate the available stocks. The run records each excluded stock and the input it lacked. If the rule cannot run without an input, record a skipped evaluation.
 
-Before launch, show which selected stocks lack a snapshot revision covering the requested dates. The trader can import data, change dates, or remove stocks from this draft without changing the source basket. Offer **Run with available symbols** only when the version declares partial-pool support and the remaining pool meets its requirements. Never drop a stock silently. Missing candles inside a selected snapshot are handled by the [historical simulation rules](#historical-simulation-rules).
+The current snapshot-based workflow checks declared coverage before launch. The [new time-series workflow](TECHNICAL-SPEC.md#market-data-fetching) instead checks the required candles for the selected period and fetches missing data before starting. If any required data is still missing, show the affected symbols and ranges and do not start the backtest. The trader can change the dates or stock selection and submit a new request; never drop a stock silently.
 
 Each backtest starts with its own simulated backtest account, the selected starting cash, and no positions or orders. Strategies in the same backtest share that account.
 
@@ -144,7 +154,7 @@ For paper runs, the market feed must permit paper trading. Zerodha's published K
 
 Upstox lists private paper trading by an account holder as a permitted use of its feed. NSE's data policy also restricts supplying exchange data to individuals engaged in virtual trading or simulation. Whether the Upstox permission covers this specific NSE use is an open question when choosing a provider. [Upstox API usage policy](https://upstox.com/developer/api-documentation/api-usage-policy/) · [NSE data policy, section 7.4](https://nsearchives.nseindia.com/web/sites/default/files/inline-files/NSE_Data_Sharing%26Usage_Policy.pdf#page=6)
 
-Paper market orders are immediate-or-cancel against the fresh observed bid or offer. Use at most its remaining displayed quantity. Cancel any unmatched shares and release their reservations on confirmation. Keep the quote and matching outcome in the run record.
+Paper market orders are immediate-or-cancel against the fresh observed bid or offer. Paper runs share that quote's remaining displayed quantity, so the same displayed shares cannot fill two orders. Cancel any unmatched shares and release their reservations on confirmation. Keep the quote and matching outcome in the run record.
 
 When starting a paper run, explicitly select **Zerodha**, **Groww**, or **None**. **None** is the charge-free simulation option, not a default for a missing or unsupported tariff. The tariff is a simulation input, separate from the actual broker connection and the selected market data source. Pin the selected tariff version to the run. Apply its charges to cash and buying power and show net results; a costed run must not silently fall back to a gross-fill ledger.
 
@@ -208,10 +218,14 @@ When a trader expects a trade, they can open the strategy decision from the run'
 | Test an idea | Select one or more compiled strategy versions, one or more stocks, timeframe, date range, starting capital, fees, and slippage. Inspect simulated fills, trade history, equity over time, P&L, drawdown, and win rate. Rerunning a backtest with fixed inputs and assumptions produces the same result. |
 | Review a strategy's runs | Select a strategy and see each run's version, mode, dates, and status. Open any run to see its signals, orders, fills, charges, and performance figures, including P&L after charges, equity over time, drawdown, and win rate when there are closed trades. Starting another run of the same version preserves the earlier run's history and statistics. |
 | Compare two runs | Show their settings, trades, charges, net P&L, and largest drawdown side by side. Highlight differences in date range and starting capital. |
+| Start a backtest with missing history | Select a strategy that requires daily candles for a stock with only one-minute data in storage. Starting the backtest automatically requests daily candles, including required warm-up, verifies coverage, and starts once ready. An initial cache miss is progress, not a launch error. |
+| Fall back for incomplete history | If the primary provider cannot cover the full historical range and warm-up for a stock at the required interval, try yfinance for that entire range. Do not combine partial results from different providers. |
+| Deploy from Strategies without source setup per stock | In a workspace with a connected, eligible live paper feed, select SMA crossover and ABB, or THERMAX and VBL. Deployment review resolves the selected instruments and their inputs automatically, shows the sources, and lets the trader confirm. No recording import or playback step is required. A test fixture does not satisfy this acceptance case. |
+| Confirm a paper deployment after hours | With a connected feed that covers the stock, confirm while the exchange is closed. Show **Waiting for market open**. The strategy starts automatically when the session is open, warm-up is complete, and fresh inputs arrive; there are no orders or fills while waiting. |
 | Operate a paper run when the feed is available | Start a compiled strategy version in paper mode after reviewing its effective settings. While it runs, Trend Buddy places and amends orders without per-order approval. The trader can inspect status and logs, pause the run, or stop it with a square-off close or a soft close. Follow a signal through execution, including rejection, partial fill, or cancellation. After a feed interruption, the runner reconciles outstanding work and waits for the trader to resume. |
 | Run strategies together | The trader allocates ₹30,000 to A and ₹20,000 to B. With ₹50,000 available in the account and no prior commitments, the engine rejects B's ₹25,000 buy including charges. A can fund a ₹25,000 buy. Both can hold the same stock, and each can sell only its own shares. Stopping one run cancels only that run's outstanding orders. Break down each strategy's net P&L by stock after charges, including stocks it previously traded. The contributions sum to the strategy's net P&L. Show each strategy's allocation and net P&L alongside the combined account P&L. Calculate account return on all starting cash, including unallocated cash. |
 | Review an account | Inspect orders, fills, run positions, available and blocked cash, and realized and unrealized P&L for the selected backtest or paper account. Identify the valuation time and attribute orders and positions to their runs. |
 
 ## Outside the product scope
 
-Portfolio risk analysis beyond the dashboard's holdings breakdown, watchlists, MCP, derivatives, and external alert channels are outside the confirmed end-product scope. Broker integration does not settle real-money execution scope. Live-news strategies do not imply historical news replay or backtesting support. In-app strategy authoring remains limited to the [repository-backed generation workflow](#generate-a-strategy).
+Portfolio risk analysis beyond the dashboard's holdings breakdown, watchlists, MCP, derivatives, and external alert channels are outside the confirmed end-product scope. Live-news strategies do not imply historical news replay or backtesting support. In-app strategy authoring remains limited to the [repository-backed generation workflow](#generate-a-strategy).

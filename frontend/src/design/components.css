@@ -24,7 +24,7 @@ button,a {touch-action:manipulation}
 .pill.green {background:var(--mint);color:var(--green-text)}
 .pill.amber {background:var(--peach);color:var(--alert-text)}
 .pill.blue {background:var(--blue);color:var(--blue-text)}
-.content {max-width:1510px;margin:auto;padding:22px clamp(15px,3vw,40px) 40px}
+.content {width:100%;max-width:60rem;margin-inline:auto;padding:22px clamp(14px,3vw,36px) 40px}
 h1 {font-size:clamp(28px,3.6vw,44px);line-height:1.05;letter-spacing:-.045em}
 .action {display:inline-flex;align-items:center;justify-content:center;min-height:37px;padding:0 12px;border:1px solid #dcd4ea;background:#fff;color:#51367c;border-radius:8px;font-size:12px;font-weight:700;white-space:nowrap}
 .action:hover {background:#f4edf9}

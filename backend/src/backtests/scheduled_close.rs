@@ -7,25 +7,26 @@ use trend_buddy_strategy_core::replay::{ReportModel, report};
 
 pub(super) async fn prepare(
     connection: &mut PgConnection,
-    input: &Launch,
+    input: &mut Launch,
     strategy: &'static CloseBacktest,
+    acquisition: Option<super::Acquisition<'_>>,
 ) -> Result<Prepared, ApiError> {
     if !input.observations.is_empty() {
         return Err(invalid(
-            "This strategy only accepts the selected candle snapshot revisions",
+            "This strategy uses candles only and does not accept an observations file",
         ));
     }
     if let Some(symbol) = strategy.definition.fixed_symbol
         && (input.stocks.len() != 1 || input.stocks[0].symbol != symbol)
     {
-        return Err(invalid(format!("Choose a snapshot for {symbol}")));
+        return Err(invalid(format!("Choose {symbol} as the only symbol")));
     }
     let costs = input.costs;
     costs.validate().map_err(invalid)?;
     let run = (strategy.configure)(&input.parameters);
     let mut stocks = Vec::with_capacity(input.stocks.len());
-    for stock in &input.stocks {
-        let stock = load_candles(connection, input.from, input.to, stock).await?;
+    for stock in &mut input.stocks {
+        let stock = load_candles(connection, input.from, input.to, stock, acquisition).await?;
         native_replay::validate_schedule(&stock.candles, &stock.windows, run.lookback)
             .map_err(|error| invalid(format!("{}: {error}", stock.symbol)))?;
         native_replay::validate_candles(costs, &stock.candles).map_err(invalid)?;
@@ -36,7 +37,7 @@ pub(super) async fn prepare(
         .any(|stock| stock.windows != stocks[0].windows)
     {
         return Err(invalid(
-            "This strategy requires matching session windows across the selected snapshots",
+            "This strategy requires matching session windows across the selected symbols",
         ));
     }
     let cash = input.starting_cash_paise;

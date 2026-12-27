@@ -10,8 +10,22 @@ pub(super) async fn load_candles(
     connection: &mut PgConnection,
     from: NaiveDate,
     to: NaiveDate,
-    stock: &super::Stock,
+    stock: &mut super::Stock,
+    acquisition: Option<super::Acquisition<'_>>,
 ) -> Result<CandleInput, ApiError> {
+    if stock.revision.is_empty() {
+        let acquisition =
+            acquisition.ok_or_else(|| invalid("Saved backtest has no pinned candle revision"))?;
+        stock.revision = crate::snapshot_import::pin_history(
+            connection,
+            &stock.symbol,
+            from,
+            to,
+            acquisition.settings,
+            acquisition.broker,
+        )
+        .await?;
+    }
     let (snapshot, rows, sessions, calendar) =
         crate::snapshot_import::backtest_range(connection, &stock.revision, from, to)
             .await

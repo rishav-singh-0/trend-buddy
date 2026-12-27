@@ -50,6 +50,7 @@ pub const BACKTEST: CloseBacktest = CloseBacktest {
 pub fn configure(fast: usize, slow: usize) -> CloseRun {
     CloseRun {
         lookback: slow,
+        restore: |state| Ok(Box::new(serde_json::from_value::<Crossover>(state)?)),
         signal: Box::new(move || {
             Box::new(Crossover {
                 fast,
@@ -61,15 +62,19 @@ pub fn configure(fast: usize, slow: usize) -> CloseRun {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
 struct Crossover {
     fast: usize,
     slow: usize,
     closes: VecDeque<u64>,
-    previous: Option<Ordering>,
+    previous: Option<i8>,
 }
 
 impl CloseSignal for Crossover {
+    fn checkpoint(&self) -> anyhow::Result<serde_json::Value> {
+        Ok(serde_json::to_value(self)?)
+    }
+
     fn on_close(&mut self, close_paise: u64, shares: u64) -> CloseDecision {
         if self.closes.len() == self.slow {
             self.closes.pop_front();
@@ -87,7 +92,10 @@ impl CloseSignal for Crossover {
         let slow_sum = self.closes.iter().sum::<u64>();
         // Compare exact averages; only the displayed values are rounded to paise.
         let relation = (fast_sum * slow_count).cmp(&(slow_sum * fast_count));
-        let previous = self.previous.replace(relation);
+        let previous = self
+            .previous
+            .replace(relation as i8)
+            .map(|value| value.cmp(&0));
         let metrics = [
             (
                 "fastPaise".to_owned(),
@@ -101,7 +109,7 @@ impl CloseSignal for Crossover {
         .into();
         let side = match (previous, relation, shares) {
             (Some(Ordering::Less | Ordering::Equal), Ordering::Greater, 0) => Side::Buy,
-            (Some(Ordering::Greater | Ordering::Equal), Ordering::Less, 1) => Side::Sell,
+            (Some(Ordering::Greater | Ordering::Equal), Ordering::Less, 1..) => Side::Sell,
             (None, _, _) => {
                 return CloseDecision::Hold {
                     reason: "First complete lookback establishes the crossover baseline",

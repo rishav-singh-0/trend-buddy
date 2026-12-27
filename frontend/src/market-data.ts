@@ -14,6 +14,7 @@ export interface SnapshotCatalogEntry {
   revision: string
   firstDate: string
   lastDate: string
+  backtestSource: boolean
   sessionDates?: string[]
 }
 

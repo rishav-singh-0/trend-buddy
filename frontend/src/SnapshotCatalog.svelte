@@ -19,7 +19,8 @@
 
   function pickRevision(value: string) {
     revision = value
-    date = revisions.find((entry) => entry.revision === value)?.lastDate ?? ''
+    const entry = revisions.find((item) => item.revision === value)
+    date = entry?.sessionDates?.at(-1) ?? entry?.lastDate ?? ''
   }
 
   function pickSymbol(value: string) {
@@ -44,8 +45,8 @@
         const importedEntry = next.find((entry) => entry.revision === imported)
         if (importedEntry) {
           symbol = importedEntry.symbol
-          pickRevision(imported)
-          if (importedEntry.sessionDates) date = importedEntry.firstDate
+          revision = imported
+          date = importedEntry.sessionDates?.[0] ?? importedEntry.lastDate
         }
       }
     } catch {

@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="light">
 <title>Trend Buddy · UI &amp; UX design guide</title>
 <script src="./trend-buddy-theme.js"></script>
-<link rel="stylesheet" href="./components.css">
+<link rel="stylesheet" href="./components.css?v=2">
 <link rel="stylesheet" href="./trend-buddy-theme.css">
 <style>
 :root {--focus:#a079e7}
@@ -33,7 +33,7 @@ summary {cursor:pointer}
 .bar {min-height:62px;display:flex;align-items:center;justify-content:space-between;gap:9px;padding:8px clamp(15px,3vw,40px);background:white;border-bottom:1px solid var(--border);font-size:13px}
 .bar .path {color:var(--muted)}
 .bar a {font-weight:690;white-space:nowrap}
-main {max-width:1150px;margin:auto;padding:27px clamp(15px,3vw,40px) 40px}
+.content {padding-top:27px}
 .hero {padding:20px 23px;background:var(--lavender);border:1px solid #e5d8f4;border-radius:14px;margin-bottom:15px}
 h1 {font-size:clamp(28px,3.6vw,44px);line-height:1.05;letter-spacing:-.045em}
 h2 {font-size:clamp(19px,2.2vw,24px);line-height:1.2;letter-spacing:-.025em}
@@ -156,7 +156,7 @@ dialog footer {display:flex;justify-content:flex-end;gap:7px;margin-top:10px}
   </aside>
   <div class="workspace">
     <header class="bar"><span class="path">Workspace / <strong>Design guide</strong></span><div class="guide-actions"><label class="guide-theme">Appearance <select data-theme-select><option value="light">Light</option><option value="dark">Dark</option><option value="system">System</option></select></label><a href="./dashboard.html">Open dashboard</a></div></header>
-    <main id="guide" tabindex="-1">
+    <main class="content" id="guide" tabindex="-1">
       <header class="hero">
         <h1>UI &amp; UX design guide</h1>
         <p>The finalized Trend Buddy dashboard is the reference for new screens. Keep financial context, data scope, and the next available action clear.</p>
@@ -228,6 +228,7 @@ dialog footer {display:flex;justify-content:flex-end;gap:7px;margin-top:10px}
         <ul class="rule-list">
           <li>Desktop uses a 212 px dark sidebar and a white top bar. The bottom toggle collapses the sidebar to an icon rail with accessible labels.</li>
           <li>Place workspace context on the left of the top bar. Keep trading mode, broker status, Notifications, and Settings on the right.</li>
+          <li>Center page content in a shared 60 rem column with responsive side gutters. Keep the sidebar and top bar outside that width limit.</li>
           <li>Size dashboard cards by the information they carry. Start the dashboard with portfolio totals, then Holdings breakdown, deployed strategies, and Order Book.</li>
           <li>Keep both charts beside one vertical summary stack on wide layouts. At 1,000 px and below, the charts share a row and the stack moves underneath. At 560 px and below, each chart gets its own row.</li>
           <li>At 720 px and below, the sidebar becomes a compact top navigation strip. Keep status labels, icon actions, and dashboard content legible at phone widths.</li>

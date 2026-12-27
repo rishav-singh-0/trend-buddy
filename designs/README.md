@@ -19,7 +19,8 @@ Open [the dashboard](http://localhost:8766/), [the design guide](http://localhos
 | [dashboard.html](dashboard.html) | Finalized dashboard |
 | [portfolio.html](portfolio.html) | The same interactive Holdings breakdown as Dashboard |
 | [strategies.html](strategies.html) | One card per sample strategy, with versions, presets, baskets, and advanced options. **Generate strategy** previews a recommendation, direct library addition, and build states including failure, retry, and blocked requests. No AI, builds, or backtests execute. See the [Strategy library specification](../docs/SPEC.md#strategy-library) for production scope. |
-| [backtests.html](backtests.html) | Run ledger for running and saved backtests, with a read-only draft handoff from Strategies |
+| [backtests.html](backtests.html) | Run ledger for running and saved backtests, with an interactive setup for drafts from Strategies |
+| [Backtest setup](backtests.html?strategy=SMA+crossover&version=1&build=Current+sample+build&symbols=UPL) | Final setup design with sample inputs. No backtest is submitted. |
 | [backtest-stats.html](backtest-stats.html) | Portfolio stats and a [multi-symbol trade explorer](http://localhost:8766/backtest-stats.html?run=109&view=trades). The explorer uses Lightweight Charts loaded from a CDN. Both views use sample data, not live backtest results. |
 | [deploy.html](deploy.html) | Paper account, ten sample strategies, account-wide Orderbook, and [run detail](deploy.html?run=42) with Overview, Stats, and a run Orderbook. Short selling, derivatives, news, and transcript examples are illustrative, not capabilities of the working app. Pause, resume, and close sample paper runs; reload to reset them. The Live market view sends no orders. |
 | [design-guide.html](design-guide.html) | Design rules, component examples, and a live dashboard |
@@ -36,3 +37,7 @@ Open [the dashboard](http://localhost:8766/), [the design guide](http://localhos
 Use one of the blank pages as a template for new content. Keep the `<main>` inside `<trend-shell>` and put page-specific styles or scripts in separate files.
 
 The [connected broker preview](http://localhost:8766/dashboard.html?broker=Zerodha) shows the sample `Broker: Zerodha` state. Set `connected-broker` on `<trend-shell>` when a connection is confirmed, and remove the attribute on disconnect.
+
+## Backtest setup
+
+Open a draft from Strategies to see the selected setup design: 7 days, 30 days, 1 year, or a custom date range. Broker, month, and year use the same compact picker; the year list also supports search.

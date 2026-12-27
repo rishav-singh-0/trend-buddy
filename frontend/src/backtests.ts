@@ -6,7 +6,7 @@ export type Input = {
   strategy: string
   version: number
   parameters: Parameters
-  stocks: { symbol: string; revision: string }[]
+  stocks: { symbol: string; revision?: string }[]
   observations?: Record<string, unknown>
   from: string
   to: string
@@ -78,7 +78,7 @@ export function setupUrl(input: Input, runId: number) {
   return '/backtests/setup?' + new URLSearchParams({
     observationsFromRun: String(runId),
     strategy: input.strategy, version: String(input.version), symbols: input.stocks.map(stock => stock.symbol).join(','),
-    parameters: JSON.stringify(input.parameters), revisions: JSON.stringify(input.stocks.map(stock => stock.revision)),
+    parameters: JSON.stringify(input.parameters),
     sessionDate: input.from, endSessionDate: input.to, amount: String(input.startingCashPaise / 100),
     costProfile: input.costs.broker?.type ?? (input.costs.chargePaise ? 'fixed' : 'none'),
     charge: String(input.costs.chargePaise / 100), slippage: String(input.costs.slippagePaise / 100),

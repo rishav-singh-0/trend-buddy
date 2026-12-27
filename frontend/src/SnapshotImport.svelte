@@ -13,13 +13,15 @@
 <script lang="ts">
   import { onDestroy } from 'svelte'
 
-  let { onImported, onSessionExpired }: {
+  let { onImported, onSessionExpired, allowHistoryAssignment = false }: {
     onImported: (snapshot: ImportedSnapshot) => void
     onSessionExpired: () => void
+    allowHistoryAssignment?: boolean
   } = $props()
 
   const maxUploadBytes = 24 * 1024 * 1024
   let files = $state<FileList>()
+  let assignHistory = $state(false)
   let submitting = $state(false)
   let error = $state('')
   let result = $state('')
@@ -74,7 +76,7 @@
     submitting = true
     try {
       // Send the original JSON bytes so price decimals never go through JavaScript numbers.
-      const response = await fetch('/api/market-data/snapshots', {
+      const response = await fetch('/api/market-data/snapshots' + (assignHistory ? '?assignHistory=true' : ''), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: file,
@@ -97,7 +99,8 @@
 
       const snapshot: ImportedSnapshot = await response.json()
       if (signal.aborted) return
-      result = snapshot.created ? 'Snapshot saved. Review its coverage below.' : 'This file matches an existing revision. Review its coverage below.'
+      result = assignHistory ? `${snapshot.symbol}: backtest source assigned.`
+        : snapshot.created ? 'Snapshot saved. Review its coverage below.' : 'This file matches an existing revision. Review its coverage below.'
       onImported(snapshot)
     } catch {
       if (!signal.aborted) error = 'The snapshot could not be imported. Try again.'
@@ -126,6 +129,9 @@
           {submitting ? 'Validating…' : 'Import and open'}
         </button>
       </div>
+      {#if allowHistoryAssignment}
+        <label><input type="checkbox" bind:checked={assignHistory} disabled={submitting} /> Use this series as the backtest source for this symbol (replaces any current assignment)</label>
+      {/if}
     </form>
     {#if error}<p role="alert" class="warning">{error}</p>{/if}
     {#if result}<p role="status">{result}</p>{/if}
@@ -134,9 +140,9 @@
       <p>For a new symbol, set <code>instrument.tickSize</code> to the minimum price increment, using a positive decimal with up to six places. Set <code>instrument.lotSize</code> to the number of shares per lot, using a positive integer. New instruments use INR. You can omit <code>instrument</code> for a symbol already in the catalog.</p>
       <p>Use <code>raw</code> or <code>unknown</code> for the adjustment policy. Use UTC epoch seconds at the start of each minute, positive decimal prices, and integer volume. Plain decimal numbers and quoted decimal prices are accepted.</p>
       <pre><code>{example}</code></pre>
-      <p>For a range, replace the top-level <code>sessionDate</code> and <code>candles</code> with a <code>sessions</code> array. Each entry has its own <code>sessionDate</code> and <code>candles</code>.</p>
-      <p>List 2–366 open sessions in date order with a declared calendar (up to five with the bundled calendar). Include every open date between the first and last session. Use an empty <code>candles</code> array for an open session with no data.</p>
-      <p>The bundled NSE calendar covers 23–30 November 2026, with closures on 24, 28 and 29 November. To import a range outside those dates, add a top-level <code>calendar</code> with an exchange source reference and one <code>regular</code>, <code>closed</code>, or <code>special</code> entry for every date. For a special session, supply <code>opensAt</code> and <code>closesAt</code> as HH:MM in IST, using the exchange-published normal market hours, or use a <code>windows</code> array of those pairs if trading stopped and reopened. The revision records the calendar as declared on import.</p>
+      <p>For backtests outside the bundled calendar, import a <code>sessions</code> array and a top-level <code>calendar</code>, even for one session. Each session has its own <code>sessionDate</code> and <code>candles</code>.</p>
+      <p>List 1–366 open sessions with a declared calendar (2–5 with the bundled calendar). Include every open session in the period. Declare verified closed dates in the calendar only, including closures before the first or after the last open session.</p>
+      <p>The bundled NSE calendar covers 23–30 November 2026, with closures on 24, 28 and 29 November. Outside those dates, give the <code>calendar</code> an exchange source reference and one <code>regular</code>, <code>closed</code>, or <code>special</code> entry for every date. For a special session, supply <code>opensAt</code> and <code>closesAt</code> as HH:MM in IST, or use a <code>windows</code> array if trading stopped and reopened.</p>
       <pre><code>{calendarExample}</code></pre>
     </details>
   </div>

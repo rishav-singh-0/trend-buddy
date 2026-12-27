@@ -79,8 +79,6 @@
 #deployment-stats {
   container:stats / inline-size;
   --stats-grid:clamp(14px,2vw,24px);
-  max-width:60rem;
-  margin-inline:auto;
 }
 #deployment-stats .stats-nav {margin-top:0}
 #deployment-stats,#deployment-overview {display:grid;gap:14px}

@@ -19,14 +19,9 @@
 :root[data-theme="dark"] .rail :is(.brand, .nav-link) { color: var(--ink); }
 :root[data-theme="dark"] .secondary { background: var(--raised); }
 button:disabled { cursor: not-allowed; }
-.deploy-tabs button[aria-pressed="true"] { color: var(--accent); border-bottom-color: var(--accent); }
-.deploy-preview > :is(.page-heading, .paper-feedback, .order-layout, .run-layout, .paper-layout) { margin-block: 0 14px; }
+.deploy-preview > :is(.page-heading, .paper-feedback, .order-layout) { margin-block: 0 14px; }
 .workspace-content > :is(.holdings-summary, .insights) { margin-bottom: 0; }
 .strategy-preview { padding-inline: 0; }
-.workspace-content:has(> .stats) { padding: 0; }
-.workspace-content .stats { width: 100%; margin-inline: auto; }
+.workspace-content:has(> .stats) { padding-block: 0; }
 :root[data-theme="dark"] .topbar,
 :root[data-theme="dark"] .top-dropdown { color: var(--ink); }
-@media (max-width: 720px) {
-  .deploy-preview .run-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}

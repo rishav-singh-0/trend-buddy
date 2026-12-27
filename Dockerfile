@@ -21,6 +21,11 @@ RUN --mount=type=cache,id=trend-buddy-cargo-registry,target=/usr/local/cargo/reg
     && test -x /build/bin/trend-buddy
 
 FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends python3-venv ca-certificates \
+    && python3 -m venv /opt/yfinance \
+    && /opt/yfinance/bin/pip install --no-cache-dir yfinance==1.8.0 \
+    && rm -rf /var/lib/apt/lists/*
+ENV YFINANCE_PYTHON=/opt/yfinance/bin/python
 WORKDIR /app
 COPY --from=backend /build/bin/ /usr/local/bin/
 COPY --from=frontend /build/dist/ ./public/

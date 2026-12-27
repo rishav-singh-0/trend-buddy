@@ -42,6 +42,53 @@
   let broker = $state<Broker>('loading')
   let brokerError = $state('')
   let brokerBusy = $state(false)
+  type ProviderSettings = {
+    live: 'none' | 'upstox' | 'zerodha'
+    historical: 'assigned' | 'zerodha' | 'upstox' | 'yfinance'
+    yfinanceFallback: boolean
+    broker: 'none' | 'zerodha'
+  }
+  let providers = $state<ProviderSettings>()
+  let providerNotice = $state('')
+  let providerBusy = $state(false)
+
+  async function loadProviders(signal?: AbortSignal) {
+    try {
+      const response = await fetch('/api/settings/providers', { signal, cache: 'no-store' })
+      if (response.status === 401) onSignedOut()
+      if (!response.ok) throw new Error()
+      providers = await response.json()
+      providerNotice = ''
+    } catch {
+      if (!signal?.aborted) providerNotice = 'Could not load provider settings.'
+    }
+  }
+
+  async function saveProviders(event: SubmitEvent) {
+    event.preventDefault()
+    if (!providers || providerBusy) return
+    providerBusy = true
+    providerNotice = ''
+    try {
+      const response = await fetch('/api/settings/providers', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(providers),
+      })
+      if (response.status === 401) onSignedOut()
+      if (!response.ok) throw new Error()
+      providers = await response.json()
+      providerNotice = 'Provider settings saved.'
+      window.dispatchEvent(new Event('provider-settings-saved'))
+    } catch {
+      providerNotice = 'Could not save provider settings.'
+    } finally {
+      providerBusy = false
+    }
+  }
+
+  function openProviderSettings() {
+    menu = 'settings'
+    settings?.focus()
+  }
   const liveMode = new URLSearchParams(location.search).get('mode') === 'live'
   let live = $derived(section === 'Deploy' && liveMode)
 
@@ -65,12 +112,14 @@
   }
   onMount(() => {
     loadPreferences()
+    window.addEventListener('open-provider-settings', openProviderSettings)
     const syncMedia = () => { systemDark = media.matches }
     media.addEventListener('change', syncMedia)
     window.addEventListener('storage', loadPreferences)
     return () => {
       media.removeEventListener('change', syncMedia)
       window.removeEventListener('storage', loadPreferences)
+      window.removeEventListener('open-provider-settings', openProviderSettings)
     }
   })
   $effect(() => {
@@ -80,6 +129,7 @@
     if (!authenticated) return
     const request = new AbortController()
     void loadBroker(request.signal)
+    void loadProviders(request.signal)
     void loadAlerts(request.signal)
     return () => request.abort()
   })
@@ -225,6 +275,37 @@
                 {#if theme !== 'system'}
                   <button class="text-action" type="button" onclick={() => { theme = 'system'; save(themeKey, theme) }}>Use system appearance</button>
                 {/if}
+                <form class="notice-item provider-settings" onsubmit={saveProviders}>
+                  {#if providers}
+                    <label>Live data provider
+                      <select bind:value={providers.live} disabled={providerBusy}>
+                        <option value="none">None</option>
+                        <option value="upstox">Upstox</option>
+                        <option value="zerodha" disabled>Zerodha · not available for paper</option>
+                      </select>
+                    </label>
+                    {#if providers.live === 'upstox'}<p>Upstox uses the access token configured on the server.</p>{/if}
+                    <label>Historical data provider
+                      <select bind:value={providers.historical} disabled={providerBusy}>
+                        <option value="assigned">Assigned imports</option>
+                        <option value="zerodha">Zerodha</option>
+                        <option value="upstox">Upstox</option>
+                        <option value="yfinance">yfinance</option>
+                      </select>
+                    </label>
+                    <label>Execution broker
+                      <select bind:value={providers.broker} disabled={providerBusy}>
+                        <option value="none">None</option>
+                        <option value="zerodha">Zerodha</option>
+                      </select>
+                    </label>
+                    <label><input type="checkbox" bind:checked={providers.yfinanceFallback} disabled={providerBusy}> Try yfinance if the primary source is incomplete</label>
+                    <button class="action" type="submit" disabled={providerBusy}>Save providers</button>
+                  {:else if providerNotice}
+                    <button class="text-action" type="button" onclick={() => loadProviders()}>Retry provider settings</button>
+                  {/if}
+                  {#if providerNotice}<p role="status">{providerNotice}</p>{/if}
+                </form>
                 <div class="notice-item">
                   {#if broker === 'connected' || broker === 'disconnected'}
                     <button class="action" type="button" disabled={brokerBusy} onclick={changeBroker}>{broker === 'connected' ? 'Disconnect broker' : 'Connect Zerodha'}</button>
@@ -249,6 +330,8 @@
 </div>
 
 <style>
+  .provider-settings, .provider-settings label:has(select) { display: grid; gap: 6px; }
+  .provider-settings button { justify-self: start; }
   .workspace-body { min-width: 0; }
   .workspace-content { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; align-content: start; }
   .workspace-content > :global(*) { grid-column: 1 / -1; }

@@ -1,0 +1,152 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1480" height="1200" viewBox="0 0 1480 1200" role="img" aria-labelledby="title desc">
+<title id="title">Trend Buddy system architecture</title>
+<desc id="desc">A Svelte workspace calls an Axum application. Four lanes show historical candle import and storage, strategies and backtests, recorded-quote paper trading, and Zerodha holdings. A shared PostgreSQL database persists the relevant data for each lane. Live market deployment is not wired.</desc>
+<defs>
+<style>
+text {font-family: Roboto, "Helvetica Neue", Arial, sans-serif; fill:#1d1b20}
+.hero {font-size:50px; font-weight:700; letter-spacing:-1px}
+.heading {font-size:22px; font-weight:700}
+.label {font-size:14px; font-weight:700; letter-spacing:1.05px}
+.body {font-size:16px; fill:#49454f}
+.code {font-size:13px; font-family:Menlo, Consolas, monospace; fill:#49454f}
+.note {font-size:14px; fill:#49454f}
+a:hover text {text-decoration:underline}
+</style>
+<marker id="arrow" viewBox="0 0 10 10" markerWidth="7" markerHeight="7" refX="9" refY="5" orient="auto-start-reverse">
+<path d="M0 0L10 5L0 10Z" fill="#625b71"/>
+</marker>
+</defs>
+<rect x="0" y="0" width="1480" height="1200" rx="0" fill="#fffbfe" />
+<text x="42" y="45" class="label" style="fill:#4f378b">TREND BUDDY</text>
+<text x="40" y="105" class="hero">System architecture</text>
+<text x="42" y="139" class="body">Historical candles → backtests   /   Recorded quotes → paper orders   /   Zerodha → portfolio holdings</text>
+<rect x="40" y="162" width="1400" height="70" rx="18" fill="#eaddff" />
+<text x="62" y="191" class="heading">Svelte workspace</text>
+<text x="62" y="216" class="body">Dashboard · Market Data · Strategies · Backtests &amp; Trade Explorer · Deploy &amp; Orderbook · Portfolio · Settings</text>
+<path d="M740 235V252" stroke="#625b71" stroke-width="2" stroke-linejoin="round" fill="none" marker-end="url(#arrow)"/>
+<rect x="40" y="255" width="1400" height="88" rx="24" fill="#f1ebfa" />
+<text x="62" y="287" class="heading">Axum application</text>
+<text x="62" y="313" class="body">Serves the frontend and JSON APIs. App sessions use GitHub OAuth in production; local mode is also supported.</text>
+<text x="1107" y="286" class="label" style="fill:#4f378b">HTTP REQUESTS + RESPONSES</text>
+<a href="../backend/src/main.rs"><text x="1107" y="315" class="code">backend/src/main.rs</text></a>
+<rect x="44" y="367" width="348" height="486" rx="22" fill="#e3f2fd" />
+<text x="68" y="396" class="label" style="fill:#174c76">MARKET DATA</text>
+<rect x="392" y="367" width="348" height="486" rx="22" fill="#f0e9ff" />
+<text x="416" y="396" class="label" style="fill:#4f378b">STRATEGIES &amp; BACKTESTS</text>
+<rect x="740" y="367" width="348" height="486" rx="22" fill="#e4f4ee" />
+<text x="764" y="396" class="label" style="fill:#005047">PAPER DEPLOYMENT</text>
+<rect x="1088" y="367" width="348" height="486" rx="22" fill="#fff2dc" />
+<text x="1112" y="396" class="label" style="fill:#704c08">BROKER &amp; PORTFOLIO</text>
+<path d="M740 343V355M218 355H1262" stroke="#625b71" stroke-width="2" fill="none"/>
+<path d="M218 355V366" stroke="#625b71" stroke-width="2" stroke-linejoin="round" fill="none" marker-end="url(#arrow)"/>
+<path d="M566 355V366" stroke="#625b71" stroke-width="2" stroke-linejoin="round" fill="none" marker-end="url(#arrow)"/>
+<path d="M914 355V366" stroke="#625b71" stroke-width="2" stroke-linejoin="round" fill="none" marker-end="url(#arrow)"/>
+<path d="M1262 355V366" stroke="#625b71" stroke-width="2" stroke-linejoin="round" fill="none" marker-end="url(#arrow)"/>
+<rect x="52" y="413" width="332" height="105" rx="18" fill="#fffbfe" />
+<text x="68" y="442" class="heading">Candle &amp; calendar inputs</text>
+<text x="68" y="468" class="body">Uploaded NSE 1-minute OHLCV JSON;</text>
+<text x="68" y="489" class="body">session calendars and archive publication.</text>
+<a href="../frontend/src/SnapshotImport.svelte"><text x="68" y="506" class="code">SnapshotImport.svelte</text></a>
+<rect x="400" y="413" width="332" height="105" rx="18" fill="#fffbfe" />
+<text x="416" y="442" class="heading">Strategy catalog</text>
+<text x="416" y="468" class="body">Cargo discovers backtest adapters.</text>
+<text x="416" y="489" class="body">Core definitions and saved presets.</text>
+<a href="strategy-discovery-architecture.svg"><text x="416" y="506" class="code">build.rs · strategy discovery detail</text></a>
+<rect x="748" y="413" width="332" height="105" rx="18" fill="#fffbfe" />
+<text x="764" y="442" class="heading">Recorded quote feed</text>
+<text x="764" y="468" class="body">Bundled INFY bid / ask and size frames.</text>
+<text x="764" y="489" class="body">Shared playback cursor; no live feed.</text>
+<a href="../backend/src/paper_recording.json"><text x="764" y="506" class="code">paper_recording.json</text></a>
+<rect x="1096" y="413" width="332" height="105" rx="18" fill="#fffbfe" />
+<text x="1112" y="442" class="heading">Zerodha Kite</text>
+<text x="1112" y="468" class="body">Broker login, token exchange, profile</text>
+<text x="1112" y="489" class="body">and read-only holdings integration.</text>
+<a href="../backend/src/broker.rs"><text x="1112" y="506" class="code">backend/src/broker.rs</text></a>
+<path d="M218 521V539" stroke="#625b71" stroke-width="2" stroke-linejoin="round" fill="none" marker-end="url(#arrow)"/>
+<path d="M566 521V539" stroke="#625b71" stroke-width="2" stroke-linejoin="round" fill="none" marker-end="url(#arrow)"/>
+<path d="M914 521V539" stroke="#625b71" stroke-width="2" stroke-linejoin="round" fill="none" marker-end="url(#arrow)"/>
+<path d="M1262 521V539" stroke="#625b71" stroke-width="2" stroke-linejoin="round" fill="none" marker-end="url(#arrow)"/>
+<rect x="52" y="542" width="332" height="122" rx="18" fill="#fffbfe" />
+<text x="68" y="571" class="heading">Snapshot ingestion</text>
+<text x="68" y="597" class="body">Validates session windows and candles,</text>
+<text x="68" y="618" class="body">normalizes prices, records gaps and</text>
+<text x="68" y="639" class="body">publishes a versioned snapshot.</text>
+<a href="../backend/src/snapshot_import.rs"><text x="68" y="652" class="code">snapshot_import.rs</text></a>
+<rect x="400" y="542" width="332" height="122" rx="18" fill="#fffbfe" />
+<text x="416" y="571" class="heading">Research &amp; backtest API</text>
+<text x="416" y="597" class="body">Research: JSON in/out of strategy CLIs.</text>
+<text x="416" y="618" class="body">Backtest: queues selected version,</text>
+<text x="416" y="639" class="body">snapshot IDs, costs and observations.</text>
+<a href="../backend/src/strategies/mod.rs"><text x="416" y="652" class="code">strategies/mod.rs</text></a>
+<rect x="748" y="542" width="332" height="122" rx="18" fill="#fffbfe" />
+<text x="764" y="571" class="heading">Paper run worker</text>
+<text x="764" y="597" class="body">Two recorded INFY entry rules.</text>
+<text x="764" y="618" class="body">Allocations, pause/resume, close and</text>
+<text x="764" y="639" class="body">review after feed interruption.</text>
+<a href="../backend/src/paper_runs.rs"><text x="764" y="652" class="code">paper_runs.rs</text></a>
+<rect x="1096" y="542" width="332" height="122" rx="18" fill="#fffbfe" />
+<text x="1112" y="571" class="heading">Holdings API &amp; cache</text>
+<text x="1112" y="597" class="body">Fetches current holdings when connected.</text>
+<text x="1112" y="618" class="body">Saves broker-account snapshots for</text>
+<text x="1112" y="639" class="body">fallback when live reads are unavailable.</text>
+<a href="../backend/src/broker.rs"><text x="1112" y="652" class="code">GET /api/broker/zerodha/holdings</text></a>
+<path d="M218 668V685" stroke="#625b71" stroke-width="2" stroke-linejoin="round" fill="none" marker-end="url(#arrow)"/>
+<path d="M566 668V685" stroke="#625b71" stroke-width="2" stroke-linejoin="round" fill="none" marker-end="url(#arrow)"/>
+<path d="M914 668V685" stroke="#625b71" stroke-width="2" stroke-linejoin="round" fill="none" marker-end="url(#arrow)"/>
+<path d="M1262 668V685" stroke="#625b71" stroke-width="2" stroke-linejoin="round" fill="none" marker-end="url(#arrow)"/>
+<rect x="52" y="688" width="332" height="151" rx="18" fill="#fffbfe" />
+<text x="68" y="717" class="heading">Snapshot catalog</text>
+<text x="68" y="743" class="body">Browse revisions and session coverage.</text>
+<text x="68" y="764" class="body">Preview candles and select snapshots</text>
+<text x="68" y="785" class="body">for reproducible backtests.</text>
+<a href="../backend/src/market_data.rs"><text x="68" y="827" class="code">market_data.rs</text></a>
+<rect x="400" y="688" width="332" height="151" rx="18" fill="#fffbfe" />
+<text x="416" y="717" class="heading">Backtest worker</text>
+<text x="416" y="743" class="body">Loads pinned candles; runs scheduled</text>
+<text x="416" y="764" class="body">SMA replay or historical adapters.</text>
+<text x="416" y="785" class="body">Simulated fills, costs, equity and reports;</text>
+<text x="416" y="806" class="body">Trade Explorer reads results and events.</text>
+<a href="../backend/src/backtests/mod.rs"><text x="416" y="827" class="code">backtests/mod.rs · Nautilus replay</text></a>
+<rect x="748" y="688" width="332" height="151" rx="18" fill="#fffbfe" />
+<text x="764" y="717" class="heading">Simulated order lifecycle</text>
+<text x="764" y="743" class="body">Nautilus IOC matcher prices against</text>
+<text x="764" y="764" class="body">quotes; tracks orders, fills, reserves,</text>
+<text x="764" y="785" class="body">positions and P&amp;L for the paper account.</text>
+<a href="../backend/src/paper_matcher.rs"><text x="764" y="827" class="code">paper_matcher.rs</text></a>
+<rect x="1096" y="688" width="332" height="151" rx="18" fill="#fffbfe" />
+<text x="1112" y="717" class="heading">Portfolio view</text>
+<text x="1112" y="743" class="body">Dashboard totals and holdings breakdown</text>
+<text x="1112" y="764" class="body">by stock, sector and market cap.</text>
+<text x="1112" y="785" class="body">Separate from paper account positions.</text>
+<a href="../frontend/src/Holdings.svelte"><text x="1112" y="827" class="code">Holdings.svelte</text></a>
+<rect x="40" y="870" width="1400" height="150" rx="24" fill="#eeeaf5" />
+<text x="62" y="904" class="heading">PostgreSQL + TimescaleDB</text>
+<text x="865" y="902" class="note">SQLx migrations at startup · persistent Docker volume</text>
+<rect x="52" y="921" width="332" height="82" rx="14" fill="#fffbfe" />
+<text x="68" y="946" class="label" style="fill:#4f378b">Revisions &amp; candles</text>
+<text x="68" y="971" class="note">Instruments, series, historical candles,</text>
+<text x="68" y="990" class="note">session calendars and revision metadata.</text>
+<rect x="400" y="921" width="332" height="82" rx="14" fill="#fffbfe" />
+<text x="416" y="946" class="label" style="fill:#4f378b">Presets &amp; backtest results</text>
+<text x="416" y="971" class="note">Queued runs, pinned inputs, reports</text>
+<text x="416" y="990" class="note">and persisted backtest events.</text>
+<rect x="748" y="921" width="332" height="82" rx="14" fill="#fffbfe" />
+<text x="764" y="946" class="label" style="fill:#4f378b">Paper account &amp; orders</text>
+<text x="764" y="971" class="note">Cash, playback and run state; orders,</text>
+<text x="764" y="990" class="note">fills and events stored in run JSON.</text>
+<rect x="1096" y="921" width="332" height="82" rx="14" fill="#fffbfe" />
+<text x="1112" y="946" class="label" style="fill:#4f378b">Broker holdings cache</text>
+<text x="1112" y="971" class="note">Per broker/account holdings snapshot</text>
+<text x="1112" y="990" class="note">with its fetch timestamp.</text>
+<path d="M384 764H398" stroke="#625b71" stroke-width="2" stroke-linejoin="round" fill="none" marker-end="url(#arrow)"/>
+<path d="M218 842V866" stroke="#625b71" stroke-width="2" stroke-linejoin="round" fill="none" marker-end="url(#arrow)"/>
+<path d="M566 842V866" stroke="#625b71" stroke-width="2" stroke-linejoin="round" fill="none" marker-end="url(#arrow)"/>
+<path d="M914 842V866" stroke="#625b71" stroke-width="2" stroke-linejoin="round" fill="none" marker-end="url(#arrow)"/>
+<path d="M1417 605H1429V861H1262V866" stroke="#625b71" stroke-width="2" stroke-linejoin="round" fill="none" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<rect x="40" y="1039" width="1400" height="78" rx="18" fill="#fff4e6" stroke="#9a6726" stroke-dasharray="6 5"/>
+<text x="62" y="1069" class="heading" style="fill:#704c08">Live trading · not wired</text>
+<text x="62" y="1095" class="body">Deploy has a Live market view, but no live strategy runner, broker order routing or streaming candle writer. The live_candles table exists in schema only.</text>
+<text x="42" y="1152" class="label" style="fill:#4f378b">APP HOSTING</text>
+<text x="182" y="1152" class="body">Docker Compose runs the app and database; the image bundles the Svelte build and Rust binaries. Liveness and readiness endpoints check the app and database.</text>
+<text x="42" y="1179" class="note">Solid arrows show implemented flows. The dashed boundary marks unavailable live trading.</text>
+</svg>

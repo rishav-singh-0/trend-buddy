@@ -8,7 +8,7 @@ Trend Buddy lets traders test strategies and see which run placed an order or ho
 The trader's rules for evaluating inputs and deciding when to trade.
 
 **Stock pool**:
-The stocks made available to one **backtest** or **paper run**, selected individually or from a **symbol basket**.
+The stocks made available to one **backtest** or **deployment**, selected individually or from a **symbol basket**.
 
 **Symbol basket**:
 A named, reusable set of symbols. A basket created through the **screener** keeps the filter criteria alongside the symbols the trader chose to include.
@@ -37,6 +37,9 @@ The separate interactive workflow for moving through historical market time and 
 **Candle series**:
 The candles for one instrument from a given data source at a given interval and adjustment policy.
 
+**Assigned data source**:
+The market-data provider resolved for an instrument and a data purpose: live observations or historical candles. It is independent of the **broker connection** used for execution.
+
 **Snapshot revision**:
 A fixed set of completed candles available to a **backtest**, with its **exchange trading calendar** when known. Corrected candles or session hours belong to a new revision.
 
@@ -57,10 +60,16 @@ The candle interval displayed on the chart. It can differ from the **backtest ti
 The point in historical market time currently shown in **Replay**.
 
 **Deployment**:
-A **strategy run** that operates on incoming market data rather than replaying historical data. A **paper run** is a deployment with simulated execution.
+A **strategy run** that operates on incoming market data rather than replaying historical data. A **deployment** is either a **paper run** or a **live run**.
 
 **Paper run**:
 A **deployment** that simulates order execution in a **paper account**.
+
+**Live run**:
+A **deployment** that sends real orders to a brokerage account.
+
+**Execution destination**:
+The **paper account** or specific brokerage account that handles orders for a **deployment**. It is fixed for that deployment.
 
 **Strategy decision**:
 The outcome of a rule evaluation in a **strategy run**, including the reason and the input values the rule used. Holding is a decision even when the strategy places no order.

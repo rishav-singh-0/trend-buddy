@@ -3,7 +3,14 @@ mod explorer;
 mod native_replay;
 mod scheduled_close;
 
-use std::{collections::BTreeSet, io, time::Duration};
+use crate::{broker::Zerodha, providers::Settings};
+use std::{collections::BTreeSet, io, sync::Arc, time::Duration};
+
+#[derive(Clone, Copy)]
+struct Acquisition<'a> {
+    settings: Settings,
+    broker: Option<&'a Zerodha>,
+}
 
 #[cfg(test)]
 use crate::strategies::SMA;
@@ -48,6 +55,7 @@ struct Launch {
 #[serde(deny_unknown_fields)]
 struct Stock {
     symbol: String,
+    #[serde(default)]
     revision: String,
 }
 
@@ -71,9 +79,13 @@ fn discovered(
     })
 }
 
-async fn prepare(connection: &mut PgConnection, input: &Launch) -> Result<Prepared, ApiError> {
+async fn prepare(
+    connection: &mut PgConnection,
+    input: &mut Launch,
+    acquisition: Option<Acquisition<'_>>,
+) -> Result<Prepared, ApiError> {
     if let Some(strategy) = discovered(input) {
-        return scheduled_close::prepare(connection, input, strategy).await;
+        return scheduled_close::prepare(connection, input, strategy, acquisition).await;
     }
     let strategy = HISTORICAL
         .iter()
@@ -97,9 +109,15 @@ async fn prepare(connection: &mut PgConnection, input: &Launch) -> Result<Prepar
     })
     .map_err(invalid)?;
     let mut stocks = Vec::with_capacity(input.stocks.len());
-    for stock in &input.stocks {
-        let series =
-            candles::load_candles(connection, plan.first_candle_date, input.to, stock).await?;
+    for stock in &mut input.stocks {
+        let series = candles::load_candles(
+            connection,
+            plan.first_candle_date,
+            input.to,
+            stock,
+            acquisition,
+        )
+        .await?;
         native_replay::validate_candles(input.costs, &series.candles).map_err(invalid)?;
         stocks.push(series);
     }
@@ -231,9 +249,21 @@ async fn events(
 
 async fn launch(
     State(pool): State<PgPool>,
+    broker: Option<axum::Extension<Arc<Zerodha>>>,
     Json(input): Json<Launch>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    enqueue(&pool, input, None).await
+    if input.stocks.iter().any(|stock| !stock.revision.is_empty()) {
+        return Err(invalid(
+            "New backtests use the assigned historical series. Omit candle revisions, or rerun a saved backtest.",
+        ));
+    }
+    enqueue_with_provider(
+        &pool,
+        input,
+        None,
+        broker.as_ref().map(|ext| ext.0.as_ref()),
+    )
+    .await
 }
 
 async fn rerun(
@@ -246,8 +276,17 @@ async fn rerun(
 
 async fn enqueue(
     pool: &PgPool,
+    input: Launch,
+    expected_build: Option<&str>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    enqueue_with_provider(pool, input, expected_build, None).await
+}
+
+async fn enqueue_with_provider(
+    pool: &PgPool,
     mut input: Launch,
     expected_build: Option<&str>,
+    broker: Option<&Zerodha>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     if matches!(input.costs.broker, Some(NativeBroker::Custom { .. })) {
         return Err(invalid(
@@ -280,16 +319,47 @@ async fn enqueue(
             "The original backtest build is not available on this deployment",
         ));
     }
-    // Resolve pinned inputs again in the worker. This check keeps invalid drafts in setup.
-    let mut connection = pool.acquire().await.map_err(database_error)?;
-    drop(prepare(&mut connection, &input).await?);
+    let acquisition = if expected_build.is_none() {
+        Some(Acquisition {
+            settings: crate::providers::settings(
+                &mut *pool.acquire().await.map_err(database_error)?,
+            )
+            .await?,
+            broker,
+        })
+    } else {
+        None
+    };
+    // A losing writer of the same content-addressed pin must refresh its transaction snapshot.
+    for _ in 0..2 {
+        match validate_and_enqueue(pool, input.clone(), build, acquisition).await {
+            Err((StatusCode::CONFLICT, _)) => continue,
+            done => return done,
+        }
+    }
+    validate_and_enqueue(pool, input, build, acquisition).await
+}
+
+async fn validate_and_enqueue(
+    pool: &PgPool,
+    mut input: Launch,
+    build: &str,
+    acquisition: Option<Acquisition<'_>>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let mut tx = pool.begin().await.map_err(database_error)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?;
+    drop(prepare(&mut tx, &mut input, acquisition).await?);
     let id: i64 =
         sqlx::query_scalar("INSERT INTO backtests (inputs, build) VALUES ($1, $2) RETURNING id")
             .bind(DbJson(input))
             .bind(build)
-            .fetch_one(&mut *connection)
+            .fetch_one(&mut *tx)
             .await
             .map_err(database_error)?;
+    tx.commit().await.map_err(database_error)?;
     Ok((StatusCode::ACCEPTED, Json(json!({ "id": id }))))
 }
 
@@ -333,9 +403,15 @@ async fn execute_run(pool: &PgPool, run: &Run) -> anyhow::Result<()> {
         &run.build == build().await?,
         "The original backtest build is not available"
     );
-    let input = &run.inputs.0;
+    let mut input = run.inputs.0.clone();
+    ensure!(
+        input.stocks.iter().all(|stock| !stock.revision.is_empty()),
+        "The backtest has unpinned market data"
+    );
     let mut connection = pool.acquire().await?;
-    let prepared = prepare(&mut connection, input).await.map_err(api_context)?;
+    let prepared = prepare(&mut connection, &mut input, None)
+        .await
+        .map_err(api_context)?;
     drop(connection);
     let output = tokio::task::spawn_blocking(prepared).await??;
     let mut tx = pool.begin().await?;
@@ -381,6 +457,171 @@ mod tests {
 
     #[sqlx::test]
     #[ignore = "requires a TimescaleDB DATABASE_URL with permission to create test databases"]
+    async fn symbol_launch_blocks_gaps_and_runs_with_immutable_complete_inputs(
+        pool: PgPool,
+    ) -> anyhow::Result<()> {
+        let router = crate::app(pool.clone(), crate::auth::Auth::Local);
+        let post = |uri, body: Value| {
+            let router = router.clone();
+            async move {
+                let response = router
+                    .oneshot(
+                        Request::post(uri)
+                            .header("Host", "127.0.0.1:8080")
+                            .header("Content-Type", "application/json")
+                            .body(Body::from(body.to_string()))?,
+                    )
+                    .await?;
+                let status = response.status();
+                let body = to_bytes(response.into_body(), 512 * 1024).await?;
+                anyhow::Ok((status, serde_json::from_slice::<Value>(&body)?))
+            }
+        };
+        let start = crate::snapshot_import::Session::regular("2025-12-26".parse()?)
+            .starts_at
+            .timestamp();
+        let observation = |index: i64, volume| {
+            json!({
+                "time": start + index * 60, "open": 100, "high": 100,
+                "low": 100, "close": 100, "volume": volume
+            })
+        };
+        let upload = |candles| {
+            json!({
+                "symbol": "TITAN", "venue": "NSE", "interval": "1m", "source": "Test archive",
+                "adjustmentPolicy": "raw", "sessionKind": "regular",
+                "instrument": {"tickSize": "0.05", "lotSize": 1},
+                "sessions": [{"sessionDate": "2025-12-26", "candles": candles}],
+                "calendar": {"source": "Test exchange calendar",
+                    "days": [
+                        {"sessionDate": "2025-12-25", "kind": "closed"},
+                        {"sessionDate": "2025-12-26", "kind": "regular"},
+                        {"sessionDate": "2025-12-27", "kind": "closed"}
+                    ]}
+            })
+        };
+        let launch = json!({
+            "strategy": SMA, "version": 1, "parameters": {"fastPeriod": 1, "slowPeriod": 2},
+            "stocks": [{"symbol": "TITAN"}],
+            "from": "2025-12-25", "to": "2025-12-27", "startingCashPaise": 100_000,
+            "costs": {"chargePaise": 0, "slippagePaise": 0}
+        });
+        let candles: Vec<_> = (0..375)
+            .filter(|index| *index != 100)
+            .map(|index| observation(index, 100))
+            .collect();
+        let file = upload(candles);
+        let (status, result) = post("/api/market-data/snapshots", file.clone()).await?;
+        assert_eq!(status, StatusCode::CREATED, "{result}");
+        let original_calendar = result["range"]["calendarId"].clone();
+        assert!(original_calendar.is_string());
+        let (status, unassigned) = post("/api/backtests", launch.clone()).await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            unassigned["error"]
+                .as_str()
+                .unwrap()
+                .contains("no compatible historical source assigned")
+        );
+
+        let (status, reused) = post("/api/market-data/snapshots?assignHistory=true", file).await?;
+        assert_eq!(status, StatusCode::OK, "{reused}");
+        assert_eq!(reused["revision"], result["revision"]);
+
+        let (status, gap) = post("/api/backtests", launch.clone()).await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{gap}");
+        assert!(
+            gap["error"]
+                .as_str()
+                .unwrap()
+                .contains("TITAN: 1 missing candle ranges")
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM backtests")
+                .fetch_one(&pool)
+                .await?,
+            0
+        );
+        let (status, result) = post(
+            "/api/market-data/snapshots",
+            upload(vec![observation(100, 100)]),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{result}");
+        let mut unverified = launch.clone();
+        unverified["from"] = json!("2025-12-24");
+        let (status, missing_day) = post("/api/backtests", unverified).await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{missing_day}");
+        assert!(
+            missing_day["error"]
+                .as_str()
+                .unwrap()
+                .contains("unverified for 2025-12-24")
+        );
+
+        let mut invalid_pool = launch.clone();
+        invalid_pool["stocks"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"symbol": "NOTASSIGNED"}));
+        let (status, failure) = post("/api/backtests", invalid_pool).await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{failure}");
+        let unpublished: i64 = sqlx::query_scalar("SELECT count(*) FROM backtest_input_pins")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(unpublished, 0);
+
+        let (first, second) = tokio::join!(
+            post("/api/backtests", launch.clone()),
+            post("/api/backtests", launch),
+        );
+        let (status, accepted) = first?;
+        assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+        let (status, another) = second?;
+        assert_eq!(status, StatusCode::ACCEPTED, "{another}");
+        let pins: Vec<Value> = sqlx::query_scalar("SELECT calendar_ids FROM backtest_input_pins")
+            .fetch_all(&pool)
+            .await?;
+        assert_eq!(
+            pins,
+            [json!({
+                "2025-12-25": original_calendar,
+                "2025-12-26": original_calendar,
+                "2025-12-27": original_calendar
+            })]
+        );
+        let id = accepted["id"].as_i64().unwrap();
+        let run = get_run(&pool, id).await.map_err(api_context)?;
+        let revision = &run.inputs.0.stocks[0].revision;
+        let (status, result) = post(
+            "/api/market-data/snapshots",
+            upload(vec![observation(100, 250)]),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{result}");
+        let (current, pinned): (i64, i64) = sqlx::query_as(
+            "SELECT c.volume, h.volume FROM historical_candles h
+             JOIN snapshot_revisions r ON r.id = h.snapshot_revision_id
+             JOIN backtest_input_pins pin ON pin.snapshot_revision_id = r.id
+             JOIN historical_series_candles c USING (series_id, starts_at)
+             WHERE r.content_hash = decode($1, 'hex')
+                   AND h.starts_at = to_timestamp($2::bigint)",
+        )
+        .bind(revision)
+        .bind(start + 100 * 60)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!((current, pinned), (250, 100));
+        assert!(process_one(&pool).await?);
+        assert!(process_one(&pool).await?);
+        let run = get_run(&pool, id).await.map_err(api_context)?;
+        assert_eq!(run.status, "completed", "{:?}", run.error);
+        assert_eq!(run.result.unwrap().0["coverage"][0]["missing"], 0);
+        Ok(())
+    }
+
+    #[sqlx::test]
+    #[ignore = "requires a TimescaleDB DATABASE_URL with permission to create test databases"]
     async fn sma_launch_runs_to_saved_result_and_reruns_same_inputs(
         pool: PgPool,
     ) -> anyhow::Result<()> {
@@ -423,7 +664,13 @@ mod tests {
             "from":"2025-12-31","to":"2025-12-31","startingCashPaise":100_000,
             "costs":{"chargePaise":15,"slippagePaise":10}
         });
-        let (status, accepted) = call("POST", "/api/backtests".into(), payload.clone()).await?;
+        // Exercise the legacy pinned path retained for previously saved runs.
+        let enqueue_legacy = |payload| async {
+            let draft: Launch = serde_json::from_value(payload).unwrap();
+            enqueue(&pool, draft, None).await
+        };
+        let (status, Json(accepted)) =
+            enqueue_legacy(payload.clone()).await.map_err(api_context)?;
         assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
         let id = accepted["id"].as_i64().unwrap();
         assert!(process_one(&pool).await?);
@@ -490,11 +737,14 @@ mod tests {
         for tariff in ["zerodhaNseCashV1", "growwNseCashV1"] {
             let mut costed = payload.clone();
             costed["costs"]["broker"] = json!({"type":tariff});
-            let (status, _) = call("POST", "/api/backtests".into(), costed.clone()).await?;
+            let (status, _) = enqueue_legacy(costed.clone())
+                .await
+                .err()
+                .expect("invalid tariff");
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 
             costed["costs"]["chargePaise"] = json!(0);
-            let (status, accepted) = call("POST", "/api/backtests".into(), costed).await?;
+            let (status, Json(accepted)) = enqueue_legacy(costed).await.map_err(api_context)?;
             assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
             assert!(process_one(&pool).await?);
             let path = format!("/api/backtests/{}", accepted["id"]);
@@ -617,9 +867,11 @@ mod tests {
         let calendar = dates
             .iter()
             .map(|date| {
-                json!({
-                    "sessionDate":date, "kind": if regular(*date) {"regular"} else {"closed"}
-                })
+                if regular(*date) {
+                    json!({"sessionDate":date, "kind":"regular"})
+                } else {
+                    json!({"sessionDate":date,"kind":"closed"})
+                }
             })
             .collect::<Vec<_>>();
         let sessions = dates
@@ -627,7 +879,7 @@ mod tests {
             .filter(|day| regular(**day))
             .map(|&date| {
                 let open = Session::regular(date).starts_at.timestamp();
-                let candles = (0..15)
+                let candles = (0..375)
                     .map(|minute| {
                         let (price, high, low, volume) = match (date == scored, minute) {
                             (true, 5..=9) => (503, 503, 502, 400),
@@ -652,29 +904,64 @@ mod tests {
             })
             .collect();
         let router = crate::app(pool.clone(), crate::auth::Auth::Local);
-        let upload = router.clone().oneshot(Request::post("/api/market-data/snapshots")
-            .header("Host", "127.0.0.1:8080").header("Content-Type", "application/json")
-            .body(Body::from(json!({
+        let post = |path, body: Value| {
+            let router = router.clone();
+            async move {
+                let response = router
+                    .oneshot(
+                        Request::post(path)
+                            .header("Host", "127.0.0.1:8080")
+                            .header("Content-Type", "application/json")
+                            .body(Body::from(body.to_string()))?,
+                    )
+                    .await?;
+                let status = response.status();
+                let response: Value = serde_json::from_slice(
+                    &to_bytes(response.into_body(), 2 * 1024 * 1024).await?,
+                )?;
+                anyhow::Ok((status, response))
+            }
+        };
+        let mut incomplete = sessions.clone();
+        incomplete[0]["candles"].as_array_mut().unwrap().pop();
+        let imported = |sessions| {
+            json!({
                 "symbol":"ACC","venue":"NSE","interval":"1m","source":"Synthetic breakout candles",
                 "adjustmentPolicy":"raw","sessionKind":"regular",
                 "instrument":{"tickSize":"0.05","lotSize":1},
                 "calendar":{"source":"Synthetic exchange schedule","days":calendar},"sessions":sessions,
-            }).to_string()))?).await?;
-        let status = upload.status();
-        let revision: Value =
-            serde_json::from_slice(&to_bytes(upload.into_body(), 2 * 1024 * 1024).await?)?;
-        assert_eq!(status, StatusCode::CREATED, "{revision}");
-        let accepted = router.oneshot(Request::post("/api/backtests")
-            .header("Host", "127.0.0.1:8080").header("Content-Type", "application/json")
-            .body(Body::from(json!({
-                "strategy":"opening_range_breakout","version":1,"parameters":{"rangeBars":1},
-                "stocks":[{"symbol":"ACC","revision":revision["revision"]}],
-                "from":scored,"to":scored,"startingCashPaise":10_000_000,
-                "costs":{"chargePaise":0,"slippagePaise":0},
-                "observations":{"source":"Synthetic research inputs","historyFrom":first,"stocks":{"ACC":rows}},
-            }).to_string()))?).await?;
-        let status = accepted.status();
-        let accepted: Value = serde_json::from_slice(&to_bytes(accepted.into_body(), 4096).await?)?;
+            })
+        };
+        let (status, result) = post("/api/market-data/snapshots", imported(incomplete)).await?;
+        assert_eq!(status, StatusCode::CREATED, "{result}");
+        sqlx::query(
+            "INSERT INTO instrument_history_assignments
+             SELECT s.instrument_id, s.id FROM candle_series s JOIN data_sources d
+             ON d.id = s.data_source_id WHERE d.code = 'Synthetic breakout candles'",
+        )
+        .execute(&pool)
+        .await?;
+        let launch = json!({
+            "strategy":"opening_range_breakout","version":1,"parameters":{"rangeBars":1},
+            "stocks":[{"symbol":"ACC"}],
+            "from":scored,"to":scored,"startingCashPaise":10_000_000,
+            "costs":{"chargePaise":0,"slippagePaise":0},
+            "observations":{"source":"Synthetic research inputs","historyFrom":first,"stocks":{"ACC":rows}},
+        });
+        let (status, gap) = post("/api/backtests", launch.clone()).await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{gap}");
+        assert!(gap["error"].as_str().unwrap().contains("2025-01-01"));
+        let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM backtests")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(queued, 0);
+        assert_eq!(
+            post("/api/market-data/snapshots", imported(sessions))
+                .await?
+                .0,
+            StatusCode::CREATED
+        );
+        let (status, accepted) = post("/api/backtests", launch).await?;
         assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
         assert!(process_one(&pool).await?);
         let run = get_run(&pool, accepted["id"].as_i64().unwrap())
@@ -682,7 +969,7 @@ mod tests {
             .map_err(api_context)?;
         assert_eq!(run.status, "completed", "{:?}", run.error);
         let result = run.result.unwrap().0;
-        assert_eq!(result["coverage"][0]["observed"], 15);
+        assert_eq!(result["coverage"][0]["observed"], 375);
         assert_eq!(result["tradesClosed"], 1);
         assert_eq!(result["openUnits"], 0);
         assert!(result["volumeControl"].is_object());

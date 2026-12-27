@@ -15,21 +15,22 @@
   display:flex;max-width:100%;min-width:0;gap:3px;padding:3px;margin:0;
   border:1px solid var(--mode-rule);border-radius:8px;background:var(--surface)
 }
-.deploy-mode span {
+.deploy-mode a {
   display:grid;place-items:center;min-height:38px;padding:4px 10px;
   border-radius:5px;color:var(--ink);font-size:12px;font-weight:700;cursor:pointer
 }
-.deploy-mode label:hover span {background:var(--mode-fill)}
-.deploy-mode input:checked + span {background:var(--mode-accent);color:var(--surface)}
-.deploy-mode input:focus-visible + span {outline:2px solid var(--mode-accent);outline-offset:2px}
-.deploy-tabs {display:flex;gap:22px;border-bottom:1px solid var(--border);margin-bottom:22px}
-.deploy-tabs button {border:0;border-bottom:3px solid transparent;background:none;color:var(--muted);padding:10px 1px;min-height:44px;font-weight:700}
+.deploy-mode a:hover {background:var(--mode-fill)}
+.deploy-mode a[aria-current="page"] {background:var(--mode-accent);color:var(--surface)}
+.deploy-mode a:focus-visible {outline:2px solid var(--mode-accent);outline-offset:2px}
+.deploy-tabs {display:flex;flex-wrap:wrap;column-gap:22px;border-bottom:1px solid var(--border);margin-bottom:22px}
+.deploy-tabs button {border:0;border-radius:0;border-bottom:3px solid transparent;background:none;color:var(--muted);padding:10px 1px;min-height:44px;font-weight:700}
 .deploy-tabs button[aria-selected="true"] {color:var(--accent);border-bottom-color:var(--accent)}
 .run-summary {display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin-bottom:20px}
 .metric {text-align:left;padding:12px 14px;min-width:0;background:var(--surface);color:var(--muted);border:1px solid var(--border);border-radius:9px}
 .metric strong {display:block;color:var(--ink);font-size:26px;line-height:1.2;margin-top:4px;font-variant-numeric:tabular-nums}
 .metric[aria-pressed="true"] {border-color:var(--accent);background:var(--lavender)}
-.metric:hover {border-color:var(--accent)}
+.metric:hover {border-color:var(--accent);background:var(--canvas)}
+.metric[aria-pressed="true"]:hover {background:var(--lavender)}
 .table-frame {overflow-x:auto;background:var(--surface);border:1px solid var(--border);border-radius:11px}
 .deploy-preview table {width:100%;min-width:710px;border-collapse:collapse;text-align:left;font-variant-numeric:tabular-nums}
 .deploy-preview td,.deploy-preview th {padding:13px 14px;border-bottom:1px solid var(--border);vertical-align:middle}
@@ -79,8 +80,6 @@
 #deployment-stats {
   container:stats / inline-size;
   --stats-grid:clamp(14px,2vw,24px);
-  max-width:60rem;
-  margin-inline:auto;
 }
 #deployment-stats .stats-nav {margin-top:0}
 #deployment-stats,#deployment-overview {display:grid;gap:14px}
@@ -88,22 +87,22 @@
 #paper-account {margin-bottom:16px}
 .paper-account-heading,.deploy-actions {display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
 .paper-account-heading {justify-content:space-between}
-.card > .deploy-actions,#deploy-confirm .deploy-actions {margin-top:14px}
+.card > .deploy-actions,.deploy-confirm .deploy-actions {margin-top:14px}
 .deploy-actions .action {min-height:44px}
 .deploy-actions button:disabled {opacity:.55;cursor:default}
 .deploy-facts {display:flex;flex-wrap:wrap;gap:14px 28px;margin:14px 0 0}
 .deploy-facts dt {font-size:12px;color:var(--muted)}
 .deploy-facts dd {margin:4px 0 0;font-weight:700;font-variant-numeric:tabular-nums}
-#deploy-confirm p {margin-top:12px}
-#deploy-confirm {width:min(30rem,calc(100% - 28px));color:var(--ink)}
-#deploy-confirm::backdrop {background:rgb(0 0 0 / .5)}
+.deploy-confirm p {margin-top:12px}
+.deploy-confirm {width:min(30rem,calc(100% - 28px));color:var(--ink)}
+.deploy-confirm::backdrop {background:rgb(0 0 0 / .5)}
 #retained-runs:not(:empty) {margin-top:20px}
 #retained-runs h2 {font-size:17px;margin-bottom:8px}
 .deploy-open-orders {list-style:none;margin:8px 0 0;padding:0}
 .deploy-open-orders li {display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:8px 0}
 .deploy-open-orders a {color:var(--accent);text-decoration:underline;text-underline-offset:3px}
-.deploy-preview tbody .linked-order,.deploy-preview tbody .linked-order:hover {background:var(--blue)}
-.deploy-preview .linked-order th {box-shadow:inset 3px 0 var(--accent)}
+.deploy-preview tbody tr:target,.deploy-preview tbody tr:target:hover {background:var(--blue)}
+.deploy-preview tr:target th {box-shadow:inset 3px 0 var(--accent)}
 @media(max-width:760px) {
   .run-summary {grid-template-columns:repeat(3,minmax(0,1fr))}
 }

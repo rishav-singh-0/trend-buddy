@@ -10,8 +10,11 @@ pub struct CloseBacktest {
     pub configure: fn(&Map<String, Value>) -> CloseRun,
 }
 
+type RestoreSignal = fn(Value) -> anyhow::Result<Box<dyn CloseSignal>>;
+
 pub struct CloseRun {
     pub lookback: usize,
+    pub restore: RestoreSignal,
     /// A fresh instance is created per symbol and after a candle gap.
     pub signal: Box<dyn Fn() -> Box<dyn CloseSignal> + Send>,
 }
@@ -26,6 +29,7 @@ impl std::fmt::Debug for CloseRun {
 }
 
 pub trait CloseSignal: std::fmt::Debug {
+    fn checkpoint(&self) -> anyhow::Result<Value>;
     fn on_close(&mut self, close_paise: u64, shares: u64) -> CloseDecision;
 }
 

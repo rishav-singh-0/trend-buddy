@@ -1,5 +1,5 @@
 export type RunStatus = 'running' | 'paused' | 'closing' | 'softClosed' | 'squaredOff'
-export type FeedStatus = 'available' | 'interrupted' | 'awaitingReview' | 'exhausted'
+export type FeedStatus = 'available' | 'interrupted' | 'awaitingReview' | 'exhausted' | 'waitingForMarket' | 'waitingForData'
 export type PlaybackStatus = 'ready' | 'available' | 'interrupted' | 'exhausted'
 
 export function isActive<T extends { status: RunStatus }>(
@@ -13,6 +13,12 @@ export function needsFeedReview(run: { status: RunStatus; feedStatus: FeedStatus
   return isActive(run) && (run.feedStatus === 'interrupted' || run.feedStatus === 'awaitingReview')
 }
 
+export type OrderType = 'market' | 'limit' | 'stopLimit' | 'stopMarket'
+export type Execution = { type: OrderType; limitPaise?: number; triggerPaise?: number }
+export const orderTypes: Record<OrderType, string> = {
+  market: 'Market', limit: 'Limit', stopLimit: 'Stop-loss limit', stopMarket: 'Stop-loss market',
+}
+
 export type PaperOrder = {
   id: number
   side: string
@@ -21,6 +27,7 @@ export type PaperOrder = {
   filledShares: number
   canceledShares: number
   reservedPaise: number
+  execution?: Execution
   fills: { shares: number; pricePaise: number; quoteTime: string }[]
 }
 

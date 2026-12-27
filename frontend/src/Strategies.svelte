@@ -10,6 +10,7 @@
   let { onSignedOut }: { onSignedOut: () => void } = $props()
   const request = new AbortController()
   const params = new URLSearchParams(location.search)
+  const recordedEntry = 'recorded-infosys-entry'
   const slug = location.pathname.match(/^\/strategies\/([^/]+)\/?$/)?.[1]
   let catalog = $state.raw<Catalog>()
   let capabilities = $state.raw<Capabilities>()
@@ -70,10 +71,11 @@
     return `/api/strategies/${encodeURIComponent(item.id)}/versions/${item.version}/presets`
   }
 
-  function draftUrl(item: Definition, values: Parameters) {
-    return '/backtests/setup?' + new URLSearchParams({
+  function draftUrl(item: Definition, values: Parameters, path: string) {
+    return path + '?' + new URLSearchParams({
       strategy: item.id, version: String(item.version),
       parameters: JSON.stringify(values), symbols: effectiveSymbols.join(','),
+      ...(path === '/deploy/start' && item.id === recordedEntry ? { feed: 'replay' } : {}),
     })
   }
 
@@ -233,7 +235,7 @@
 
 <div class="strategy-preview">
   <header class="strategy-heading">
-    <div><h1>Strategies</h1><p>Choose a strategy, then configure a version and stock pool for your backtest.</p></div>
+    <div><h1>Strategies</h1><p>Choose a strategy version and stock pool.</p></div>
     <button class="action primary" type="button" aria-haspopup="dialog" onclick={() => generateStrategy()}>Generate strategy</button>
   </header>
   <div class="library-tools">
@@ -262,7 +264,7 @@
           </header>
           <p class="strategy-market">{card.versions[0].summary}</p>
           <p class="run-status">{capabilities?.versions.some(item => item.strategy === card.id && card.versions.some(version => version.version === item.version))
-            ? 'Ready to backtest' : card.versions[0].research ? 'Research evaluator' : 'Configuration only'}</p>
+            ? 'Ready to backtest' : card.versions[0].research ? 'Research evaluator' : card.id === recordedEntry ? 'Synthetic quote playback' : 'Configuration only'}</p>
         </article>
       {:else}
         {#if !loading}<p class="library-empty" role="status">No matching strategies.</p>{/if}
@@ -309,7 +311,7 @@
         <p role="alert">Presets could not load.</p>
         <button class="action" type="button" onclick={() => definition && loadVersion(definition)}>Retry</button>
       {/if}
-      {#if definition.fields.length || runnable}
+      {#if definition.fields.length || runnable || definition.fixedSymbol}
       <form onsubmit={event => event.preventDefault()}>
         <section class="preset-section" aria-labelledby="market-heading">
           <h3 id="market-heading">Symbols</h3>
@@ -339,7 +341,6 @@
           {/if}
           {/if}
           <p id="symbol-summary" aria-live="polite">{effectiveSymbols.length ? effectiveSymbols.join(', ') : 'No symbols selected.'}</p>
-          {#if effectiveSymbols.some(symbol => !availableSymbols.includes(symbol))}<p class="warning">No candle snapshot is available for some selected symbols.</p>{/if}
         </section>
         <section class="preset-section" aria-labelledby="config-heading">
           <h3 id="config-heading">Configuration</h3>
@@ -368,7 +369,6 @@
           <label>Preset name <input maxlength="80" bind:value={presetName} /></label>
         {/if}
         {#if message}<p role="status">{message}</p>{/if}
-        <p>Backtest setup checks whether this strategy version can run with the selected inputs.</p>
         <footer>
           {#if preset && preset !== defaultPreset && presets.some(item => item.name === preset)}
             <button class="action" type="button" disabled={saving} onclick={() => {
@@ -382,10 +382,17 @@
           {:else if definition.fields.length}
             <button class="action" type="button" disabled={!effective || saving} onclick={() => { presetName = ''; namingPreset = true }}>Save as new preset</button>
           {/if}
-          {#if effective && effectiveSymbols.length}
-            <a class="action primary" href={draftUrl(definition, effective)}>Continue to backtest</a>
+          {#if definition.id !== recordedEntry}
+            {#if effective && effectiveSymbols.length}
+              <a class="action" href={draftUrl(definition, effective, '/backtests/setup')}>Continue to backtest</a>
+            {:else}
+              <button class="action" type="button" disabled>Continue to backtest</button>
+            {/if}
+          {/if}
+          {#if effective && effectiveSymbols.length && !loadingPresets && !presetError}
+            <a class="action primary" href={draftUrl(definition, effective, '/deploy/start')}>Continue to deploy</a>
           {:else}
-            <button class="action primary" type="button" disabled>Continue to backtest</button>
+            <button class="action primary" type="button" disabled>Continue to deploy</button>
           {/if}
         </footer>
       </form>

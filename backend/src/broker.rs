@@ -93,9 +93,12 @@ struct Connect {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Status {
     broker: &'static str,
     status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account_id: Option<String>,
 }
 
 type Broker = Option<Extension<Arc<Zerodha>>>;
@@ -247,13 +250,16 @@ async fn read<T: DeserializeOwned>(
 }
 
 async fn status(broker: Broker) -> Result<Json<Status>, StatusCode> {
-    let status = match broker {
-        None => "unconfigured",
+    let (status, account_id) = match broker {
+        None => ("unconfigured", None),
         Some(Extension(broker)) => {
             let mut connection = broker.connection.lock().await;
             match read::<serde_json::Value>(&broker, &mut connection, "user/profile").await {
-                Ok(_) => "connected",
-                Err(StatusCode::CONFLICT) => "disconnected",
+                Ok(_) => (
+                    "connected",
+                    connection.token.as_ref().map(|token| token.user_id.clone()),
+                ),
+                Err(StatusCode::CONFLICT) => ("disconnected", None),
                 Err(error) => return Err(error),
             }
         }
@@ -261,6 +267,7 @@ async fn status(broker: Broker) -> Result<Json<Status>, StatusCode> {
     Ok(Json(Status {
         broker: "Zerodha",
         status,
+        account_id,
     }))
 }
 
@@ -523,5 +530,79 @@ mod tests {
             assert_eq!(saved.holdings[0].symbol, "INFY");
         }
         server.abort();
+    }
+}
+
+impl Zerodha {
+    pub(crate) async fn history_token(&self, symbol: &str) -> anyhow::Result<u32> {
+        use anyhow::{Context, ensure};
+        let auth = self.history_authorization().await?;
+        let response = self
+            .request(reqwest::Method::GET, "instruments/NSE")
+            .header("Authorization", auth)
+            .send()
+            .await
+            .context("Kite instrument list unavailable")?;
+        ensure!(
+            response.status().is_success(),
+            "Kite instrument list returned HTTP {}",
+            response.status()
+        );
+        let list = response
+            .text()
+            .await
+            .context("Kite instrument list could not be read")?;
+        // The token and trading symbol precede the quoted company name. The EQ
+        // marker and exchange are fixed fields after it.
+        list.lines()
+            .find_map(|line| {
+                let mut fields = line.splitn(4, ',');
+                let token = fields.next()?;
+                fields.next()?;
+                let trading_symbol = fields.next()?.trim_matches('"');
+                let trailing = fields.next()?.trim_end();
+                (trading_symbol == symbol && trailing.ends_with(",EQ,NSE,NSE"))
+                    .then(|| token.parse().ok())
+                    .flatten()
+            })
+            .with_context(|| format!("{symbol}: no matching NSE equity in Kite"))
+    }
+
+    async fn history_authorization(&self) -> anyhow::Result<String> {
+        use anyhow::Context;
+        let connection = self.connection.lock().await;
+        let token = connection
+            .token
+            .as_ref()
+            .context("Connect Zerodha in Settings")?;
+        Ok(format!("token {}:{}", self.key, token.access_token))
+    }
+
+    pub(crate) async fn history(
+        &self,
+        instrument: u32,
+        interval: &str,
+        from: chrono::NaiveDate,
+        to: chrono::NaiveDate,
+    ) -> anyhow::Result<Vec<Vec<serde_json::Value>>> {
+        use anyhow::anyhow;
+        #[derive(Deserialize)]
+        struct Candles {
+            candles: Vec<Vec<serde_json::Value>>,
+        }
+        let result: Candles = kite_data(
+            self.request(
+                reqwest::Method::GET,
+                &format!("instruments/historical/{instrument}/{interval}"),
+            )
+            .header("Authorization", self.history_authorization().await?)
+            .query(&[
+                ("from", format!("{from} 00:00:00")),
+                ("to", format!("{to} 23:59:59")),
+            ]),
+        )
+        .await
+        .map_err(|status| anyhow!("Kite historical data is unavailable ({status})"))?;
+        Ok(result.candles)
     }
 }
