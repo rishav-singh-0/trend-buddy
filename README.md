@@ -53,6 +53,32 @@ GITHUB_ALLOWED_USER_ID=
 
 With all four settings absent, local Compose opens the workspace directly on the loopback address. A partial configuration prevents startup. In GitHub mode, data requests and commands require a session. App restarts clear sessions.
 
+### Zerodha Kite CLI
+
+**Zerodha Kite CLI** is a separate option in Settings for historical candles, live paper data, and broker reads. It uses the host's `kite` executable and its saved session, not the existing Zerodha OAuth connection. After selecting it as the execution broker, **Portfolio** shows its holdings and **Deploy → Live → Orders** shows today's orders and trades. Real-money submissions remain disabled.
+
+Run the app as the same OS user who ran `kite auth login`, with `kite` on the backend's `PATH`. The default app container does not use the host's CLI or session. To run against your local Compose database, stop the Compose app before publishing the database port to loopback. Only one backend should run its workers against this database:
+
+```sh
+docker compose stop app
+docker compose -f compose.yaml -f - up -d db <<'YAML'
+services:
+  db:
+    ports:
+      - "127.0.0.1:55432:5432"
+YAML
+
+npm --prefix frontend ci
+npm --prefix frontend run build
+cargo +1.100.1 build --locked --manifest-path backend/Cargo.toml --workspace --bins
+run_dir="$(mktemp -d)"
+ln -s "$PWD/frontend/dist" "$run_dir/public"
+app="$PWD/backend/target/debug/trend-buddy"
+(cd "$run_dir" && DATABASE_URL=postgres://trend_buddy:local_development@127.0.0.1:55432/trend_buddy "$app")
+```
+
+Open [the host app](http://127.0.0.1:8080/). Live paper runs poll full NSE equity quotes during regular trading hours and use completed one-minute candles. Runs keep their original feed when you change Settings. If the CLI session expires, renew it with `kite auth login`.
+
 ### Upload a candle snapshot
 
 1. Prepare a JSON file with one-minute candles you are authorized to use from a completed regular NSE cash-equity session. In **Market Data**, expand **JSON format** under **Import candles** for the file structure.

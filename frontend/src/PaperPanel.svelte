@@ -1,4 +1,5 @@
 <script lang="ts">
+  import KiteActivity from './KiteActivity.svelte'
   import { onMount, tick, untrack } from 'svelte'
   import PaperOrderbook from './PaperOrderbook.svelte'
   import { isActive, needsFeedReview, orderTypes, type Execution, type FeedStatus, type OrderType, type PlaybackStatus, type RunStatus } from './paper-runs'
@@ -180,7 +181,7 @@
   const replay = query.get('feed') === 'replay' || !libraryDraft
   const reviewQuery = replay ? '?replay=true' : ''
   const draftSymbols = (query.get('symbols') ?? '').split(',').filter(Boolean)
-  let destination = $state<'paper' | 'zerodha'>('paper')
+  let destination = $state<'paper' | 'zerodha' | 'zerodhaKiteCli'>('paper')
   let review = $state<PaperReview>()
   let reviewError = $state('')
   let orderType = $state<OrderType>('market')
@@ -189,19 +190,23 @@
   let needsLimit = $derived(orderType === 'limit' || orderType === 'stopLimit')
   let needsTrigger = $derived(orderType === 'stopMarket' || orderType === 'stopLimit')
   let brokerStatus = $state('')
-  let executionBroker = $state<'none' | 'zerodha'>('none')
+  let executionBroker = $state<'none' | 'zerodha' | 'zerodhaKiteCli'>('none')
   let brokerRequest = 0
 
   async function loadBrokerStatus() {
     const current = ++brokerRequest
+    const kiteCli = destination === 'zerodhaKiteCli'
+    const broker = kiteCli ? 'zerodha-kite-cli' : 'zerodha'
+    const label = kiteCli ? 'Zerodha Kite CLI' : 'Zerodha'
     brokerStatus = 'Checking broker connection…'
     try {
-      const response = await fetch('/api/broker/zerodha', { cache: 'no-store', signal: lifecycle.signal })
+      const response = await fetch(`/api/broker/${broker}`, { cache: 'no-store', signal: lifecycle.signal })
       if (response.status === 401) onSignedOut()
       if (!response.ok) throw new Error()
       const { status, accountId } = await response.json()
-      if (current === brokerRequest) brokerStatus = status === 'connected' ? `Connected to Zerodha account ${accountId}.`
-        : status === 'unconfigured' ? 'Zerodha is not configured.' : 'Connect Zerodha from Portfolio.'
+      if (current === brokerRequest) brokerStatus = status === 'connected' ? `Connected to ${label} account ${accountId}.`
+        : kiteCli ? 'Run kite auth login on the backend host.'
+          : status === 'unconfigured' ? 'Zerodha is not configured.' : 'Connect Zerodha in Settings.'
     } catch {
       if (!lifecycle.signal.aborted && current === brokerRequest) brokerStatus = 'Broker connection could not be checked.'
     }
@@ -525,7 +530,7 @@
     try {
       const response = await fetch('/api/settings/providers', { signal: lifecycle.signal, cache: 'no-store' })
       if (response.ok) executionBroker = (await response.json()).broker
-      if (executionBroker === 'none') destination = 'paper'
+      if (destination !== executionBroker) destination = 'paper'
     } catch { /* Keep paper available if broker preferences could not be read. */ }
   }
 
@@ -674,7 +679,11 @@
 
 {#snippet pageContent()}
 {#if accountPage && live}
-  <p class="card empty-orders">{view === 'orders' ? 'No live orders are available.' : 'Live deployments are not available.'}</p>
+  {#if view === 'orders' && executionBroker === 'zerodhaKiteCli'}
+    <KiteActivity {onSignedOut} />
+  {:else}
+    <p class="card empty-orders">{view === 'orders' ? 'No live orders are available.' : 'Live deployments are not available.'}</p>
+  {/if}
 {:else if !overview}
   {#if !refreshError}<p role="status" class="muted">Loading paper account…</p>{/if}
 {:else if startPage}
@@ -686,13 +695,14 @@
       </div>
       <section class="start-group">
         <label>Execution destination
-          <select bind:value={destination} onchange={() => { if (destination === 'zerodha') void loadBrokerStatus() }}>
+          <select bind:value={destination} onchange={() => { if (destination !== 'paper') void loadBrokerStatus() }}>
             <option value="paper">Paper account</option>
             {#if executionBroker === 'zerodha'}<option value="zerodha">Zerodha · Real money</option>{/if}
+            {#if executionBroker === 'zerodhaKiteCli'}<option value="zerodhaKiteCli">Zerodha Kite CLI · Read only</option>{/if}
           </select>
         </label>
       </section>
-      {#if destination === 'zerodha'}
+      {#if destination !== 'paper'}
         <div class="start-feed blocked">
           <p role="status">{brokerStatus} Real-money submissions are not available in this build.</p>
         </div>

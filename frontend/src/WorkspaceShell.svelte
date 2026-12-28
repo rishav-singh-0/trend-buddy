@@ -43,10 +43,10 @@
   let brokerError = $state('')
   let brokerBusy = $state(false)
   type ProviderSettings = {
-    live: 'none' | 'upstox' | 'zerodha'
-    historical: 'assigned' | 'zerodha' | 'upstox' | 'yfinance'
+    live: 'none' | 'upstox' | 'zerodha' | 'zerodhaKiteCli'
+    historical: 'assigned' | 'zerodha' | 'upstox' | 'yfinance' | 'zerodhaKiteCli'
     yfinanceFallback: boolean
-    broker: 'none' | 'zerodha'
+    broker: 'none' | 'zerodha' | 'zerodhaKiteCli'
   }
   let providers = $state<ProviderSettings>()
   let providerNotice = $state('')
@@ -281,6 +281,7 @@
                       <select bind:value={providers.live} disabled={providerBusy}>
                         <option value="none">None</option>
                         <option value="upstox">Upstox</option>
+                        <option value="zerodhaKiteCli">Zerodha Kite CLI</option>
                         <option value="zerodha" disabled>Zerodha · not available for paper</option>
                       </select>
                     </label>
@@ -289,6 +290,7 @@
                       <select bind:value={providers.historical} disabled={providerBusy}>
                         <option value="assigned">Assigned imports</option>
                         <option value="zerodha">Zerodha</option>
+                        <option value="zerodhaKiteCli">Zerodha Kite CLI</option>
                         <option value="upstox">Upstox</option>
                         <option value="yfinance">yfinance</option>
                       </select>
@@ -297,8 +299,12 @@
                       <select bind:value={providers.broker} disabled={providerBusy}>
                         <option value="none">None</option>
                         <option value="zerodha">Zerodha</option>
+                        <option value="zerodhaKiteCli">Zerodha Kite CLI</option>
                       </select>
                     </label>
+                    {#if [providers.live, providers.historical, providers.broker].includes('zerodhaKiteCli')}
+                      <p>Kite CLI uses the session from <code>kite auth login</code> on the backend host.</p>
+                    {/if}
                     <label><input type="checkbox" bind:checked={providers.yfinanceFallback} disabled={providerBusy}> Try yfinance if the primary source is incomplete</label>
                     <button class="action" type="submit" disabled={providerBusy}>Save providers</button>
                   {:else if providerNotice}
@@ -308,9 +314,9 @@
                 </form>
                 <div class="notice-item">
                   {#if broker === 'connected' || broker === 'disconnected'}
-                    <button class="action" type="button" disabled={brokerBusy} onclick={changeBroker}>{broker === 'connected' ? 'Disconnect broker' : 'Connect Zerodha'}</button>
+                    <button class="action" type="button" disabled={brokerBusy} onclick={changeBroker}>{broker === 'connected' ? 'Disconnect Zerodha' : 'Connect Zerodha'}</button>
                   {:else if broker === 'unconfigured'}
-                    <p>Broker connection is not configured.</p>
+                    <p>The Zerodha API connection is not configured.</p>
                   {:else if broker === 'unavailable'}
                     <button class="text-action" type="button" onclick={() => loadBroker()}>Retry broker status</button>
                   {/if}

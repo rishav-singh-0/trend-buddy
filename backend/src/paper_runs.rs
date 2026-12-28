@@ -1476,10 +1476,10 @@ async fn review(
         let review = live::review(&pool, selection).await?;
         return Ok(Json(serde_json::json!({
             "strategy": review.strategy.name(), "label": label, "fixture": false,
-            "parameters": review.parameters, "feedRevision": live::REVISION, "feedHash": review.hash,
+            "parameters": review.parameters, "feedRevision": review.revision, "feedHash": review.hash,
             "instrument": review.keys.keys().cloned().collect::<Vec<_>>().join(", "),
             "sources": review.keys.keys().map(|instrument| serde_json::json!({
-                "instrument": instrument, "revision": live::REVISION
+                "instrument": instrument, "revision": review.revision
             })).collect::<Vec<_>>(),
             "build": review.strategy.build(), "incoming": true, "marketOpen": review.open,
         })));
@@ -1652,7 +1652,14 @@ async fn create(
                 FeedStatus::WaitingForMarket
             };
             run.view.events.clear();
-            run.event("runStarted", "Paper deployment pinned to incoming Upstox quotes. Waiting for fresh market inputs.", None);
+            run.event(
+                "runStarted",
+                format!(
+                    "Paper deployment pinned to {}. Waiting for fresh market inputs.",
+                    source.revision
+                ),
+                None,
+            );
         } else {
             run.cursor = state.playback.cursor;
         }

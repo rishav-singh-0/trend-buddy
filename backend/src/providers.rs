@@ -10,6 +10,7 @@ pub(crate) enum History {
     #[default]
     Assigned,
     Zerodha,
+    ZerodhaKiteCli,
     Upstox,
     Yfinance,
 }
@@ -21,6 +22,7 @@ pub(crate) enum Live {
     None,
     Upstox,
     Zerodha,
+    ZerodhaKiteCli,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
@@ -29,6 +31,7 @@ enum Broker {
     None,
     #[default]
     Zerodha,
+    ZerodhaKiteCli,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]

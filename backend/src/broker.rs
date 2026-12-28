@@ -16,6 +16,10 @@ use sqlx::{PgPool, types::Json as DbJson};
 use tokio::sync::Mutex;
 
 use crate::auth::{SessionLease, private, random_secret, setting};
+use crate::kite_cli;
+
+const ZERODHA: (&str, &str) = ("zerodha", "Zerodha");
+const KITE_CLI: (&str, &str) = (kite_cli::ID, kite_cli::LABEL);
 
 pub(crate) struct Zerodha {
     key: String,
@@ -138,6 +142,10 @@ pub(crate) fn routes(pool: PgPool) -> Router {
             get(callback).head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
         )
         .route("/broker/zerodha/holdings", get(holdings))
+        .route("/broker/zerodha-kite-cli", get(cli_status))
+        .route("/broker/zerodha-kite-cli/holdings", get(cli_holdings))
+        .route("/broker/zerodha-kite-cli/orders", get(cli_orders))
+        .route("/broker/zerodha-kite-cli/trades", get(cli_trades))
         .with_state(pool)
         .layer(from_fn(|request: Request, next: Next| async move {
             private(next.run(request).await)
@@ -278,61 +286,153 @@ async fn holdings(
     if let Some(Extension(broker)) = broker {
         let mut connection = broker.connection.lock().await;
         if let Some(account) = connection.token.as_ref().map(|token| token.user_id.clone()) {
-            let error = match read::<Vec<Holding>>(&broker, &mut connection, "portfolio/holdings")
-                .await
-            {
-                Ok(holdings) => {
-                    let fetched_at: DateTime<Utc> = SystemTime::now().into();
-                    sqlx::query(
-                        "INSERT INTO broker_portfolio_snapshots (broker, broker_account, fetched_at, holdings)
-                         VALUES ('zerodha', $1, $2, $3)
-                         ON CONFLICT (broker, broker_account) DO UPDATE SET
-                             fetched_at = EXCLUDED.fetched_at, holdings = EXCLUDED.holdings
-                         WHERE broker_portfolio_snapshots.fetched_at <= EXCLUDED.fetched_at",
-                    )
-                    .bind(&account)
-                    .bind(fetched_at)
-                    .bind(DbJson(&holdings))
-                    .execute(&pool)
-                    .await
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-                    return Ok(holdings_response(fetched_at, false, holdings));
-                }
-                Err(error) => error,
-            };
-            return saved_holdings(&pool, Some(&account), error).await;
+            let error =
+                match read::<Vec<Holding>>(&broker, &mut connection, "portfolio/holdings").await {
+                    Ok(holdings) => return save_holdings(&pool, ZERODHA, &account, holdings).await,
+                    Err(error) => error,
+                };
+            return saved_holdings(&pool, ZERODHA, Some(&account), error).await;
         }
-        return saved_holdings(&pool, None, StatusCode::CONFLICT).await;
+        return saved_holdings(&pool, ZERODHA, None, StatusCode::CONFLICT).await;
     }
-    saved_holdings(&pool, None, StatusCode::SERVICE_UNAVAILABLE).await
+    saved_holdings(&pool, ZERODHA, None, StatusCode::SERVICE_UNAVAILABLE).await
+}
+
+#[derive(Deserialize)]
+struct Profile {
+    user_id: String,
+}
+
+async fn cli_status() -> Result<Json<Status>, StatusCode> {
+    let (status, account_id) = match kite_cli::get::<Profile>("/user/profile", &[]).await {
+        Ok(profile) => ("connected", Some(profile.user_id)),
+        Err(kite_cli::Error::Missing) => ("unconfigured", None),
+        Err(kite_cli::Error::Session) => ("disconnected", None),
+        Err(error) => return Err(cli_status_code(error)),
+    };
+    Ok(Json(Status {
+        broker: kite_cli::LABEL,
+        status,
+        account_id,
+    }))
+}
+
+fn cli_status_code(error: kite_cli::Error) -> StatusCode {
+    match error {
+        kite_cli::Error::Missing => StatusCode::SERVICE_UNAVAILABLE,
+        kite_cli::Error::Session => StatusCode::CONFLICT,
+        kite_cli::Error::Unavailable => StatusCode::BAD_GATEWAY,
+    }
+}
+
+async fn cli_holdings(State(pool): State<PgPool>) -> Result<Json<Holdings>, StatusCode> {
+    let account: Profile = kite_cli::get("/user/profile", &[])
+        .await
+        .map_err(cli_status_code)?;
+    match kite_cli::get("/portfolio/holdings", &[]).await {
+        Ok(rows) => save_holdings(&pool, KITE_CLI, &account.user_id, rows).await,
+        Err(error) => {
+            saved_holdings(
+                &pool,
+                KITE_CLI,
+                Some(&account.user_id),
+                cli_status_code(error),
+            )
+            .await
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct Order {
+    order_id: String,
+    tradingsymbol: String,
+    exchange: String,
+    transaction_type: String,
+    quantity: u64,
+    filled_quantity: u64,
+    status: String,
+    average_price: f64,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Trade {
+    trade_id: String,
+    order_id: String,
+    tradingsymbol: String,
+    exchange: String,
+    transaction_type: String,
+    quantity: u64,
+    average_price: f64,
+}
+
+async fn cli_orders() -> Result<Json<Vec<Order>>, StatusCode> {
+    kite_cli::get("/orders", &[])
+        .await
+        .map(Json)
+        .map_err(cli_status_code)
+}
+
+async fn cli_trades() -> Result<Json<Vec<Trade>>, StatusCode> {
+    kite_cli::get("/trades", &[])
+        .await
+        .map(Json)
+        .map_err(cli_status_code)
+}
+
+async fn save_holdings(
+    pool: &PgPool,
+    broker: (&'static str, &'static str),
+    account: &str,
+    holdings: Vec<Holding>,
+) -> Result<Json<Holdings>, StatusCode> {
+    let fetched_at: DateTime<Utc> = SystemTime::now().into();
+    sqlx::query(
+        "INSERT INTO broker_portfolio_snapshots (broker, broker_account, fetched_at, holdings)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (broker, broker_account) DO UPDATE SET
+             fetched_at = EXCLUDED.fetched_at, holdings = EXCLUDED.holdings
+         WHERE broker_portfolio_snapshots.fetched_at <= EXCLUDED.fetched_at",
+    )
+    .bind(broker.0)
+    .bind(account)
+    .bind(fetched_at)
+    .bind(DbJson(&holdings))
+    .execute(pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(holdings_response(broker.1, fetched_at, false, holdings))
 }
 
 async fn saved_holdings(
     pool: &PgPool,
+    broker: (&'static str, &'static str),
     account: Option<&str>,
     missing: StatusCode,
 ) -> Result<Json<Holdings>, StatusCode> {
     let (fetched_at, DbJson(holdings)) =
         sqlx::query_as::<_, (DateTime<Utc>, DbJson<Vec<Holding>>)>(
             "SELECT fetched_at, holdings FROM broker_portfolio_snapshots
-         WHERE broker = 'zerodha' AND ($1::text IS NULL OR broker_account = $1)
+         WHERE broker = $1 AND ($2::text IS NULL OR broker_account = $2)
          ORDER BY fetched_at DESC, broker_account LIMIT 1",
         )
+        .bind(broker.0)
         .bind(account)
         .fetch_optional(pool)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(missing)?;
-    Ok(holdings_response(fetched_at, true, holdings))
+    Ok(holdings_response(broker.1, fetched_at, true, holdings))
 }
 
 fn holdings_response(
+    broker: &'static str,
     fetched_at: DateTime<Utc>,
     cached: bool,
     holdings: Vec<Holding>,
 ) -> Json<Holdings> {
     Json(Holdings {
-        broker: "Zerodha",
+        broker,
         currency: "INR",
         fetched_at,
         cached,
@@ -474,9 +574,10 @@ mod tests {
             .await
             .unwrap();
         drop(connection);
-        let body: Value =
-            serde_json::to_value(holdings_response(SystemTime::now().into(), false, rows).0)
-                .unwrap();
+        let body: Value = serde_json::to_value(
+            holdings_response(ZERODHA.1, SystemTime::now().into(), false, rows).0,
+        )
+        .unwrap();
         assert_eq!(body["holdings"][0]["symbol"], "INFY");
         assert_eq!(body["holdings"][0]["t1Quantity"], 1);
         assert!(!body.to_string().contains("session-token"));
@@ -497,7 +598,13 @@ mod tests {
             );
             assert_eq!(saved.holdings[0].symbol, "INFY");
             assert!(matches!(
-                saved_holdings(pool, Some("another-account"), StatusCode::BAD_GATEWAY).await,
+                saved_holdings(
+                    pool,
+                    ZERODHA,
+                    Some("another-account"),
+                    StatusCode::BAD_GATEWAY
+                )
+                .await,
                 Err(StatusCode::BAD_GATEWAY)
             ));
 

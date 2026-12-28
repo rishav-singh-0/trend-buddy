@@ -38,21 +38,33 @@
     const stocks = view.stocks.filter(stock => stock.cap === name)
     return { name, stocks, value: stocks.reduce((sum, stock) => sum + stock.value, 0), color: tones[index] }
   }))
-  const lifecycle = new AbortController()
+  let request: AbortController | undefined
 
   async function load() {
+    request?.abort()
+    const controller = request = new AbortController()
+    const { signal } = controller
+    snapshot = undefined
+    source = undefined
     pending = true
     unavailable = ''
     try {
-      const response = await fetch('/api/broker/zerodha/holdings', { cache: 'no-store', signal: lifecycle.signal })
+      const settings = await fetch('/api/settings/providers', { cache: 'no-store', signal })
+      if (settings.status === 401) onSignedOut()
+      if (!settings.ok) throw new Error()
+      const choice = (await settings.json()).broker
+      const broker = choice === 'zerodhaKiteCli' ? 'zerodha-kite-cli' : 'zerodha'
+      const response = await fetch(`/api/broker/${broker}/holdings`, { cache: 'no-store', signal })
       if (response.status === 401) onSignedOut()
       if (response.status === 409 || response.status === 503) {
-        unavailable = 'A portfolio snapshot is not available. Connect Zerodha in Settings to load your current holdings.'
+        unavailable = broker === 'zerodha-kite-cli'
+          ? 'Sign in with kite auth login on the backend host to load Kite CLI holdings.'
+          : 'Connect Zerodha in Settings to load your current holdings.'
         return
       }
       if (!response.ok) throw new Error()
       const result: BrokerHoldings = await response.json()
-      if (lifecycle.signal.aborted) return
+      if (signal.aborted) return
       const date = dateIST.format(new Date(result.fetchedAt))
       source = { broker: result.broker, fetchedAt: result.fetchedAt, cached: result.cached }
       snapshot = {
@@ -67,15 +79,19 @@
       }
       filters = { ...filters, date }
     } catch {
-      if (!lifecycle.signal.aborted) unavailable = 'Could not load the portfolio snapshot.'
+      if (!signal.aborted) unavailable = 'Could not load the portfolio snapshot.'
     } finally {
-      pending = false
+      if (!signal.aborted) pending = false
     }
   }
 
   onMount(() => {
     void load()
-    return () => lifecycle.abort()
+    window.addEventListener('provider-settings-saved', load)
+    return () => {
+      request?.abort()
+      window.removeEventListener('provider-settings-saved', load)
+    }
   })
 
   function openFilters() {

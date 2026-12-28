@@ -15,6 +15,7 @@ use tower_http::services::{ServeDir, ServeFile};
 mod auth;
 mod backtests;
 mod broker;
+mod kite_cli;
 mod market_data;
 mod paper_matcher;
 mod paper_runs;

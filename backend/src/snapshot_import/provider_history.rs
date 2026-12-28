@@ -62,6 +62,7 @@ async fn pin_download(
 ) -> Result<String, ApiError> {
     let (source, adjustment) = match provider {
         History::Zerodha => ("zerodha-kite", "provider-native"),
+        History::ZerodhaKiteCli => (crate::kite_cli::ID, "provider-native"),
         History::Upstox => ("upstox", "provider-native"),
         History::Yfinance => ("yfinance", "yahoo-ohlc-auto-adjust-disabled"),
         History::Assigned => unreachable!(),
@@ -286,7 +287,7 @@ async fn download(
 ) -> anyhow::Result<Vec<UploadCandle>> {
     let mut rows = Vec::<Vec<Value>>::new();
     match provider {
-        History::Zerodha | History::Upstox => {
+        History::Zerodha | History::ZerodhaKiteCli | History::Upstox => {
             let mut date = from;
             let token = match provider {
                 History::Zerodha => Some(
@@ -295,6 +296,7 @@ async fn download(
                         .history_token(stock)
                         .await?,
                 ),
+                History::ZerodhaKiteCli => Some(crate::kite_cli::instrument(stock).await?),
                 _ => None,
             };
             let key = match provider {
@@ -303,7 +305,16 @@ async fn download(
             };
             while date <= to {
                 let end = to.min(date + Duration::days(27));
-                if let Some(token) = token {
+                if let Some(token) = token.filter(|_| provider == History::ZerodhaKiteCli) {
+                    rows.extend(
+                        crate::kite_cli::history(
+                            token,
+                            date.and_hms_opt(0, 0, 0).unwrap(),
+                            end.and_hms_opt(23, 59, 59).unwrap(),
+                        )
+                        .await?,
+                    );
+                } else if let Some(token) = token {
                     rows.extend(
                         broker
                             .context("Zerodha is not configured")?

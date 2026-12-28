@@ -1,8 +1,50 @@
 use super::*;
-use crate::providers::{self, Live};
+use crate::{
+    kite_cli,
+    providers::{self, Live},
+};
 use chrono::{NaiveDate, TimeDelta};
 
-pub(super) const REVISION: &str = "Upstox NSE · incoming quotes";
+const UPSTOX_REVISION: &str = "Upstox NSE · incoming quotes";
+const KITE_REVISION: &str = "Zerodha Kite CLI NSE · incoming quotes";
+
+#[derive(Clone, Copy)]
+enum Feed {
+    Upstox,
+    KiteCli,
+}
+
+impl Feed {
+    fn revision(self) -> &'static str {
+        match self {
+            Self::Upstox => UPSTOX_REVISION,
+            Self::KiteCli => KITE_REVISION,
+        }
+    }
+
+    fn owns(self, key: &str) -> bool {
+        match self {
+            Self::Upstox => key.starts_with("NSE_EQ|"),
+            Self::KiteCli => kite_key(key).is_some(),
+        }
+    }
+
+    async fn instrument(self, symbol: &str) -> anyhow::Result<String> {
+        match self {
+            Self::Upstox => providers::upstox_key(symbol).await,
+            Self::KiteCli => Ok(format!(
+                "NSE:{symbol}:{}",
+                kite_cli::instrument(symbol).await?
+            )),
+        }
+    }
+}
+
+fn kite_key(key: &str) -> Option<(&str, u32)> {
+    let (symbol, token) = key.rsplit_once(':')?;
+    symbol.strip_prefix("NSE:")?;
+    Some((symbol, token.parse().ok()?))
+}
 
 pub(super) struct Review {
     pub strategy: Strategy,
@@ -11,6 +53,7 @@ pub(super) struct Review {
     pub keys: BTreeMap<String, String>,
     pub hash: String,
     pub open: bool,
+    pub revision: &'static str,
 }
 
 pub(super) async fn review(pool: &PgPool, selection: Selection) -> Result<Review, ApiError> {
@@ -19,11 +62,16 @@ pub(super) async fn review(pool: &PgPool, selection: Selection) -> Result<Review
         .await
         .map_err(|(status, body)| ApiError::new(status, body.error.clone()))?;
     drop(conn);
-    if settings.live != Live::Upstox || crate::auth::setting("UPSTOX_ACCESS_TOKEN")?.is_none() {
-        return Err(ApiError::conflict(
-            "No eligible live paper data connection. Select and connect Upstox in Settings.",
-        ));
-    }
+    let feed = match settings.live {
+        Live::Upstox if crate::auth::setting("UPSTOX_ACCESS_TOKEN")?.is_some() => Feed::Upstox,
+        Live::ZerodhaKiteCli => Feed::KiteCli,
+        _ => {
+            return Err(ApiError::conflict(
+                "No eligible live paper data connection. Select a connected provider in Settings.",
+            ));
+        }
+    };
+    let revision = feed.revision();
     let definition = strategies::definition(&selection.strategy, selection.version)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Strategy version is unavailable"))?;
     let strategy = Strategy::Compiled(format!("{}@{}", definition.id, definition.version));
@@ -62,41 +110,42 @@ pub(super) async fn review(pool: &PgPool, selection: Selection) -> Result<Review
     for symbols in selection.symbols.chunks(8) {
         for symbol in symbols.iter().cloned() {
             jobs.spawn(async move {
-                let key = providers::upstox_key(&symbol).await?;
+                let key = feed.instrument(&symbol).await?;
                 anyhow::Ok((format!("{symbol}.NSE"), key))
             });
         }
         while let Some(result) = jobs.join_next().await {
             let (symbol, key) = result
                 .map_err(anyhow::Error::from)?
-                .map_err(|error| ApiError::conflict(format!("Upstox: {error}")))?;
+                .map_err(|error| ApiError::conflict(format!("{revision}: {error}")))?;
             keys.insert(symbol, key);
         }
     }
     let now = Utc::now();
     let windows = providers::nse_windows(day(now))
         .await
-        .map_err(|error| ApiError::conflict(format!("Upstox market schedule: {error}")))?;
+        .map_err(|error| ApiError::conflict(format!("NSE market schedule: {error}")))?;
+    let windows = feed_windows(feed, windows);
     let open = is_open(&windows, now);
-    let quotes = quotes(keys.values().map(String::as_str))
+    let quotes = quotes(feed, keys.values().map(String::as_str))
         .await
-        .map_err(|error| ApiError::conflict(format!("Upstox live data connection: {error}")))?;
+        .map_err(|error| ApiError::conflict(format!("{revision}: {error}")))?;
     for (symbol, key) in &keys {
         if open && !quotes.contains_key(key) {
             return Err(ApiError::conflict(format!(
-                "{symbol}: Upstox did not return a quote for this stock"
+                "{symbol}: {revision} did not return a quote for this stock"
             )));
         }
     }
     let hash = format!(
         "{:x}",
-        Sha256::digest(serde_json::to_vec(&(REVISION, &keys)).map_err(anyhow::Error::from)?)
+        Sha256::digest(serde_json::to_vec(&(revision, &keys)).map_err(anyhow::Error::from)?)
     );
     let sources = keys
         .keys()
         .map(|instrument| Recording {
             instrument: instrument.clone(),
-            revision: REVISION.into(),
+            revision: revision.into(),
             frames: Vec::new(),
             hash: hash.clone(),
         })
@@ -108,6 +157,7 @@ pub(super) async fn review(pool: &PgPool, selection: Selection) -> Result<Review
         keys,
         hash,
         open,
+        revision,
     })
 }
 
@@ -119,6 +169,27 @@ fn is_open(windows: &[Window], now: DateTime<Utc>) -> bool {
     windows
         .iter()
         .any(|&(start, end)| start <= now && now < end)
+}
+
+fn feed_windows(feed: Feed, mut windows: Vec<Window>) -> Vec<Window> {
+    if matches!(feed, Feed::KiteCli) {
+        // Kite quotes do not distinguish auction phases. Only use the intersection
+        // of the exchange calendar and regular NSE continuous-trading hours.
+        for (start, end) in &mut windows {
+            let date = day(*start);
+            let regular = |h, m| {
+                date.and_hms_opt(h, m, 0)
+                    .unwrap()
+                    .and_local_timezone(kite_cli::ist())
+                    .unwrap()
+                    .to_utc()
+            };
+            *start = (*start).max(regular(9, 15));
+            *end = (*end).min(regular(15, 30));
+        }
+        windows.retain(|(start, end)| start < end);
+    }
+    windows
 }
 
 #[derive(Deserialize)]
@@ -187,20 +258,51 @@ impl QuoteSnapshot {
 }
 
 async fn quotes<'a>(
+    feed: Feed,
     keys: impl Iterator<Item = &'a str>,
 ) -> anyhow::Result<BTreeMap<String, QuoteSnapshot>> {
     let keys: Vec<_> = keys.collect::<BTreeSet<_>>().into_iter().collect();
     let mut book = BTreeMap::new();
-    for batch in keys.chunks(500) {
-        let data: BTreeMap<String, QuoteSnapshot> = providers::upstox(
-            "v3/market-quote/quotes",
-            &[("instrument_key", &batch.join(","))],
-        )
-        .await?;
-        book.extend(
-            data.into_values()
-                .map(|quote| (quote.instrument_token.clone(), quote)),
-        );
+    let batch_size = match feed {
+        Feed::Upstox => 500,
+        Feed::KiteCli => 100,
+    };
+    for batch in keys.chunks(batch_size) {
+        match feed {
+            Feed::Upstox => {
+                let data: BTreeMap<String, QuoteSnapshot> = providers::upstox(
+                    "v3/market-quote/quotes",
+                    &[("instrument_key", &batch.join(","))],
+                )
+                .await?;
+                book.extend(
+                    data.into_values()
+                        .map(|quote| (quote.instrument_token.clone(), quote)),
+                );
+            }
+            Feed::KiteCli => {
+                let instruments = batch
+                    .iter()
+                    .filter_map(|key| kite_key(key).map(|(symbol, _)| symbol))
+                    .collect::<Vec<_>>();
+                for (symbol, quote) in kite_cli::quotes(&instruments).await? {
+                    let key = format!("{symbol}:{}", quote.instrument_token);
+                    if batch.binary_search(&key.as_str()).is_ok()
+                        && let Some(timestamp) = quote.timestamp
+                    {
+                        book.insert(
+                            key.clone(),
+                            QuoteSnapshot {
+                                instrument_token: key,
+                                timestamp,
+                                depth: quote.depth,
+                                cas_eligible: false,
+                            },
+                        );
+                    }
+                }
+            }
+        }
     }
     Ok(book)
 }
@@ -216,11 +318,79 @@ struct Candle {
     close: f64,
 }
 
+#[derive(Default)]
+struct KiteBars {
+    minute: Option<i64>,
+    pending: tokio::task::JoinSet<Option<(String, Candle)>>,
+    ready: BTreeMap<String, Candle>,
+}
+
+impl KiteBars {
+    fn update(&mut self, now: DateTime<Utc>, keys: &BTreeSet<String>, windows: &[Window]) {
+        let minute = now.timestamp().div_euclid(60) * 60;
+        if self.minute != Some(minute) {
+            self.minute = Some(minute);
+            self.pending.abort_all();
+            self.ready.clear();
+        }
+        while let Some(result) = self.pending.try_join_next() {
+            if let Ok(Some((key, bar))) = result
+                && bar.ts == (minute - 60) * 1000
+            {
+                self.ready.insert(key, bar);
+            }
+        }
+        // A candle may not be published at the minute boundary; retry missing
+        // bars on later quote polls without fetching bars already received.
+        if !self.pending.is_empty() {
+            return;
+        }
+        let Some(start) =
+            DateTime::from_timestamp(minute - 60, 0).filter(|start| is_open(windows, *start))
+        else {
+            return;
+        };
+        for key in keys.iter().filter(|key| !self.ready.contains_key(*key)) {
+            let Some((_, token)) = kite_key(key) else {
+                continue;
+            };
+            let key = key.clone();
+            self.pending.spawn(async move {
+                let from = start.with_timezone(&kite_cli::ist()).naive_local();
+                let rows = kite_cli::history(token, from, from + TimeDelta::seconds(59))
+                    .await
+                    .ok()?;
+                let close = rows
+                    .iter()
+                    .filter(|row| {
+                        row.first().and_then(serde_json::Value::as_i64) == Some(start.timestamp())
+                    })
+                    .find_map(|row| row.get(4)?.as_f64())?;
+                Some((
+                    key,
+                    Candle {
+                        ts: start.timestamp_millis(),
+                        close,
+                    },
+                ))
+            });
+        }
+    }
+}
+
 pub(super) async fn worker(pool: PgPool) {
+    tokio::join!(
+        feed_worker(&pool, Feed::Upstox),
+        feed_worker(&pool, Feed::KiteCli)
+    );
+}
+
+async fn feed_worker(pool: &PgPool, feed: Feed) {
     let mut schedule = None;
+    let mut kite_bars = KiteBars::default();
     loop {
-        if let Err(error) = tick(&pool, &mut schedule).await {
-            eprintln!("Incoming paper worker: {error:#}");
+        if let Err(error) = tick(pool, feed, &mut schedule, &mut kite_bars).await {
+            eprintln!("Incoming paper worker ({}): {error:#}", feed.revision());
         }
         tokio::time::sleep(Duration::from_secs(4)).await;
     }
@@ -228,7 +398,9 @@ pub(super) async fn worker(pool: PgPool) {
 
 async fn tick(
     pool: &PgPool,
+    feed: Feed,
     schedule: &mut Option<(NaiveDate, Vec<Window>)>,
+    kite_bars: &mut KiteBars,
 ) -> anyhow::Result<()> {
     let keys: BTreeSet<String> = sqlx::query_scalar::<_, String>(
         "SELECT state->>'live_key' FROM paper_runs WHERE state->>'live_key' IS NOT NULL
@@ -238,43 +410,61 @@ async fn tick(
     .fetch_all(pool)
     .await?
     .into_iter()
+    .filter(|key| feed.owns(key))
     .collect();
     if keys.is_empty() {
         return Ok(());
     }
     let now = Utc::now();
     if schedule.as_ref().is_none_or(|(date, _)| *date != day(now)) {
-        *schedule = Some((day(now), providers::nse_windows(day(now)).await?));
+        *schedule = Some((
+            day(now),
+            feed_windows(feed, providers::nse_windows(day(now)).await?),
+        ));
     }
     let windows = &schedule.as_ref().expect("schedule loaded").1;
     let scheduled = is_open(windows, now);
-    let status: anyhow::Result<MarketStatus> = if scheduled {
-        providers::upstox("v2/market/status/NSE", &[]).await
-    } else {
-        Ok(MarketStatus {
+    let status: anyhow::Result<MarketStatus> = match feed {
+        Feed::Upstox if scheduled => providers::upstox("v2/market/status/NSE", &[]).await,
+        _ => Ok(MarketStatus {
             exchange: "NSE".into(),
-            status: "NORMAL_CLOSE".into(),
+            status: if scheduled {
+                "NORMAL_OPEN"
+            } else {
+                "NORMAL_CLOSE"
+            }
+            .into(),
             cas_eligible_status: None,
-        })
+        }),
     };
     let normal = status.as_ref().is_ok_and(|value| value.continuous(false));
-    let mut candles = BTreeMap::new();
+    let mut upstox_candles = BTreeMap::new();
+    let mut candles = &upstox_candles;
     let quotes = if normal {
-        let keys = keys.iter().map(String::as_str).collect::<Vec<_>>();
-        for batch in keys.chunks(500) {
-            let data: anyhow::Result<BTreeMap<String, Ohlc>> = providers::upstox(
-                "v3/market-quote/ohlc",
-                &[("instrument_key", &batch.join(",")), ("interval", "I1")],
-            )
-            .await;
-            if let Ok(data) = data {
-                candles.extend(
-                    data.into_values()
-                        .filter_map(|row| Some((row.instrument_token, row.prev_ohlc?))),
-                );
+        let inputs = keys.iter().map(String::as_str).collect::<Vec<_>>();
+        match feed {
+            Feed::Upstox => {
+                for batch in inputs.chunks(500) {
+                    let data: anyhow::Result<BTreeMap<String, Ohlc>> = providers::upstox(
+                        "v3/market-quote/ohlc",
+                        &[("instrument_key", &batch.join(",")), ("interval", "I1")],
+                    )
+                    .await;
+                    if let Ok(data) = data {
+                        upstox_candles.extend(
+                            data.into_values()
+                                .filter_map(|row| Some((row.instrument_token, row.prev_ohlc?))),
+                        );
+                    }
+                }
+                candles = &upstox_candles;
+            }
+            Feed::KiteCli => {
+                kite_bars.update(now, &keys, windows);
+                candles = &kite_bars.ready;
             }
         }
-        quotes(keys.into_iter()).await
+        quotes(feed, inputs.into_iter()).await
     } else {
         Ok(BTreeMap::new())
     };
@@ -329,7 +519,10 @@ async fn tick(
             if run.view.feed_status == FeedStatus::Available {
                 run.gap_unresolved |= run.pending();
                 run.interrupt(
-                    "Fresh Upstox top-of-book unavailable. Reconcile before resuming.",
+                    &format!(
+                        "Fresh top-of-book unavailable from {}. Reconcile before resuming.",
+                        feed.revision()
+                    ),
                     None,
                 );
                 save(&mut tx, run).await?;
