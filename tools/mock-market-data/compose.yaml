@@ -1,0 +1,68 @@
+x-mock-clock: &mock-clock
+  LD_PRELOAD: /usr/local/lib/libfaketime.so.1
+  FAKETIME_TIMESTAMP_FILE: /scenario/time
+  FAKETIME_DONT_FAKE_MONOTONIC: "1"
+  FAKETIME_NO_CACHE: "1"
+
+services:
+  db:
+    image: timescale/timescaledb:2.32.3-pg17
+    environment:
+      POSTGRES_USER: e2e
+      POSTGRES_PASSWORD: e2e
+      POSTGRES_DB: e2e
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -h, "127.0.0.1", -U, e2e, -d, e2e]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  app:
+    image: ${MOCK_APP_IMAGE:-trend-buddy-with-mock-market:local}
+    environment:
+      <<: *mock-clock
+      PORT: "8080"
+      BIND_HOST: 0.0.0.0
+      DATABASE_URL: postgres://e2e:e2e@db:5432/e2e
+      NSE_SCHEDULE_LOCAL_PORT: "8099"
+      KITE_CONFIG: /scenario/unused-kite-config.json
+      KITE_API_KEY: fixture
+      KITE_ACCESS_TOKEN: fixture
+      KITE_TICKER_URL: ws://ticker:8100
+    volumes:
+      - "${E2E_SCENARIO:?}:/scenario:ro"
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        python3 /opt/mock-market-data/schedule.py &
+        exec trend-buddy
+    depends_on:
+      db:
+        condition: service_healthy
+      ticker:
+        condition: service_started
+
+  ticker:
+    image: ${MOCK_APP_IMAGE:-trend-buddy-with-mock-market:local}
+    command: [python3, /opt/mock-market-data/ticker.py]
+    environment:
+      <<: *mock-clock
+      MOCK_TICKER_HOST: "0.0.0.0"
+    volumes:
+      - "${E2E_SCENARIO:?}:/scenario:ro"
+
+  # Docker doesn't publish ports for containers on an internal network alone.
+  browser:
+    image: ${MOCK_APP_IMAGE:-trend-buddy-with-mock-market:local}
+    command: [socat, "TCP-LISTEN:8080,fork,reuseaddr", "TCP:app:8080"]
+    ports:
+      - "127.0.0.1::8080"
+    networks: [default, browser]
+    depends_on: [app]
+
+networks:
+  default:
+    internal: true
+  browser:

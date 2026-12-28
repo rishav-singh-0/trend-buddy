@@ -59,6 +59,9 @@ The candle interval displayed on the chart. It can differ from the **backtest ti
 **Replay cursor**:
 The point in historical market time currently shown in **Replay**.
 
+**Simulated market session**:
+A development or test session in which synthetic market ticks arrive as incoming data for a **paper run**, even when the exchange is closed. It is separate from **Replay** and never supplies a **live run**.
+
 **Deployment**:
 A **strategy run** that operates on incoming market data rather than replaying historical data. A **deployment** is either a **paper run** or a **live run**.
 

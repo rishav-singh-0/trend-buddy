@@ -1,9 +1,20 @@
-use std::{collections::BTreeMap, io, process::Stdio, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    process::Stdio,
+    time::Duration,
+};
 
-use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDateTime};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
-use tokio::{process::Command, sync::Mutex, time::Instant};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::Command,
+    sync::{Mutex, watch},
+    task::JoinSet,
+    time::{Instant, timeout},
+};
 
 pub(crate) const ID: &str = "zerodha-kite-cli";
 pub(crate) const LABEL: &str = "Zerodha Kite CLI";
@@ -174,34 +185,103 @@ pub(crate) fn ist() -> FixedOffset {
     FixedOffset::east_opt(330 * 60).expect("valid NSE offset")
 }
 
-fn quote_time<'de, D: serde::Deserializer<'de>>(
-    input: D,
-) -> Result<Option<DateTime<Utc>>, D::Error> {
-    Ok(Option::<String>::deserialize(input)?.and_then(|value| {
-        NaiveDateTime::parse_from_str(&value, "%Y-%m-%d %H:%M:%S")
-            .ok()?
-            .and_local_timezone(ist())
-            .single()
-            .map(|time| time.to_utc())
-    }))
-}
-
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(crate) struct Quote<D> {
     pub instrument_token: u32,
-    #[serde(default, deserialize_with = "quote_time")]
-    pub timestamp: Option<DateTime<Utc>>,
+    pub exchange_time: Option<i64>,
     pub depth: Option<D>,
 }
 
-pub(crate) async fn quotes<D: DeserializeOwned>(
-    symbols: &[&str],
-) -> Result<BTreeMap<String, Quote<D>>, Error> {
-    let query = symbols
+type Quotes<D> = BTreeMap<u32, (Instant, Quote<D>)>;
+
+pub(crate) struct QuoteStream<D> {
+    tokens: BTreeSet<u32>,
+    latest: watch::Receiver<Quotes<D>>,
+    _task: JoinSet<()>,
+}
+
+impl<D: Clone + DeserializeOwned + Send + Sync + 'static> QuoteStream<D> {
+    pub(crate) fn new(tokens: BTreeSet<u32>) -> Self {
+        let (send, latest) = watch::channel(BTreeMap::new());
+        let mut task = JoinSet::new();
+        task.spawn(stream(tokens.clone(), send));
+        Self {
+            tokens,
+            latest,
+            _task: task,
+        }
+    }
+
+    pub(crate) fn matches(&self, tokens: &BTreeSet<u32>) -> bool {
+        self.tokens == *tokens && self.latest.has_changed().is_ok()
+    }
+
+    pub(crate) fn quotes(&self) -> BTreeMap<u32, Quote<D>> {
+        self.latest
+            .borrow()
+            .iter()
+            .filter(|(_, (received, _))| received.elapsed() <= Duration::from_secs(5))
+            .map(|(&token, (_, quote))| (token, quote.clone()))
+            .collect()
+    }
+
+    pub(crate) async fn wait_for_quotes(&mut self, wait: Duration) -> Result<(), Error> {
+        let oldest = chrono::Utc::now().timestamp() - 5;
+        let ready = self.latest.wait_for(|quotes| {
+            quotes.len() == self.tokens.len()
+                && quotes.values().all(|(received, quote)| {
+                    received.elapsed() <= Duration::from_secs(5)
+                        && quote.exchange_time.is_some_and(|time| time >= oldest)
+                        && quote.depth.is_some()
+                })
+        });
+        match timeout(wait, ready).await {
+            Ok(Err(_)) => Err(Error::Unavailable),
+            _ => Ok(()),
+        }
+    }
+}
+
+async fn stream<D: DeserializeOwned>(tokens: BTreeSet<u32>, latest: watch::Sender<Quotes<D>>) {
+    let subscribed = tokens
         .iter()
-        .map(|symbol| ("i", *symbol))
-        .collect::<Vec<_>>();
-    get("/quote", &query).await
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let Ok(mut child) = Command::new("kite")
+        .args([
+            "--json",
+            "stream",
+            "ticks",
+            "--mode",
+            "full",
+            "--limit",
+            "0",
+            "--timeout-seconds",
+            "0",
+            "--tokens",
+            &subscribed,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    else {
+        return;
+    };
+    let mut lines = BufReader::new(child.stdout.take().expect("piped Kite stdout")).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let Ok(quote) = serde_json::from_str::<Quote<D>>(&line) else {
+            continue;
+        };
+        if tokens.contains(&quote.instrument_token) {
+            latest.send_modify(|quotes| {
+                quotes.insert(quote.instrument_token, (Instant::now(), quote));
+            });
+        }
+    }
+    latest.send_modify(BTreeMap::clear);
 }
 
 #[cfg(test)]
@@ -237,17 +317,13 @@ mod tests {
     }
 
     #[test]
-    fn quote_timestamp_is_exchange_local_not_utc_or_receive_time() {
+    fn full_stream_uses_exchange_epoch_and_depth() {
         let quote: Quote<Value> = serde_json::from_str(
-            r#"{"instrument_token":408065,"timestamp":"2026-12-28 09:15:02","depth":null}"#,
+            r#"{"instrument_token":408065,"exchange_time":1798454387,"last_trade_time":0,"depth":{"buy":[{"quantity":100,"price":104.0}],"sell":[{"quantity":100,"price":105.0}]}}"#,
         )
         .unwrap();
-        assert_eq!(
-            quote.timestamp.unwrap().to_rfc3339(),
-            "2026-12-28T03:45:02+00:00"
-        );
-        let quote: Quote<Value> =
-            serde_json::from_str(r#"{"instrument_token":408065,"timestamp":null}"#).unwrap();
-        assert!(quote.timestamp.is_none());
+        assert_eq!(quote.instrument_token, 408065);
+        assert_eq!(quote.exchange_time, Some(1798454387));
+        assert_eq!(quote.depth.unwrap()["buy"][0]["quantity"], 100);
     }
 }

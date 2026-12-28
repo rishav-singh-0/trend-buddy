@@ -36,3 +36,4 @@ frontend/playwright-report/
 frontend/test-results/
 frontend/test-results-stack.log
 frontend/.e2e-scenario.*/
+.mock-market-scenario.*/

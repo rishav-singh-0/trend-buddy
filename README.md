@@ -57,7 +57,7 @@ With all four settings absent, local Compose opens the workspace directly on the
 
 **Zerodha Kite CLI** is a separate option in Settings for historical candles, live paper data, and broker reads. It uses the host's `kite` executable and its saved session, not the existing Zerodha OAuth connection. After selecting it as the execution broker, **Portfolio** shows its holdings and **Deploy → Live → Orders** shows today's orders and trades. Real-money submissions remain disabled.
 
-Run the app as the same OS user who ran `kite auth login`, with `kite` on the backend's `PATH`. The default app container does not use the host's CLI or session. To run against your local Compose database, stop the Compose app before publishing the database port to loopback. Only one backend should run its workers against this database:
+Run the app as the same OS user who ran `kite auth login`, with Kite CLI 0.3.0 or later on the backend's `PATH`. The default app container does not use the host's CLI or session. To run against your local Compose database, stop the Compose app before publishing the database port to loopback. Only one backend should run its workers against this database:
 
 ```sh
 docker compose stop app
@@ -77,7 +77,9 @@ app="$PWD/backend/target/debug/trend-buddy"
 (cd "$run_dir" && DATABASE_URL=postgres://trend_buddy:local_development@127.0.0.1:55432/trend_buddy "$app")
 ```
 
-Open [the host app](http://127.0.0.1:8080/). Live paper runs poll full NSE equity quotes during regular trading hours and use completed one-minute candles. Runs keep their original feed when you change Settings. If the CLI session expires, renew it with `kite auth login`.
+Open [the host app](http://127.0.0.1:8080/). Kite live paper runs stream full NSE equity quotes over WebSocket during regular trading hours and use completed one-minute candles from Kite history. Runs keep their original feed when you change Settings. If the CLI session expires, renew it with `kite auth login`.
+
+For development without real market data, launch the [isolated mock market stack](tools/mock-market-data/README.md).
 
 ### Upload a candle snapshot
 

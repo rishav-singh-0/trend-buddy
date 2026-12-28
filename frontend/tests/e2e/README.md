@@ -4,6 +4,8 @@ Playwright drives the shipped frontend and real Rust workers against a disposabl
 TimescaleDB. Setup publishes synthetic candle history through the real import
 API. Paper scenarios control the exchange clock and external provider responses,
 not Trend Buddy's API, signal engine, fills, or database.
+Kite ticks come from the [standalone mock ticker](../../../tools/mock-market-data/README.md)
+over WebSocket and are decoded by the official Kite CLI.
 
 From the repository root, with Docker Compose and Buildx installed:
 

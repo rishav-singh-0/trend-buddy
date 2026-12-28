@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { readFile, writeFile } from 'node:fs/promises'
+import { rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, test, type Page } from '@playwright/test'
 
@@ -19,24 +19,30 @@ test.beforeEach(async () => {
   ])
 })
 
+async function scenarioValue(name: string, value: string) {
+  const path = join(scenario, name)
+  await writeFile(`${path}.new`, `${value}\n`)
+  await rename(`${path}.new`, path)
+}
+
 async function marketTime(time: string) {
-  await writeFile(join(scenario, 'time'), `2025-12-31 ${time}\n`)
+  await scenarioValue('time', `2025-12-31 ${time}`)
 }
 
 async function liquidity(shares: number) {
-  await writeFile(join(scenario, 'liquidity'), `${shares}\n`)
+  await scenarioValue('liquidity', String(shares))
 }
 
-async function quoteAt(time: string) {
+async function quoteAt(page: Page, time: string) {
   await marketTime(time)
-  const exchangeTime = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Asia/Kolkata', timeStyle: 'medium',
-  }).format(new Date(`2025-12-31T${time}Z`))
-  // Wait for the external feed to deliver this step before advancing the clock.
+  const exchangeTime = Date.parse(`2025-12-31T${time}Z`)
+  // A WebSocket send does not mean the paper worker has applied the quote yet.
   await expect.poll(async () => {
-    const delivered = await readFile(join(scenario, 'quotes'), 'utf8')
-    return delivered.split('\n').includes(exchangeTime)
-  }, { timeout: 12_000 }).toBe(true)
+    const response = await page.request.get('/api/paper-runs')
+    if (!response.ok()) return null
+    const { runs } = await response.json()
+    return Date.parse(runs[0]?.valuationTime)
+  }, { timeout: 15_000 }).toBe(exchangeTime)
 }
 
 async function reopenRunning(page: Page) {
@@ -86,14 +92,13 @@ test('paper: scheduled deployment stays flat before market open', async ({ page 
 for (const mode of ['soft close', 'square-off'] as const) {
   test(`paper: incoming-market deployment through ${mode}`, async ({ page }) => {
     test.setTimeout(125_000)
-    await writeFile(join(scenario, 'quotes'), '')
     await marketTime('03:40:00')
     await liquidity(mode === 'soft close' ? 1 : 100)
     const symbol = mode === 'soft close' ? 'INFY' : 'TITAN'
     await deployBeforeOpen(page, symbol)
     // Deliver one completed candle and a fresh quote at each market step.
     for (const minute of [46, 47, 48, 49]) {
-      for (const seconds of ['02', '06']) await quoteAt(`03:${minute}:${seconds}`)
+      for (const seconds of ['02', '06']) await quoteAt(page, `03:${minute}:${seconds}`)
     }
     const filled = mode === 'soft close' ? 1 : 2
     const position = page.getByText(`${filled} ${symbol}.NSE shares`, { exact: true })
@@ -110,7 +115,7 @@ for (const mode of ['soft close', 'square-off'] as const) {
     await expect(page.getByRole('button', { name: 'Pause', exact: true })).toHaveCount(0)
     await page.getByRole('button', { name: 'Resume', exact: true }).click()
     await expect(page.getByRole('button', { name: 'Pause', exact: true })).toBeVisible()
-    await quoteAt('03:49:08')
+    await quoteAt(page, '03:49:08')
     await reopenRunning(page)
 
     await liquidity(-1)
@@ -121,7 +126,7 @@ for (const mode of ['soft close', 'square-off'] as const) {
     await liquidity(100)
     await page.getByRole('button', { name: 'Review and resume' }).click()
     await page.getByRole('dialog').getByRole('button', { name: 'Resume', exact: true }).click()
-    await quoteAt('03:49:10')
+    await quoteAt(page, '03:49:10')
     await reopenRunning(page)
     await expect(position).toBeVisible()
 

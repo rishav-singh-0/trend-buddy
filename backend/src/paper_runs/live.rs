@@ -127,11 +127,34 @@ pub(super) async fn review(pool: &PgPool, selection: Selection) -> Result<Review
         .map_err(|error| ApiError::conflict(format!("NSE market schedule: {error}")))?;
     let windows = feed_windows(feed, windows);
     let open = is_open(&windows, now);
-    let quotes = quotes(feed, keys.values().map(String::as_str))
-        .await
-        .map_err(|error| ApiError::conflict(format!("{revision}: {error}")))?;
+    let quotes = match feed {
+        Feed::Upstox => upstox_quotes(keys.values().map(String::as_str)).await,
+        Feed::KiteCli if open => {
+            async {
+                static REVIEW_STREAM: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+                let _review = REVIEW_STREAM.lock().await;
+                let mut stream =
+                    kite_cli::QuoteStream::new(kite_tokens(keys.values().map(String::as_str)));
+                stream.wait_for_quotes(Duration::from_secs(8)).await?;
+                Ok(kite_quotes(&stream, keys.values().map(String::as_str)))
+            }
+            .await
+        }
+        Feed::KiteCli => Ok(BTreeMap::new()),
+    }
+    .map_err(|error| ApiError::conflict(format!("{revision}: {error}")))?;
     for (symbol, key) in &keys {
-        if open && !quotes.contains_key(key) {
+        let received = Utc::now();
+        let available = quotes.get(key).is_some_and(|quote| match feed {
+            Feed::Upstox => true,
+            Feed::KiteCli => {
+                quote.timestamp <= received
+                    && received - quote.timestamp <= TimeDelta::seconds(5)
+                    && is_open(&windows, quote.timestamp)
+                    && quote.book().is_some()
+            }
+        });
+        if open && !available {
             return Err(ApiError::conflict(format!(
                 "{symbol}: {revision} did not return a quote for this stock"
             )));
@@ -201,12 +224,12 @@ struct QuoteSnapshot {
     cas_eligible: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Depth {
     buy: Vec<Level>,
     sell: Vec<Level>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Level {
     price: f64,
     quantity: i64,
@@ -257,54 +280,50 @@ impl QuoteSnapshot {
     }
 }
 
-async fn quotes<'a>(
-    feed: Feed,
+async fn upstox_quotes<'a>(
     keys: impl Iterator<Item = &'a str>,
 ) -> anyhow::Result<BTreeMap<String, QuoteSnapshot>> {
     let keys: Vec<_> = keys.collect::<BTreeSet<_>>().into_iter().collect();
     let mut book = BTreeMap::new();
-    let batch_size = match feed {
-        Feed::Upstox => 500,
-        Feed::KiteCli => 100,
-    };
-    for batch in keys.chunks(batch_size) {
-        match feed {
-            Feed::Upstox => {
-                let data: BTreeMap<String, QuoteSnapshot> = providers::upstox(
-                    "v3/market-quote/quotes",
-                    &[("instrument_key", &batch.join(","))],
-                )
-                .await?;
-                book.extend(
-                    data.into_values()
-                        .map(|quote| (quote.instrument_token.clone(), quote)),
-                );
-            }
-            Feed::KiteCli => {
-                let instruments = batch
-                    .iter()
-                    .filter_map(|key| kite_key(key).map(|(symbol, _)| symbol))
-                    .collect::<Vec<_>>();
-                for (symbol, quote) in kite_cli::quotes(&instruments).await? {
-                    let key = format!("{symbol}:{}", quote.instrument_token);
-                    if batch.binary_search(&key.as_str()).is_ok()
-                        && let Some(timestamp) = quote.timestamp
-                    {
-                        book.insert(
-                            key.clone(),
-                            QuoteSnapshot {
-                                instrument_token: key,
-                                timestamp,
-                                depth: quote.depth,
-                                cas_eligible: false,
-                            },
-                        );
-                    }
-                }
-            }
-        }
+    for batch in keys.chunks(500) {
+        let data: BTreeMap<String, QuoteSnapshot> = providers::upstox(
+            "v3/market-quote/quotes",
+            &[("instrument_key", &batch.join(","))],
+        )
+        .await?;
+        book.extend(
+            data.into_values()
+                .map(|quote| (quote.instrument_token.clone(), quote)),
+        );
     }
     Ok(book)
+}
+
+fn kite_tokens<'a>(keys: impl Iterator<Item = &'a str>) -> BTreeSet<u32> {
+    keys.filter_map(|key| kite_key(key).map(|(_, token)| token))
+        .collect()
+}
+
+fn kite_quotes<'a>(
+    stream: &kite_cli::QuoteStream<Depth>,
+    keys: impl Iterator<Item = &'a str>,
+) -> BTreeMap<String, QuoteSnapshot> {
+    let latest = stream.quotes();
+    keys.filter_map(|key| {
+        let (_, token) = kite_key(key)?;
+        let quote = latest.get(&token)?;
+        let timestamp = DateTime::from_timestamp(quote.exchange_time?, 0)?;
+        Some((
+            key.into(),
+            QuoteSnapshot {
+                instrument_token: key.into(),
+                timestamp,
+                depth: quote.depth.clone(),
+                cas_eligible: false,
+            },
+        ))
+    })
+    .collect()
 }
 
 #[derive(Deserialize)]
@@ -388,8 +407,10 @@ pub(super) async fn worker(pool: PgPool) {
 async fn feed_worker(pool: &PgPool, feed: Feed) {
     let mut schedule = None;
     let mut kite_bars = KiteBars::default();
+    let mut kite_stream = None;
     loop {
-        if let Err(error) = tick(pool, feed, &mut schedule, &mut kite_bars).await {
+        if let Err(error) = tick(pool, feed, &mut schedule, &mut kite_bars, &mut kite_stream).await
+        {
             eprintln!("Incoming paper worker ({}): {error:#}", feed.revision());
         }
         tokio::time::sleep(Duration::from_secs(4)).await;
@@ -401,6 +422,7 @@ async fn tick(
     feed: Feed,
     schedule: &mut Option<(NaiveDate, Vec<Window>)>,
     kite_bars: &mut KiteBars,
+    kite_stream: &mut Option<kite_cli::QuoteStream<Depth>>,
 ) -> anyhow::Result<()> {
     let keys: BTreeSet<String> = sqlx::query_scalar::<_, String>(
         "SELECT state->>'live_key' FROM paper_runs WHERE state->>'live_key' IS NOT NULL
@@ -413,6 +435,7 @@ async fn tick(
     .filter(|key| feed.owns(key))
     .collect();
     if keys.is_empty() {
+        *kite_stream = None;
         return Ok(());
     }
     let now = Utc::now();
@@ -458,14 +481,26 @@ async fn tick(
                     }
                 }
                 candles = &upstox_candles;
+                upstox_quotes(inputs.into_iter()).await
             }
             Feed::KiteCli => {
                 kite_bars.update(now, &keys, windows);
                 candles = &kite_bars.ready;
+                let tokens = kite_tokens(keys.iter().map(String::as_str));
+                if kite_stream
+                    .as_ref()
+                    .is_none_or(|stream| !stream.matches(&tokens))
+                {
+                    *kite_stream = None;
+                    *kite_stream = Some(kite_cli::QuoteStream::new(tokens));
+                }
+                let stream = kite_stream.as_mut().expect("Kite stream started");
+                let _ = stream.wait_for_quotes(Duration::from_secs(2)).await;
+                Ok(kite_quotes(stream, inputs.into_iter()))
             }
         }
-        quotes(feed, inputs.into_iter()).await
     } else {
+        *kite_stream = None;
         Ok(BTreeMap::new())
     };
 
