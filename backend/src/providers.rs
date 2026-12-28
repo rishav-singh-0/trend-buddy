@@ -94,11 +94,11 @@ pub(crate) async fn upstox<T: serde::de::DeserializeOwned>(
     use anyhow::Context;
     let token = crate::auth::setting("UPSTOX_ACCESS_TOKEN")?
         .context("Upstox access token is not configured")?;
-    upstox_request(path, query, Some(&token)).await
+    upstox_request(&format!("https://api.upstox.com/{path}"), query, Some(&token)).await
 }
 
 async fn upstox_request<T: serde::de::DeserializeOwned>(
-    path: &str,
+    url: &str,
     query: &[(&str, &str)],
     token: Option<&str>,
 ) -> anyhow::Result<T> {
@@ -118,7 +118,7 @@ async fn upstox_request<T: serde::de::DeserializeOwned>(
         data: T,
     }
     let request = client
-        .get(format!("https://api.upstox.com/{path}"))
+        .get(url)
         .header("Accept", "application/json")
         .query(query);
     let request = match token {
@@ -188,8 +188,17 @@ pub(crate) async fn nse_windows(
         start_time: i64,
         end_time: i64,
     }
+    // The public schedule can be supplied by a local service without redirecting authenticated calls.
+    let origin = match std::env::var("NSE_SCHEDULE_LOCAL_PORT") {
+        Ok(port) => format!(
+            "http://127.0.0.1:{}",
+            port.parse::<u16>().context("Invalid NSE schedule port")?
+        ),
+        Err(std::env::VarError::NotPresent) => "https://api.upstox.com".into(),
+        Err(error) => return Err(error.into()),
+    };
     let timings: Vec<Timing> =
-        upstox_request(&format!("v2/market/timings/{date}"), &[], None).await?;
+        upstox_request(&format!("{origin}/v2/market/timings/{date}"), &[], None).await?;
     let mut windows = Vec::new();
     for row in timings.into_iter().filter(|row| row.exchange == "NSE") {
         let start =

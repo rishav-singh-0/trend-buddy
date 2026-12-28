@@ -1,0 +1,51 @@
+#!/usr/bin/python3
+"""Deterministic external Kite CLI for acceptance tests; never calls a broker."""
+import json
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+args = sys.argv[1:]
+token = 1234
+if args[1:3] == ["market", "resolve"]:
+    symbol = args[3].split(":")[1]
+    print(json.dumps({"matches": [{
+        "instrument_token": token, "tradingsymbol": symbol, "exchange": "NSE",
+        "segment": "NSE", "instrument_type": "EQ",
+    }]}))
+    sys.exit(0)
+
+market = timezone(timedelta(hours=5, minutes=30))
+if args[1:4] == ["request", "get", "/quote"]:
+    now = datetime.now(market)
+    liquidity = int(Path("/scenario/liquidity").read_text())
+    if liquidity == -1:
+        sys.exit(1)
+    with Path("/scenario/quotes").open("a") as seen:
+        seen.write(now.strftime("%H:%M:%S") + "\n")
+    data = {
+        query[2:]: {
+            "instrument_token": token,
+            "timestamp": now.strftime("%Y-%m-%d %H:%M:%S"),
+            "depth": {
+                "buy": [{"price": 104, "quantity": liquidity}],
+                "sell": [{"price": 105, "quantity": liquidity}],
+            },
+        }
+        for query in args if query.startswith("i=")
+    }
+elif args[1:3] == ["request", "get"] and args[3].endswith("/minute"):
+    start = datetime.fromisoformat(next(arg[5:] for arg in args if arg.startswith("from="))).replace(tzinfo=market)
+    end = datetime.fromisoformat(next(arg[3:] for arg in args if arg.startswith("to="))).replace(tzinfo=market)
+    candles = []
+    while start <= end:
+        minute = (start.hour * 60 + start.minute) - (9 * 60 + 15)
+        if 0 <= minute < 375:
+            price = [100, 99, 103, 104][min(minute, 3)]
+            candles.append([start.isoformat(), price, price, price, price, 1000])
+        start += timedelta(minutes=1)
+    data = {"candles": candles}
+else:
+    sys.exit("Unexpected fixture command")
+
+print(json.dumps({"http_status": 200, "response": {"status": "success", "data": data}}))

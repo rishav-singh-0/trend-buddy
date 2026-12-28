@@ -1,0 +1,139 @@
+import { expect, test, type Page } from '@playwright/test'
+
+const dates = {
+  'one session': ['31 Dec 2025', '31 Dec 2025'],
+  'two sessions': ['30 Dec 2025', '31 Dec 2025'],
+}
+
+async function configure(
+  page: Page,
+  symbols: string[],
+  source: 'individual' | 'basket',
+  presetName?: string,
+) {
+  await page.clock.setFixedTime(new Date('2025-12-31T12:00:00Z'))
+  await page.goto('/')
+  await page.getByRole('link', { name: 'Backtests', exact: true }).click()
+  await page.getByRole('link', { name: /New backtest/ }).click()
+  await page.getByRole('button', { name: 'SMA crossover', exact: true }).click()
+  const strategy = page.getByRole('dialog', { name: 'SMA crossover' })
+  await strategy.getByRole('combobox', { name: 'Strategy version' }).selectOption({ label: 'Version 1' })
+  await expect(strategy.getByRole('button', { name: 'Continue to backtest' })).toBeDisabled()
+  await strategy.getByRole('spinbutton', { name: /Fast average/ }).fill('1')
+  await strategy.getByRole('spinbutton', { name: /Slow average/ }).fill('2')
+  for (const symbol of symbols) {
+    await strategy.getByRole('checkbox', { name: symbol, exact: true }).check()
+  }
+  if (source === 'basket') {
+    await strategy.getByRole('button', { name: 'Save selected as basket' }).click()
+    await strategy.getByRole('textbox', { name: 'Basket name' }).fill('Acceptance basket')
+    await strategy.getByRole('button', { name: 'Save basket', exact: true }).click()
+    await strategy.getByRole('combobox', { name: 'Select from' }).selectOption({ label: 'Saved symbol basket' })
+    await strategy.getByRole('combobox', { name: 'Basket', exact: true }).selectOption({ label: 'Acceptance basket' })
+  }
+  if (presetName) {
+    await strategy.getByRole('button', { name: 'Save as new preset' }).click()
+    await strategy.getByRole('textbox', { name: 'Preset name' }).fill(presetName)
+    await strategy.getByRole('button', { name: 'Save preset', exact: true }).click()
+    await expect(strategy.getByRole('combobox', { name: 'Preset', exact: true })).toHaveValue(presetName)
+  }
+  await strategy.getByRole('link', { name: 'Continue to backtest' }).click()
+}
+
+async function fillSetup(page: Page, period: string[]) {
+  const start = page.getByRole('button', { name: 'Start backtest' })
+  await expect(start).toBeDisabled()
+  await page.getByRole('button', { name: 'Custom', exact: true }).click()
+  for (const date of period) {
+    await page.getByRole('button', { name: date, exact: true }).click()
+  }
+  const capital = page.getByRole('spinbutton', { name: 'Starting capital (INR)' })
+  await capital.fill('0')
+  await expect(start).toBeDisabled()
+  await capital.fill('1000')
+  await expect(start).toBeEnabled()
+  await start.click()
+}
+
+for (const symbols of [['TITAN'], ['TITAN', 'INFY']]) {
+  for (const source of ['individual', 'basket'] as const) {
+    for (const [periodName, period] of Object.entries(dates)) {
+      for (const interval of ['1m', '5m', '15m', '1h', '1d', '1w']) {
+        if (interval === '1w' && periodName === 'one session') continue
+        test(`backtests: ${symbols.join('+')} via ${source}, ${interval}, ${periodName}`, async ({ page }) => {
+          await configure(page, symbols, source)
+          if (interval !== '1m') {
+            await page.getByRole('combobox', { name: 'Candle interval' }).selectOption(interval)
+          }
+          await fillSetup(page, period)
+          const main = page.getByRole('main')
+          await expect(main.getByText('Completed', { exact: true })).toBeVisible({ timeout: 25_000 })
+          const context = await main.getByText(/Backtest #\d+ · Version/).innerText()
+          const run = context.match(/Backtest #(\d+).*Version 1/)
+          expect(run, 'A saved run identifies its strategy version').not.toBeNull()
+          await page.getByRole('link', { name: 'Backtests', exact: true }).click()
+          await page.getByRole('link', { name: `View stats for run #${run![1]}` }).click()
+          await expect(main.getByRole('heading', { name: 'SMA crossover' })).toBeVisible()
+          const savedPeriod = periodName === 'one session'
+            ? '2025-12-31 to 2025-12-31'
+            : '2025-12-30 to 2025-12-31'
+          const summary = main.getByText(new RegExp(`${interval} candles`))
+          await expect(summary).toContainText(savedPeriod)
+          for (const symbol of symbols) await expect(summary).toContainText(symbol)
+          if (interval === '1m') {
+            // One share buys at ₹104 and closes at ₹105, once per session.
+            const gains = symbols.length * (periodName === 'one session' ? 1 : 2)
+            const equity = `₹1,00${gains}.00`
+            await expect(main.getByRole('img', { name: `Strategy equity ends at ${equity}.` })).toBeVisible()
+          }
+        })
+      }
+    }
+  }
+}
+
+test('backtests: missing history identifies the symbol without dropping it', async ({ page }) => {
+  await configure(page, ['TITAN', 'TCS'], 'individual')
+  await fillSetup(page, dates['two sessions'])
+  await expect(page.getByText(/TCS.*missing candle range.*2025-12-31/)).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Backtest setup' })).toBeVisible()
+})
+
+test('backtests: no qualifying trade keeps the starting capital intact', async ({ page }) => {
+  await configure(page, ['TCS'], 'individual')
+  await fillSetup(page, ['30 Dec 2025', '30 Dec 2025'])
+  const report = page.getByRole('main')
+  await expect(report.getByText('Completed', { exact: true })).toBeVisible({ timeout: 25_000 })
+  await expect(report.getByRole('img', { name: 'Strategy equity ends at ₹1,000.00.' })).toBeVisible()
+  await report.getByRole('link', { name: 'Trade explorer' }).click()
+  await expect(report.getByText(/No fills for TCS/i)).toBeVisible()
+})
+
+test('backtests: editing a preset does not rewrite a saved run', async ({ page }) => {
+  const name = 'Preset used by saved run'
+  await configure(page, ['TITAN'], 'individual', name)
+  await fillSetup(page, dates['one session'])
+  const main = page.getByRole('main')
+  await expect(main.getByText('Completed', { exact: true })).toBeVisible({ timeout: 25_000 })
+  const run = (await main.getByText(/Backtest #\d+ · Version/).innerText()).match(/Backtest #(\d+)/)
+  expect(run).not.toBeNull()
+
+  await page.getByRole('link', { name: 'Strategies', exact: true }).click()
+  await page.getByRole('button', { name: 'SMA crossover', exact: true }).click()
+  const strategy = page.getByRole('dialog', { name: 'SMA crossover' })
+  await strategy.getByRole('combobox', { name: 'Preset', exact: true }).selectOption(name)
+  await strategy.getByRole('spinbutton', { name: /Slow average/ }).fill('5')
+  const update = strategy.getByRole('button', { name: 'Update preset' })
+  await update.click()
+  await expect(update).toBeDisabled()
+
+  await strategy.getByRole('button', { name: 'Close dialog' }).click()
+  await page.getByRole('link', { name: 'Backtests', exact: true }).click()
+  await page.getByRole('link', { name: `View stats for run #${run![1]}` }).click()
+  await main.getByRole('link', { name: 'Trade explorer' }).click()
+  await main.getByRole('link', { name: 'Execution trace, coverage, and run inputs' }).click()
+  await main.getByRole('link', { name: 'Run again with changes' }).click()
+  const original = main.getByRole('region', { name: 'Draft from Strategies' })
+  await expect(original.getByText('2 candles', { exact: true })).toBeVisible()
+  await expect(original.getByText('5 candles', { exact: true })).toHaveCount(0)
+})

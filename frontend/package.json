@@ -4,12 +4,15 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vite build"
+    "build": "vite build",
+    "test:e2e": "bash tests/e2e/run.sh",
+    "test:e2e:connected": "E2E_SUITE=connected playwright test"
   },
   "dependencies": {
     "lightweight-charts": "5.1.0"
   },
   "devDependencies": {
+    "@playwright/test": "1.66.1",
     "@sveltejs/vite-plugin-svelte": "6.2.4",
     "svelte": "5.60.2",
     "typescript": "5.9.3",

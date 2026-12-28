@@ -1,0 +1,15 @@
+workspace: Dashboard opens and survives reload
+workspace: Portfolio opens and survives reload
+workspace: Strategies opens and survives reload
+workspace: Backtests opens and survives reload
+workspace: Deploy opens and survives reload
+workspace: Market Data opens and survives reload
+presets: create, update, cancel deletion, and delete a preset
+backtests: TITAN via individual, 1m, one session
+backtests: TITAN via basket, 1m, one session
+backtests: TITAN+INFY via individual, 1m, one session
+backtests: TITAN+INFY via basket, 1m, one session
+backtests: missing history identifies the symbol without dropping it
+backtests: no qualifying trade keeps the starting capital intact
+backtests: editing a preset does not rewrite a saved run
+paper: scheduled deployment stays flat before market open

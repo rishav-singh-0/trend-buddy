@@ -6,3 +6,7 @@
 backend/target/
 frontend/node_modules/
 frontend/dist/
+frontend/.e2e-scenario.*/
+frontend/playwright-report/
+frontend/test-results/
+frontend/test-results-stack.log

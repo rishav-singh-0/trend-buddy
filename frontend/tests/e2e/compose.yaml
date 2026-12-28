@@ -1,0 +1,33 @@
+services:
+  db:
+    image: timescale/timescaledb:2.32.3-pg17
+    environment:
+      POSTGRES_USER: e2e
+      POSTGRES_PASSWORD: e2e
+      POSTGRES_DB: e2e
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -h, "127.0.0.1", -U, e2e, -d, e2e]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  app:
+    image: trend-buddy-e2e-with-fixtures:local
+    environment:
+      PORT: "8080"
+      BIND_HOST: 0.0.0.0
+      DATABASE_URL: postgres://e2e:e2e@db:5432/e2e
+      NSE_SCHEDULE_LOCAL_PORT: "8099"
+      LD_PRELOAD: /usr/local/lib/libfaketime.so.1
+      FAKETIME_TIMESTAMP_FILE: /scenario/time
+      FAKETIME_DONT_FAKE_MONOTONIC: "1"
+      FAKETIME_NO_CACHE: "1"
+    volumes:
+      - "${E2E_SCENARIO:?}:/scenario"
+    command: ["/bin/sh", "-ec", "python3 /usr/local/bin/schedule.py & exec trend-buddy"]
+    ports:
+      - "127.0.0.1::8080"
+    depends_on:
+      db:
+        condition: service_healthy
