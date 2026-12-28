@@ -7,5 +7,6 @@
   <symbol id="i-backtests" viewBox="0 0 24 24"><path d="M7 7H3V3m0 4a9 9 0 1 1 1 12m8-11v5l3 2"/></symbol>
   <symbol id="i-filter" viewBox="0 0 24 24"><path d="M5 4v6m0 4v6m7-16v10m0 4v2m7-16v2m0 4v10M2 10h6m1 4h6m1-8h6"/></symbol>
   <symbol id="i-portfolio" viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="14" rx="2"/><path d="M8 7V5a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2M3 13h18m-10 0v2h2v-2"/></symbol>
+  <symbol id="i-market-data" viewBox="0 0 24 24"><path d="M3 3v18h18M7 16l4-5 4 2 5-7"/></symbol>
   <symbol id="i-paper" viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="13" rx="2"/><path d="M3 10h18m-6 5h3"/></symbol>
 </svg>

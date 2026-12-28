@@ -3,7 +3,8 @@
 Copy this outline when adding a strategy. Implement and verify the decision
 function before listing its version in the backend catalog.
 
-- **Identity:** stable ID, version, hypothesis, and link to the source rules.
+- **Identity and metadata:** stable ID, version, and the strategy metadata
+  below. Keep the hypothesis and link to the source rules with the strategy.
 - **Decision clock:** exchange timezone, cadence, triggering event, and the
   earliest eligible execution time. Distinguish the signal from the fill.
 - **Point-in-time inputs:** dated universe, complete observation windows, price
@@ -28,6 +29,45 @@ number is a consecutive exchange-session ordinal, not a calendar day. Returns,
 weights, rates, and slippage are fractions; prices, amounts and turnover are
 in INR. Input histories are oldest first. See each typed input for its
 specific data requirements.
+
+## Strategy metadata
+
+Declare metadata in the backend definition when authoring each strategy
+version. It is published with that version in the catalog, not stored on
+presets or edited in the UI. Use the existing catalog `label` for the title
+and `summary` for a one-sentence description of the entry idea.
+Discovery labels are not validation rules. Supported run timeframes, by
+contrast, declare a capability and must be enforced when starting a run.
+
+| Field | Starter values and usage |
+| --- | --- |
+| Traded instruments | Equity, Futures, Options, ETF, Mutual Fund. List what the strategy trades. “F&O” can group Futures and Options in the UI; an F&O-eligible stock is still Equity when the cash stock is traded. |
+| Position direction | Long, Short, or both. A sell that closes a long position does not make the strategy Short. |
+| Holding horizon | Intraday, Short term, Medium term, Long term. Use Intraday for strategies designed to close within the session; for other horizons, describe the intended holding period rather than guessing a cutoff. |
+| Signal timeframes | List the candle intervals the rules use for signals, such as `1m`, `5m`, `1h`, `1d`, and `1w`. Omit for rules without a candle interval. Keep auxiliary inputs, decision cadence, and supported backtest intervals separate. |
+| Supported run timeframes | Declare `Any` when the strategy imposes no interval restriction, or list the allowed intervals explicitly (for example, `1h` and `1d`). `Any` does not add intervals to a runner that cannot execute them. |
+| Market-cap focus | Large cap, Mid cap, Small cap. Only assign when the rules deliberately target these segments. Omit for broad or unspecified universes. |
+| Tags | Use reusable labels for the method or signal: Breakout, Gap Failure, Momentum, Mean Reversion, Volume, Fundamentals, Event-driven, Seasonality, Pairs, Basis Arbitrage. Use Volume when volume informs the strategy, not merely because the data has a volume column. |
+
+Show the structured fields as badges and filters on the Strategies page
+without duplicating them in the tag list. Each discovery filter starts at
+`Any` (no restriction). Match any selected value within a field and all
+selected fields across the filters. This filter default is distinct from a
+strategy declaring `Any` supported run timeframe. Backtest setup does not
+need discovery filters. Classify existing strategies from their rules, leave
+optional fields blank when they don't apply, and don't assign an “Other” tag.
+Backtest and paper availability come from published capabilities, not tags.
+
+**Example — Failed gap-up short** (`failed_gap_up_short`, version 1):
+
+- **Description:** Short a stock that gaps up and breaks below its opening
+  range before the gap fills.
+- **Traded instruments:** Equity · **Position direction:** Short ·
+  **Holding horizon:** Intraday · **Signal timeframe:** `5m`
+- **Run timeframe:** `5m`
+- **Tags:** Gap Failure, Breakout
+- **Eligibility note:** F&O-eligible cash equities; this is not a futures or
+  options strategy. The prior close is a reference input, not a daily signal.
 
 ## Evaluating the built-in research strategies
 
@@ -116,7 +156,13 @@ definition, order tag, and per-run configuration. Its per-symbol
 `CloseSignal` receives completed one-minute closes and the actual share count.
 It starts fresh on a candle gap, buys one share from flat, or sells that share.
 The shared Nautilus replay owns next-open execution, costs, cutoff liquidation,
-and saved results.
+and saved results. For higher run timeframes it delivers the last one-minute
+close of each complete signal bar to the same evaluator. Intraday bars start
+at each trading window's open; daily bars span the trading windows of a
+session. Weekly bars require a date range covering the full Monday–Sunday
+week. Missing source minutes invalidate their bar and reset warm-up at the
+next complete bar. Replay fills and coverage still use one-minute candles.
+Paper deployment retains its existing one-minute clock.
 
 The backend build includes the opted-in source module and publishes its
 catalog entry and backtest capability. Keep its imports to the standard

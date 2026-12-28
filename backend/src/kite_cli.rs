@@ -29,8 +29,8 @@ pub(crate) enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Missing => "kite is not installed on the backend host",
-            Self::Session => "Run kite auth login on the backend host",
+            Self::Missing => "The Trend Buddy backend cannot find kite on its PATH. If it runs in Docker, rebuild the app image; a host installation is separate.",
+            Self::Session => "Sign in to Kite CLI where Trend Buddy runs. For Docker Compose, run docker compose exec app kite auth login.",
             Self::Unavailable => "Kite CLI request failed",
         })
     }

@@ -1,4 +1,5 @@
 mod provider_history;
+mod session_profiles;
 pub(crate) use provider_history::pin_history;
 
 use std::collections::BTreeMap;
@@ -202,7 +203,7 @@ impl Session {
     }
 }
 
-#[derive(FromRow, Serialize)]
+#[derive(Clone, FromRow, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RangeDay {
     pub(crate) session_date: NaiveDate,
@@ -310,6 +311,18 @@ pub struct PublishedSnapshot {
 #[derive(Serialize)]
 pub struct ErrorBody {
     pub(crate) error: String,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "missingHistory")]
+    pub(crate) missing_history: Option<MissingHistory>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MissingHistory {
+    symbol: String,
+    provider: Option<&'static str>,
+    missing_minutes: i64,
+    range_count: usize,
+    gaps: Vec<Gap>,
 }
 
 pub(crate) type ApiError = (StatusCode, Json<ErrorBody>);
@@ -1636,6 +1649,7 @@ pub(crate) fn api_error(status: StatusCode, error: impl Into<String>) -> ApiErro
         status,
         Json(ErrorBody {
             error: error.into(),
+            missing_history: None,
         }),
     )
 }

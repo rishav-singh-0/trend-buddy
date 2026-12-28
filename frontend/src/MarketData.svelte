@@ -37,7 +37,7 @@
 
 {#if coverage?.kind === 'ready'}
   {@const snapshot = coverage.snapshot}
-  <section class="panel notice" aria-labelledby="coverage-title">
+  <section class="card" aria-labelledby="coverage-title">
     <h2 id="coverage-title">{snapshot.symbol} · {marketDate(snapshot.sessionDate)}</h2>
     <p>{snapshot.observedCount} of {snapshot.expectedCount} one-minute candles</p>
     {#if snapshot.gaps.length}

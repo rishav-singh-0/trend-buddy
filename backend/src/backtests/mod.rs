@@ -2,6 +2,7 @@ mod candles;
 mod explorer;
 mod native_replay;
 mod scheduled_close;
+mod signal_bars;
 
 use crate::{broker::Zerodha, providers::Settings};
 use std::{collections::BTreeSet, io, sync::Arc, time::Duration};
@@ -34,6 +35,8 @@ use trend_buddy_strategy_core::replay::{
     historical::{HistoricalInput, Prepared},
 };
 
+use trend_buddy_strategy_core::settings::Timeframe;
+
 type ApiError = (StatusCode, Json<ErrorBody>);
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -42,6 +45,8 @@ struct Launch {
     strategy: String,
     version: u32,
     parameters: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timeframe: Option<Timeframe>,
     stocks: Vec<Stock>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     observations: Map<String, Value>,
@@ -156,30 +161,33 @@ pub fn routes(pool: PgPool) -> Router {
         .with_state(pool)
 }
 
-async fn capabilities() -> Json<Value> {
+async fn capabilities() -> Result<Json<Value>, ApiError> {
     let versions = scheduled_backtests()
         .map(|item| {
             json!({
                 "strategy": item.definition.id, "version": item.definition.version,
                 "observationFile": false, "supportsBrokerTariffs": true,
+                "timeframes": item.definition.metadata.run_timeframes.unwrap_or(&Timeframe::ALL),
             })
         })
         .chain(HISTORICAL.iter().map(|item| {
             json!({
                 "strategy": item.definition.id, "version": item.definition.version,
                 "observationFile": true, "supportsBrokerTariffs": false,
+                "timeframes": item.definition.metadata.run_timeframes.unwrap_or_default(),
                 "observationHelp": item.observation_help,
             })
         }))
         .collect::<Vec<_>>();
-    Json(json!({
+    Ok(Json(json!({
+        "build": build().await.map_err(internal)?,
         "versions": versions,
         "maxCostPaise": MAX_FIXED_COST_PAISE,
         "brokerTariffs": [
             {"id":NativeBroker::ZerodhaNseCashV1,"label":"Zerodha"},
             {"id":NativeBroker::GrowwNseCashV1,"label":"Groww"}
         ],
-    }))
+    })))
 }
 
 async fn list(State(pool): State<PgPool>) -> Result<Json<Vec<Run>>, ApiError> {
@@ -294,6 +302,18 @@ async fn enqueue_with_provider(
     }
     let version = definition(&input.strategy, input.version)
         .ok_or_else(|| invalid("Unknown strategy version"))?;
+    let allowed_timeframes = version.metadata.run_timeframes.unwrap_or(&Timeframe::ALL);
+    if input
+        .timeframe
+        .is_some_and(|timeframe| !allowed_timeframes.contains(&timeframe))
+    {
+        return Err(invalid(
+            "This strategy version does not support the requested timeframe",
+        ));
+    }
+    input.timeframe = input
+        .timeframe
+        .or_else(|| allowed_timeframes.first().copied());
     input.parameters = version.resolve(input.parameters).map_err(invalid)?;
     if input.to < input.from
         || input.stocks.is_empty()
@@ -529,11 +549,13 @@ mod tests {
 
         let (status, gap) = post("/api/backtests", launch.clone()).await?;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{gap}");
-        assert!(
-            gap["error"]
-                .as_str()
-                .unwrap()
-                .contains("TITAN: 1 missing candle ranges")
+        assert_eq!(
+            gap["missingHistory"],
+            json!({
+                "symbol": "TITAN", "provider": "Assigned imports",
+                "missingMinutes": 1, "rangeCount": 1,
+                "gaps": [{"first": start + 6000, "last": start + 6000, "count": 1}]
+            }),
         );
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT count(*) FROM backtests")
@@ -570,9 +592,11 @@ mod tests {
             .await?;
         assert_eq!(unpublished, 0);
 
+        let mut five_minute = launch.clone();
+        five_minute["timeframe"] = json!("5m");
         let (first, second) = tokio::join!(
-            post("/api/backtests", launch.clone()),
             post("/api/backtests", launch),
+            post("/api/backtests", five_minute),
         );
         let (status, accepted) = first?;
         assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
@@ -616,6 +640,12 @@ mod tests {
         let run = get_run(&pool, id).await.map_err(api_context)?;
         assert_eq!(run.status, "completed", "{:?}", run.error);
         assert_eq!(run.result.unwrap().0["coverage"][0]["missing"], 0);
+        assert_eq!(run.inputs.timeframe, Some(Timeframe::Minute));
+        let run = get_run(&pool, another["id"].as_i64().unwrap())
+            .await
+            .map_err(api_context)?;
+        assert_eq!(run.status, "completed", "{:?}", run.error);
+        assert_eq!(run.inputs.timeframe, Some(Timeframe::FiveMinutes));
         Ok(())
     }
 

@@ -51,14 +51,16 @@
 </script>
 
 <section class="card">
-  <h2>Zerodha Kite CLI orders and trades</h2>
-  <button class="text-action" type="button" onclick={load} disabled={loading}>Refresh</button>
+  <header class="card-head"><h2>Zerodha Kite CLI orders and trades</h2>
+    <button class="action" type="button" onclick={load} disabled={loading}>Refresh</button>
+  </header>
   {#if error}<p role="alert">{error}</p>
   {:else if loading}<p role="status">Loading Kite CLI activity…</p>
   {:else}
     <h3>Today's orders</h3>
     {#if orders.length}
-      <div class="table-scroll">
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard scrolling for the table.) -->
+      <div class="table-frame" role="region" aria-label="Kite CLI orders" tabindex="0">
         <table>
           <thead><tr><th>Order ID</th><th>Instrument</th><th>Side</th><th>Filled / ordered</th><th>Average price</th><th>Status</th></tr></thead>
           <tbody>
@@ -71,7 +73,8 @@
     {:else}<p>No orders today.</p>{/if}
     <h3>Today's trades</h3>
     {#if trades.length}
-      <div class="table-scroll">
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard scrolling for the table.) -->
+      <div class="table-frame" role="region" aria-label="Kite CLI trades" tabindex="0">
         <table>
           <thead><tr><th>Trade ID</th><th>Order ID</th><th>Instrument</th><th>Side</th><th>Quantity</th><th>Price</th></tr></thead>
           <tbody>
@@ -84,7 +87,3 @@
     {:else}<p>No trades today.</p>{/if}
   {/if}
 </section>
-
-<style>
-  .table-scroll { overflow-x: auto; }
-</style>

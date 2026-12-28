@@ -77,6 +77,15 @@ pub const DEFINITION: Definition = Definition {
     label: "Opening range breakout",
     summary: "Buy a volume-confirmed break above the opening range at the next eligible open.",
     requires: "Point-in-time Nifty 100 EQ, five-minute bars, same-slot volume history and executable openings.",
+    metadata: Metadata {
+        instruments: &["Equity"],
+        directions: &["Long"],
+        horizons: &["Intraday"],
+        signal_timeframes: &[Timeframe::FiveMinutes],
+        run_timeframes: Some(&[Timeframe::FiveMinutes]),
+        market_caps: &[],
+        tags: &["Breakout", "Volume"],
+    },
     research: true,
     fixed_symbol: None,
     fields: &[

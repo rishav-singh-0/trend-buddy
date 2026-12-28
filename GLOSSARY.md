@@ -19,6 +19,9 @@ The workspace where a trader filters symbols by selected criteria and chooses wh
 **Strategy version**:
 A particular revision of a **strategy** that defines its rules, required inputs, and supported parameters.
 
+**Strategy tag**:
+A reusable label for the trading method or signal a **strategy version** uses, such as Momentum or Breakout.
+
 **Strategy preset**:
 A named, reusable set of parameter values for one **strategy version**.
 
@@ -47,11 +50,20 @@ A fixed set of completed candles available to a **backtest**, with its **exchang
 The dated schedule of when a venue segment is open for trading. A closed date is different from an open session with missing candles.
 _Avoid_: Financial calendar
 
+**Historical instrument master**:
+A dated, source-backed record of an instrument's eligibility for an exchange session type. The calendar defines hours; the master determines which profile applies. A saved snapshot pins the resolved windows, not a mutable reference to the master.
+
 **Special session**:
 A trading date whose exchange-published hours replace the regular hours. It may have separate continuous trading windows around a halt. A strategy may choose not to trade it even when the market is open.
 
 **Backtest timeframe**:
 The candle interval used as input by a **backtest**.
+
+**Signal timeframe**:
+The candle interval a **strategy version** uses to identify a trading signal. A strategy can use multiple intervals or no candles at all.
+
+**Supported run timeframe**:
+A candle interval the rules of a **strategy version** permit for a **strategy run**. A permitted interval is runnable only when the runner supports it too.
 
 **Chart timeframe**:
 The candle interval displayed on the chart. It can differ from the **backtest timeframe**.

@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 #[derive(Serialize)]
@@ -58,6 +58,42 @@ fields! {
     BREADTH_EXIT: "exitBreadth", "Exit at or below breadth", "fraction", 0.40, 0., 1., false, false;
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub enum Timeframe {
+    #[serde(rename = "1m")]
+    Minute,
+    #[serde(rename = "5m")]
+    FiveMinutes,
+    #[serde(rename = "1h")]
+    Hour,
+    #[serde(rename = "1d")]
+    Day,
+    #[serde(rename = "1w")]
+    Week,
+}
+impl Timeframe {
+    pub const ALL: [Self; 5] = [
+        Self::Minute,
+        Self::FiveMinutes,
+        Self::Hour,
+        Self::Day,
+        Self::Week,
+    ];
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Metadata {
+    pub instruments: &'static [&'static str],
+    pub directions: &'static [&'static str],
+    pub horizons: &'static [&'static str],
+    pub signal_timeframes: &'static [Timeframe],
+    // None means unrestricted; an empty list means no selectable candle interval.
+    pub run_timeframes: Option<&'static [Timeframe]>,
+    pub market_caps: &'static [&'static str],
+    pub tags: &'static [&'static str],
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Definition {
@@ -66,6 +102,7 @@ pub struct Definition {
     pub label: &'static str,
     pub summary: &'static str,
     pub requires: &'static str,
+    pub metadata: Metadata,
     pub fields: &'static [Field],
     pub fixed_symbol: Option<&'static str>,
     // (lower field, required gap, upper field); a zero gap allows equality.
@@ -77,11 +114,11 @@ pub struct Definition {
 pub const DEFAULT_PRESET: &str = "Defaults";
 
 macro_rules! definition {
-    ($id:expr, $label:literal, $summary:literal, $requires:literal, $research:literal, $symbol:expr,
+    ($id:expr, $label:literal, $summary:literal, $requires:literal, $research:literal, $symbol:expr, $metadata:expr,
      [$($field:ident),*], [$($rule:expr),*]) => {
         Definition {
             id: $id, version: 1, label: $label, summary: $summary, requires: $requires, research: $research,
-            fixed_symbol: $symbol, strict_constraints: &[], fields: &[$($field),*], constraints: &[$($rule),*],
+            fixed_symbol: $symbol, metadata: $metadata, strict_constraints: &[], fields: &[$($field),*], constraints: &[$($rule),*],
         }
     };
 }
@@ -94,6 +131,15 @@ pub const CATALOG: &[Definition] = &[
         "Point-in-time F&O-eligible EQ, five-minute bars, previous close, announcements and broker short eligibility.",
         true,
         None,
+        Metadata {
+            instruments: &["Equity"],
+            directions: &["Short"],
+            horizons: &["Intraday"],
+            signal_timeframes: &[Timeframe::FiveMinutes],
+            run_timeframes: Some(&[Timeframe::FiveMinutes]),
+            market_caps: &[],
+            tags: &["Gap Failure", "Breakout"]
+        },
         [
             GAP_BARS,
             GAP_MIN,
@@ -117,6 +163,15 @@ pub const CATALOG: &[Definition] = &[
         "Industry and F&O universe, 252 split-adjusted closes, futures quotes and margin.",
         true,
         None,
+        Metadata {
+            instruments: &["Futures"],
+            directions: &["Long", "Short"],
+            horizons: &[],
+            signal_timeframes: &[Timeframe::Day],
+            run_timeframes: Some(&[]),
+            market_caps: &[],
+            tags: &["Pairs", "Mean Reversion"]
+        },
         [],
         []
     ),
@@ -127,6 +182,15 @@ pub const CATALOG: &[Definition] = &[
         "Quarter-end Nifty 500 EQ, point-in-time sectors, filing vintages, shares and closing prices.",
         true,
         None,
+        Metadata {
+            instruments: &["Equity"],
+            directions: &["Long"],
+            horizons: &[],
+            signal_timeframes: &[],
+            run_timeframes: Some(&[]),
+            market_caps: &[],
+            tags: &["Fundamentals"]
+        },
         [
             QUALITY_LIMIT,
             QUALITY_SECTOR,
@@ -143,6 +207,15 @@ pub const CATALOG: &[Definition] = &[
         "Month-end Nifty 200 EQ, point-in-time sectors and total-return closes.",
         true,
         None,
+        Metadata {
+            instruments: &["Equity"],
+            directions: &["Long"],
+            horizons: &[],
+            signal_timeframes: &[Timeframe::Day],
+            run_timeframes: Some(&[]),
+            market_caps: &[],
+            tags: &["Momentum"]
+        },
         [
             MOMENTUM_LOOKBACK,
             MOMENTUM_SKIP,
@@ -163,6 +236,15 @@ pub const CATALOG: &[Definition] = &[
         "Nifty 500 EQ, comparable EPS vintages, dissemination timestamps and exchange openings.",
         true,
         None,
+        Metadata {
+            instruments: &["Equity"],
+            directions: &["Long"],
+            horizons: &["Short term"],
+            signal_timeframes: &[],
+            run_timeframes: Some(&[]),
+            market_caps: &[],
+            tags: &["Event-driven", "Fundamentals"]
+        },
         [
             SURPRISE,
             EARNINGS_HOLD,
@@ -182,6 +264,15 @@ pub const CATALOG: &[Definition] = &[
         "Periodic notice vintages, effective and implementation sessions, liquidity and exchange openings.",
         true,
         None,
+        Metadata {
+            instruments: &["Equity"],
+            directions: &["Long"],
+            horizons: &["Short term"],
+            signal_timeframes: &[],
+            run_timeframes: Some(&[]),
+            market_caps: &[],
+            tags: &["Event-driven"]
+        },
         [
             ADDITIONS_LEAD,
             EVENT_WEIGHT,
@@ -198,6 +289,15 @@ pub const CATALOG: &[Definition] = &[
         "Synchronized cash and futures quotes, contract history, costs, financing and margin.",
         true,
         None,
+        Metadata {
+            instruments: &["Equity", "Futures"],
+            directions: &["Long", "Short"],
+            horizons: &[],
+            signal_timeframes: &[],
+            run_timeframes: Some(&[]),
+            market_caps: &[],
+            tags: &["Basis Arbitrage"]
+        },
         [],
         []
     ),
@@ -210,6 +310,15 @@ pub const CATALOG: &[Definition] = &[
             "Weekly point-in-time Nifty 500 membership, adjusted closes and ETF execution inputs.",
             true,
             Some(crate::etf::ETF),
+            Metadata {
+                instruments: &["ETF"],
+                directions: &["Long"],
+                horizons: &[],
+                signal_timeframes: &[Timeframe::Day],
+                run_timeframes: Some(&[]),
+                market_caps: &[],
+                tags: &["Market Breadth"]
+            },
             [
                 BREADTH_LOOKBACK,
                 BREADTH_ENTER,

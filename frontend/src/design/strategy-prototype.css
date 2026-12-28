@@ -117,11 +117,13 @@
 #advanced-options summary { cursor: pointer; padding-block: 10px; }
 #symbol-choices { margin: 10px 0 0; padding: 0; border: 0; min-width: 0; }
 #symbol-choices legend { color: var(--muted); font-size: 12px; }
-.symbol-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(103px, 1fr)); gap: 3px; }
-#symbol-choices label { display: flex; align-items: center; min-height: 44px; margin: 0; }
-#symbol-choices input { width: 16px; height: 16px; min-height: 0; accent-color: var(--library-accent); }
+.symbol-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 120px), 1fr)); gap: 3px; }
+#symbol-choices label { min-width:0; overflow-wrap:anywhere; display: flex; align-items: center; min-height: 44px; margin: 0; }
+#symbol-choices input { flex:none; width: 16px; height: 16px; min-height: 0; accent-color: var(--library-accent); }
 #symbol-summary { overflow-wrap: anywhere; }
 #preset-dialog footer { flex-wrap: wrap; }
+#preset-dialog form { min-width:0; overflow-wrap:anywhere; }
+#preset-dialog :is(input:not([type="checkbox"]),button) { max-width:100%; }
 .visually-hidden {
   position: absolute;
   width: 1px;
@@ -159,7 +161,7 @@
 .generation-panel h3 { font-size: 14px; }
 .generation-panel .action { margin-top: 6px; }
 .version-tools { display: flex; justify-content: flex-end; margin-top: 6px; }
-.version-tools button { min-height: 36px; }
+.version-tools button { min-height:var(--control-height); }
 .run-status[data-build-state="ready"] { color: var(--library-accent); }
 .run-status:is([data-build-state="failed"], [data-build-state="blocked"]) { color: var(--alert-text); }
 #delete-preset, #confirm-delete { color: var(--alert-text); }

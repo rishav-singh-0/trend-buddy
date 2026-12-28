@@ -174,6 +174,17 @@ mod tests {
         let catalog: Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 128 * 1024).await?)?;
         let versions = catalog["strategies"].as_array().unwrap();
+        assert!(
+            versions
+                .iter()
+                .all(|item| item["metadata"]["tags"].is_array())
+        );
+        let sma = versions
+            .iter()
+            .find(|item| item["id"] == super::SMA)
+            .unwrap();
+        assert!(sma["metadata"]["runTimeframes"].is_null());
+
         assert_eq!(
             versions
                 .iter()
@@ -193,6 +204,13 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let capabilities: Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 8192).await?)?;
+        let sma = capabilities["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["strategy"] == super::SMA)
+            .unwrap();
+        assert_eq!(sma["timeframes"], json!(["1m", "5m", "1h", "1d", "1w"]));
         for id in ["opening_range_breakout", "turn_of_the_month"] {
             assert!(
                 versions
@@ -212,6 +230,30 @@ mod tests {
                     .is_some_and(|text| !text.is_empty())
             );
         }
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post("/api/backtests")
+                    .header("Host", "127.0.0.1:8080")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "strategy": "opening_range_breakout", "version": 1, "parameters": {},
+                            "timeframe": "1h", "stocks": [{"symbol": "INFY"}],
+                            "from": "2025-12-29", "to": "2025-12-31", "startingCashPaise": 100000,
+                            "costs": {"chargePaise": 0, "slippagePaise": 0}
+                        })
+                        .to_string(),
+                    ))?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let error: Value = serde_json::from_slice(&to_bytes(response.into_body(), 8192).await?)?;
+        assert_eq!(
+            error["error"],
+            "This strategy version does not support the requested timeframe"
+        );
+
         let input = json!({"strategy": "../not-a-strategy", "input": {}});
         let response = router
             .oneshot(

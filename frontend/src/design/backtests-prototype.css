@@ -5,12 +5,8 @@
 :is(#backtest-prototype,.bt-ledger) h2 {font-size:17px;letter-spacing:-.025em}
 :is(#backtest-prototype,.bt-ledger) small {color:var(--muted);font-size:12px;font-weight:500}
 .bt-sr {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
-.bt-panel,.bt-metric {background:var(--surface);border:1px solid var(--border);border-radius:12px}
+.bt-panel {background:var(--surface);border:1px solid var(--border);border-radius:var(--card-radius)}
 .bt-metrics {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:20px}
-.bt-metric {padding:15px 17px;text-align:left;color:var(--muted);display:grid;gap:6px}
-.bt-metric strong {font-size:29px;line-height:1;letter-spacing:-.045em;color:var(--ink);font-variant-numeric:tabular-nums}
-.bt-metric:nth-child(2) strong {color:var(--blue-text)}
-.bt-metric[aria-pressed="true"],.bt-metric:hover {background:var(--lavender);border-color:color-mix(in srgb,var(--accent) 42%,var(--border))}
 .bt-toolbar {min-height:69px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;padding:12px 17px}
 .bt-search {display:flex;align-items:center;gap:8px;width:min(100%,300px);padding-inline:11px;min-height:44px;background:var(--surface);border:1px solid var(--border);border-radius:8px;color:var(--muted)}
 .bt-search:focus-within {outline:2px solid var(--accent);outline-offset:2px}

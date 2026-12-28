@@ -1,9 +1,10 @@
-use std::time::Duration as Timeout;
+use std::{future::Future, time::Duration as Timeout};
+use tokio::{sync::Mutex, time::Instant};
 
 use anyhow::{Context, ensure};
 use serde_json::Value;
 
-use super::time_series::{complete_calendar, complete_observations, pin_range};
+use super::time_series::{IndexedDay, complete_calendar, complete_observations, pin_range};
 use super::*;
 use crate::{
     broker::Zerodha,
@@ -28,6 +29,7 @@ pub(crate) async fn pin_history(
         ));
     }
     let mut errors = Vec::new();
+    let mut missing_history = None;
     for provider in [
         Some(settings.historical),
         (settings.yfinance_fallback && settings.historical != History::Yfinance)
@@ -42,14 +44,44 @@ pub(crate) async fn pin_history(
         };
         match result {
             Ok(revision) => return Ok(revision),
-            Err((StatusCode::UNPROCESSABLE_ENTITY, body)) => errors.push(body.error.clone()),
+            Err((StatusCode::UNPROCESSABLE_ENTITY, Json(mut body))) => {
+                if let Some(mut coverage) = body.missing_history.take() {
+                    coverage.provider = Some(match provider {
+                        History::Assigned => "Assigned imports",
+                        History::Zerodha => "Zerodha",
+                        History::ZerodhaKiteCli => "Zerodha Kite CLI",
+                        History::Upstox => "Upstox",
+                        History::Yfinance => "yfinance",
+                    });
+                    missing_history.get_or_insert(coverage);
+                }
+                errors.push(body.error);
+            }
             Err(error) => return Err(error),
         }
     }
-    Err(invalid(format!(
+    let mut error = invalid(format!(
         "{stock} · 1m · {from} to {to}: {}",
         errors.join("; ")
-    )))
+    ));
+    error.1.missing_history = missing_history;
+    Err(error)
+}
+
+fn validate_history_session(session: &Session, now: DateTime<Utc>) -> Result<(), ApiError> {
+    if session.ends_at <= now {
+        return Ok(());
+    }
+    let close = session.ends_at + Duration::minutes(330);
+    // Changing providers cannot make an unfinished trading session complete.
+    Err(api_error(
+        StatusCode::BAD_REQUEST,
+        format!(
+            "The NSE session on {} hasn’t closed yet. Choose an earlier end date, or try again after {} IST.",
+            session.date.format("%-d %b %Y"),
+            close.format("%H:%M"),
+        ),
+    ))
 }
 
 async fn pin_download(
@@ -68,7 +100,9 @@ async fn pin_download(
         History::Assigned => unreachable!(),
     };
     // With an explicit workspace calendar, revalidate against that declaration.
-    if std::env::var_os("NSE_CALENDAR_PATH").is_none() {
+    if std::env::var_os("NSE_CALENDAR_PATH").is_none()
+        && !session_profiles::needs_instrument_profile(from, to)
+    {
         match pin_range(connection, stock, from, to, Some((source, adjustment))).await {
             Ok(revision) => return Ok(revision),
             Err((StatusCode::UNPROCESSABLE_ENTITY, _)) => {}
@@ -91,7 +125,7 @@ async fn pin_download(
     {
         return Err(invalid("upstox: Upstox access token is not configured"));
     }
-    let calendar = if let Some(path) = std::env::var_os("NSE_CALENDAR_PATH") {
+    let mut calendar = if let Some(path) = std::env::var_os("NSE_CALENDAR_PATH") {
         let mut calendar: CalendarDeclaration = std::fs::read(path)
             .ok()
             .and_then(|data| serde_json::from_slice(&data).ok())
@@ -120,13 +154,22 @@ async fn pin_download(
                  SELECT d.session_date, d.starts_at, d.ends_at, d.breaks, min(d.calendar_id) AS calendar_id
                  FROM historical_series_days d JOIN candle_series s ON s.id = d.series_id
                  JOIN instruments i ON i.id = s.instrument_id JOIN venues v ON v.id = i.venue_id
-                 WHERE v.code = 'NSE' AND i.asset_class = 'equity' AND d.session_date BETWEEN $1 AND $2
+                 WHERE v.code = 'NSE' AND i.asset_class = 'equity' AND i.symbol = $5 AND d.session_date BETWEEN $1 AND $2
+                   AND NOT (d.session_date >= $3 AND d.session_date < $4)
                  GROUP BY d.session_date, d.starts_at, d.ends_at, d.breaks
              ), consistent AS (
                  SELECT session_date FROM distinct_windows GROUP BY session_date HAVING count(*) = 1
              )
              SELECT w.* FROM distinct_windows w JOIN consistent c USING (session_date) ORDER BY session_date"
-        ).bind(from).bind(to).fetch_all(&mut *connection).await.map_err(database_error)?;
+        )
+        .bind(from)
+        .bind(to)
+        .bind(session_profiles::FIRST_EARLY_AUCTION)
+        .bind(session_profiles::END_EARLY_AUCTION)
+        .bind(stock)
+        .fetch_all(&mut *connection)
+        .await
+        .map_err(database_error)?;
         let existing = stored
             .iter()
             .map(|row| row.day.session_date)
@@ -134,15 +177,26 @@ async fn pin_download(
         let missing = from
             .iter_days()
             .take_while(|date| *date <= to)
-            .filter(|date| !existing.contains(date) && !is_verified_date(*date))
+            .filter(|date| {
+                !existing.contains(date)
+                    && (!is_verified_date(*date)
+                        || session_profiles::needs_instrument_profile(*date, *date))
+            })
             .collect::<Vec<_>>();
         if !missing.is_empty() {
-            let fetched = tokio::time::timeout(Timeout::from_secs(25), fetch_calendar(&missing))
-                .await
-                .map_err(|_| {
-                    invalid("NSE calendar verification timed out; supply a calendar for the range")
-                })?
-                .map_err(|error| invalid(format!("NSE calendar: {error}")))?;
+            let fetched = tokio::time::timeout(
+                calendar_timeout(missing.len()),
+                fetch_calendar(&missing),
+            )
+            .await
+            .map_err(|_| api_error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "The NSE trading calendar took too long to verify. No backtest was started. Retry to reuse the dates already verified, or try a shorter range.",
+            ))?
+            .map_err(|error| api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("Could not verify the NSE trading calendar for {error}. No backtest was started. Try again shortly."),
+            ))?;
             stored.extend(fetched);
             stored.sort_by_key(|row| row.day.session_date);
         }
@@ -154,8 +208,22 @@ async fn pin_download(
             days,
         }
     };
+    if session_profiles::needs_instrument_profile(from, to) {
+        let master = match std::env::var_os("NSE_INSTRUMENT_MASTER_PATH") {
+            Some(path) => session_profiles::InstrumentMaster::read(std::path::Path::new(&path))?,
+            None => {
+                session_profiles::InstrumentMaster::from_nse_reports(stock, &calendar.days).await
+            }
+        };
+        if session_profiles::resolve(stock, &mut calendar.days, Some(&master))? {
+            let label = session_profiles::provenance(&master);
+            calendar.calendar_id = declared_calendar_id(&label, &calendar.days);
+            calendar.calendar_source = Some(label);
+        }
+    }
+    let now = Utc::now();
     for session in calendar.days.iter().filter_map(RangeDay::session) {
-        completed_session(session)?;
+        validate_history_session(&session, now)?;
     }
     let rows = tokio::time::timeout(
         Timeout::from_secs(45),
@@ -163,7 +231,7 @@ async fn pin_download(
     )
     .await
     .map_err(|_| invalid(format!("{source}: historical download timed out")))?
-    .map_err(|error| invalid(format!("{source}: {error}")))?;
+    .map_err(|error| download_error(source, error))?;
     let mut by_day = BTreeMap::<_, Vec<_>>::new();
     for row in rows {
         let Some(time) = DateTime::<Utc>::from_timestamp(row.time, 0) else {
@@ -180,8 +248,11 @@ async fn pin_download(
             candles.extend(normalize_candles(&rows, &session, DEFAULT_PRICE_SCALE)?);
         }
     }
-    let sessions = complete_observations(stock, &calendar.days, candles)
-        .map_err(|(status, body)| api_error(status, format!("{source}: {}", body.error)))?;
+    let sessions =
+        complete_observations(stock, &calendar.days, candles).map_err(|(status, mut body)| {
+            body.error = format!("{source}: {}", body.error);
+            (status, body)
+        })?;
     // Persist only a fully validated provider response. A failed primary cannot
     // change the source assignment or contribute bars to a fallback revision.
     sqlx::query("INSERT INTO venues (code) VALUES ('NSE') ON CONFLICT DO NOTHING")
@@ -233,49 +304,106 @@ async fn pin_download(
     Ok(result.snapshot.revision.clone())
 }
 
-async fn fetch_calendar(
+const CALENDAR_BATCH: usize = 6;
+type CalendarCache = BTreeMap<NaiveDate, (Instant, IndexedDay)>;
+
+fn calendar_timeout(date_count: usize) -> Timeout {
+    // Budget for paced batches as well as network latency.
+    Timeout::from_secs(25 + 2 * date_count.div_ceil(CALENDAR_BATCH) as u64)
+}
+
+async fn fetch_calendar(dates: &[NaiveDate]) -> anyhow::Result<Vec<IndexedDay>> {
+    static CACHE: Mutex<CalendarCache> = Mutex::const_new(BTreeMap::new());
+    let mut cache = CACHE.lock().await;
+    cache.retain(|_, (verified, _)| verified.elapsed() < Timeout::from_secs(24 * 60 * 60));
+    let today = (Utc::now() + Duration::minutes(330)).date_naive();
+    verify_calendar(dates, today, &mut cache, fetch_calendar_day).await
+}
+
+async fn verify_calendar<F, Lookup>(
     dates: &[NaiveDate],
-) -> anyhow::Result<Vec<super::time_series::IndexedDay>> {
+    today: NaiveDate,
+    cache: &mut CalendarCache,
+    lookup: F,
+) -> anyhow::Result<Vec<IndexedDay>>
+where
+    F: Fn(NaiveDate) -> Lookup,
+    Lookup: Future<Output = anyhow::Result<IndexedDay>> + Send + 'static,
+{
     let mut days = Vec::with_capacity(dates.len());
-    let mut jobs = tokio::task::JoinSet::new();
-    for block in dates.chunks(6) {
-        for &date in block {
-            jobs.spawn(async move {
-                let windows = providers::nse_windows(date).await?;
-                let day = if windows.is_empty() {
-                    RangeDay::closed(date)
-                } else {
-                    let local = |time: DateTime<Utc>| {
-                        (time + Duration::minutes(330)).format("%H:%M").to_string()
-                    };
-                    let times = windows
-                        .into_iter()
-                        .map(|(start, end)| (local(start), local(end)))
-                        .collect::<Vec<_>>();
-                    let session = special_session(
-                        date,
-                        times
-                            .iter()
-                            .map(|(start, end)| (start.as_str(), end.as_str())),
-                    )
-                    .map_err(|(_, error)| anyhow::anyhow!("{}", error.error))?;
-                    RangeDay::open(&session)
-                };
-                anyhow::Ok(super::time_series::IndexedDay {
-                    day,
-                    calendar_id: "upstox-nse-market-timings-v2".into(),
-                })
-            });
+    let mut uncached = Vec::new();
+    for &date in dates {
+        match cache.get(&date) {
+            Some((_, day)) => days.push(day.clone()),
+            None => uncached.push(date),
         }
+    }
+    let mut batches = uncached.chunks(CALENDAR_BATCH).peekable();
+    while let Some(batch) = batches.next() {
+        let mut jobs = tokio::task::JoinSet::new();
+        for &date in batch {
+            let result = lookup(date);
+            jobs.spawn(async move { result.await.with_context(|| date.to_string()) });
+        }
+        let mut failed = None;
         while let Some(result) = jobs.join_next().await {
-            days.push(result??);
+            match result? {
+                Ok(day) => {
+                    if day.day.session_date < today {
+                        cache.insert(day.day.session_date, (Instant::now(), day.clone()));
+                    }
+                    days.push(day);
+                }
+                Err(error) => {
+                    failed.get_or_insert(error);
+                }
+            }
         }
-        // Stay below the provider's minute limit across concurrent range launches.
-        if days.len() < dates.len() {
+        if let Some(error) = failed {
+            return Err(error);
+        }
+        if batches.peek().is_some() {
             tokio::time::sleep(Timeout::from_secs(1)).await;
         }
     }
     Ok(days)
+}
+
+async fn fetch_calendar_day(date: NaiveDate) -> anyhow::Result<IndexedDay> {
+    let windows = providers::nse_windows(date).await?;
+    let day = if windows.is_empty() {
+        RangeDay::closed(date)
+    } else {
+        let local =
+            |time: DateTime<Utc>| (time + Duration::minutes(330)).format("%H:%M").to_string();
+        let times = windows
+            .into_iter()
+            .map(|(start, end)| (local(start), local(end)))
+            .collect::<Vec<_>>();
+        let session = special_session(
+            date,
+            times
+                .iter()
+                .map(|(start, end)| (start.as_str(), end.as_str())),
+        )
+        .map_err(|(_, error)| anyhow::anyhow!("{}", error.error))?;
+        RangeDay::open(&session)
+    };
+    Ok(IndexedDay {
+        day,
+        calendar_id: "upstox-nse-market-timings-v2".into(),
+    })
+}
+
+fn download_error(source: &str, error: anyhow::Error) -> ApiError {
+    let message = format!("{source}: {error}");
+    match error.downcast_ref::<crate::kite_cli::Error>() {
+        // A missing executable or login is a setup problem, not missing coverage.
+        Some(crate::kite_cli::Error::Missing | crate::kite_cli::Error::Session) => {
+            api_error(StatusCode::SERVICE_UNAVAILABLE, message)
+        }
+        _ => invalid(message),
+    }
 }
 
 async fn download(
@@ -394,4 +522,92 @@ fn fetch_row(row: Vec<Value>) -> anyhow::Result<UploadCandle> {
         close: price(close)?,
         volume: volume.as_i64().context("Missing candle volume")?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn verifies_a_year_with_pacing_and_reuses_the_results() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
+        let dates: Vec<_> = (1..=365)
+            .rev()
+            .map(|offset| today - Duration::days(offset))
+            .collect();
+        let mut cache = CalendarCache::new();
+        let start = Instant::now();
+        let days = tokio::time::timeout(
+            calendar_timeout(dates.len()),
+            verify_calendar(&dates, today, &mut cache, |date| async move {
+                Ok(IndexedDay {
+                    day: RangeDay::open(&Session::regular(date)),
+                    calendar_id: "verified fixture".into(),
+                })
+            }),
+        )
+        .await
+        .expect("a full year fits the verification budget")
+        .unwrap();
+        assert_eq!(days.len(), 365);
+        assert!(start.elapsed() > Timeout::from_secs(25));
+        let reused = verify_calendar(&dates, today, &mut cache, |_| async {
+            panic!("verified dates should not be fetched again")
+        })
+        .await
+        .unwrap();
+        assert_eq!(reused.len(), 365);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keeps_verified_dates_on_failure_without_caching_an_unverified_date() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
+        let good = today.pred_opt().unwrap();
+        let missing = good.pred_opt().unwrap();
+        let dates = [missing, good];
+        let mut cache = CalendarCache::new();
+        let result = verify_calendar(&dates, today, &mut cache, |date| async move {
+            anyhow::ensure!(date != missing, "calendar service unavailable");
+            Ok(IndexedDay {
+                day: RangeDay::open(&Session::regular(date)),
+                calendar_id: "verified fixture".into(),
+            })
+        })
+        .await;
+        assert_eq!(result.err().unwrap().to_string(), missing.to_string());
+        assert!(cache.contains_key(&good));
+        assert!(!cache.contains_key(&missing));
+    }
+
+    #[test]
+    fn history_accepts_a_session_at_close_but_not_one_second_before() {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
+        let session = Session::regular(date);
+        let close = date.and_hms_opt(10, 0, 0).unwrap().and_utc();
+
+        let (status, body) =
+            validate_history_session(&session, close - Duration::seconds(1)).unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.error.contains("29 Dec 2026"));
+        assert!(body.error.contains("15:30 IST"));
+        assert!(body.error.contains("Choose an earlier end date"));
+        assert!(validate_history_session(&session, close).is_ok());
+    }
+
+    #[test]
+    fn history_uses_the_declared_special_session_close_not_regular_hours() {
+        let date = NaiveDate::from_ymd_opt(2026, 11, 8).unwrap();
+        let session = Session {
+            date,
+            starts_at: date.and_hms_opt(12, 45, 0).unwrap().and_utc(),
+            ends_at: date.and_hms_opt(13, 45, 0).unwrap().and_utc(),
+            breaks: Vec::new(),
+        };
+
+        let regular_close = date.and_hms_opt(10, 0, 0).unwrap().and_utc();
+        let (status, body) = validate_history_session(&session, regular_close).unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.error.contains("19:15 IST"));
+        assert!(validate_history_session(&session, session.ends_at).is_ok());
+    }
 }

@@ -55,9 +55,18 @@ With all four settings absent, local Compose opens the workspace directly on the
 
 ### Zerodha Kite CLI
 
-**Zerodha Kite CLI** is a separate option in Settings for historical candles, live paper data, and broker reads. It uses the host's `kite` executable and its saved session, not the existing Zerodha OAuth connection. After selecting it as the execution broker, **Portfolio** shows its holdings and **Deploy → Live → Orders** shows today's orders and trades. Real-money submissions remain disabled.
+**Zerodha Kite CLI** is a separate option in Settings for historical candles, live paper data, and broker reads. It uses the CLI session in the environment running the backend, not the existing Zerodha OAuth connection. After selecting it as the execution broker, **Portfolio** shows its holdings and **Deploy → Live → Orders** shows today's orders and trades. Real-money submissions remain disabled.
 
-Run the app as the same OS user who ran `kite auth login`, with Kite CLI 0.3.0 or later on the backend's `PATH`. The default app container does not use the host's CLI or session. To run against your local Compose database, stop the Compose app before publishing the database port to loopback. Only one backend should run its workers against this database:
+The Docker image includes a Linux copy of `kite`. Your macOS installation and login are separate. After rebuilding and starting the Compose app, sign in from a terminal:
+
+```sh
+docker compose up -d --build app
+docker compose exec app kite auth login
+```
+
+The local Compose app keeps the session in the `kite_config` volume. Run the same login command again when the session expires. With standalone Docker or the production Compose file, mount a private persistent volume at `/var/lib/trend-buddy/kite` if you want the CLI session to survive container recreation.
+
+If you prefer to use your macOS CLI session, run the backend natively as the same OS user who ran `kite auth login`, with Kite CLI 0.3.0 or later on the backend's `PATH`. To run against your local Compose database, stop the Compose app before publishing the database port to loopback. Only one backend should run its workers against this database:
 
 ```sh
 docker compose stop app
@@ -79,7 +88,28 @@ app="$PWD/backend/target/debug/trend-buddy"
 
 Open [the host app](http://127.0.0.1:8080/). Kite live paper runs stream full NSE equity quotes over WebSocket during regular trading hours and use completed one-minute candles from Kite history. Runs keep their original feed when you change Settings. If the CLI session expires, renew it with `kite auth login`.
 
+For backtests, select **Zerodha Kite CLI** under **Historical data provider (backtests)** and save. The live feed and execution broker selections do not change backtest history. A missing CLI or expired session stops the run with a setup error; it does not switch to Yahoo. Turn off **Allow yfinance fallback for unavailable candle data** if you want runs to use only the selected provider.
+
 For development without real market data, launch the [isolated mock market stack](tools/mock-market-data/README.md).
+
+### Historical NSE session eligibility
+
+For provider-backed NSE equity backtests covering 3 August–6 December 2026, Trend Buddy looks for traded stock derivatives in the official NSE report for each session date. This establishes auction eligibility without using a ticker list in the calendar. An absent symbol or unavailable report does not prove ineligibility.
+
+Set `NSE_INSTRUMENT_MASTER_PATH` to use a source-backed JSON instrument master instead, including cases where historical records establish non-eligibility. Use historical NSE security/contract records or dated exchange notices, not a current symbol list. Don't stretch a daily record across dates it doesn't establish.
+
+The document format is `{"source":"NSE master reference","instruments":[{"symbol":"EXAMPLE","from":"2026-12-04","to":"2026-12-04","closingAuction":true}]}` (illustrative only; replace with verified entries). The bounds are inclusive. Overlap or missing eligibility blocks the affected run instead of inferring trading hours from missing candles. Saved runs keep their original snapshots.
+
+For Compose, mount the file read-only and set the environment variable to its container path:
+
+```yaml
+services:
+  app:
+    environment:
+      NSE_INSTRUMENT_MASTER_PATH: /app/nse-instruments.json
+    volumes:
+      - ./nse-instruments.json:/app/nse-instruments.json:ro
+```
 
 ### Upload a candle snapshot
 

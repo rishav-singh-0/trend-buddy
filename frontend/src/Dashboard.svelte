@@ -97,8 +97,10 @@
   })
 </script>
 
+<h1>Dashboard</h1>
 <Holdings totals {onSignedOut} {providers} />
 <div class="grid">
+  <PaperOrderbook {runs} dashboard loading={pending} />
   <section class="card" style:--span={5} aria-labelledby="deployed-strategies">
     <div class="card-head"><div><h2 id="deployed-strategies">Deployed strategies</h2><p>Simulated execution · P&amp;L before fees</p></div>
       {#if runs}<span class="pill green">{active.filter(run => run.status === 'running').length} running</span>{/if}
@@ -131,7 +133,6 @@
       {#if failed}<button class="text-action" type="button" onclick={load}>Retry</button>{/if}
     </div>
   </section>
-  <PaperOrderbook {runs} dashboard loading={pending} />
 </div>
 <section class="card">
   <div class="card-head"><h2>Recent backtests</h2><a class="text-action" href="/backtests">All backtests</a></div>

@@ -129,7 +129,6 @@
             </div>
           </div>
         </div>
-        <label>Tag <select disabled><option>Tags unavailable</option></select></label>
       {/if}
       <button class="action" type="button" onclick={() => { saveFilters('all', ''); strategySearch = '' }}>Clear filters</button>
     </form>

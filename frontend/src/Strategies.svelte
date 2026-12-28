@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte'
-  import { validateParameters, type Catalog, type Definition, type Field, type Parameters, type Preset } from './strategy-settings'
+  import { timeframes, validateParameters, type Catalog, type Definition, type Field, type Metadata, type Parameters, type Preset } from './strategy-settings'
   import type { Capabilities } from './backtests'
   import type { SnapshotCatalogEntry } from './market-data'
 
@@ -51,8 +51,51 @@
     for (const card of groups.values()) card.versions.sort((a, b) => b.version - a.version)
     return [...groups.values()]
   })
-  let shown = $derived(cards.filter(card => (scope === 'all' || favorites.includes(card.id)) &&
-    `${card.label} ${card.id}`.toLowerCase().includes(search.trim().toLowerCase())))
+  const facets = [
+    { key: 'instruments', label: 'Instrument' },
+    { key: 'directions', label: 'Direction' },
+    { key: 'horizons', label: 'Holding period' },
+    { key: 'runTimeframes', label: 'Run timeframe' },
+    { key: 'marketCaps', label: 'Market cap' },
+    { key: 'tags', label: 'Tag' },
+  ] as const
+  type Facet = typeof facets[number]['key']
+  let filters = $state<Partial<Record<Facet, string[]>>>({})
+  function facetValues(metadata: Metadata | undefined, key: Facet): readonly string[] {
+    if (key === 'runTimeframes' && metadata?.runTimeframes === null) return timeframes
+    return metadata?.[key] ?? []
+  }
+  const availableFacets = $derived(facets.map(facet => ({
+    ...facet,
+    options: [...new Set(catalog?.strategies.flatMap(item => facetValues(item.metadata, facet.key)))],
+  })))
+  const shown = $derived(cards
+    .filter(card => scope === 'all' || favorites.includes(card.id))
+    .map(card => ({
+      ...card,
+      versions: card.versions.filter(item =>
+        `${item.label} ${item.id} ${item.summary} ${item.metadata?.tags.join(' ') ?? ''}`.toLowerCase().includes(search.trim().toLowerCase())
+        && facets.every(({ key }) => {
+          const selected = filters[key] ?? []
+          const values = facetValues(item.metadata, key)
+          return !selected.length || selected.some(value => values.includes(value))
+        })),
+    })).filter(card => card.versions.length))
+
+  function setFilter(key: Facet, value: string, checked: boolean) {
+    const selected = filters[key] ?? []
+    filters[key] = checked ? [...selected, value] : selected.filter(option => option !== value)
+  }
+
+  function badges(metadata: Metadata | undefined) {
+    if (!metadata) return []
+    const run = metadata.runTimeframes === null ? ['Any timeframe'] : metadata.runTimeframes
+    const signal = metadata.signalTimeframes
+      .filter(interval => !run.includes(interval))
+      .map(interval => `Signal: ${interval}`)
+    return [...new Set([...metadata.instruments, ...metadata.directions, ...metadata.horizons,
+      ...run, ...signal, ...metadata.marketCaps, ...metadata.tags])]
+  }
   let definition = $derived(active?.versions.find(item => item.version === selectedVersion))
   let runnable = $derived(definition && capabilities?.versions.some(item =>
     item.strategy === definition?.id && item.version === definition.version))
@@ -235,6 +278,23 @@
     </div>
     <input type="search" aria-label="Search strategies" placeholder="Search strategies…" bind:value={search} />
   </div>
+  {#if catalog?.strategies.some(item => item.metadata)}
+    <div class="strategy-facets" role="group" aria-label="Strategy metadata filters">
+      {#each availableFacets as { key, label, options } (key)}
+        <details class="strategy-filter">
+          <summary>{label}: {filters[key]?.join(', ') || 'Any'}</summary>
+          <fieldset aria-label={label}>
+            <button class="action" type="button" aria-pressed={!filters[key]?.length}
+              onclick={() => { filters[key] = [] }}>Any</button>
+            {#each options as option (option)}
+              <label><input type="checkbox" checked={filters[key]?.includes(option) ?? false}
+                onchange={event => setFilter(key, option, event.currentTarget.checked)} /> {option}</label>
+            {/each}
+          </fieldset>
+        </details>
+      {/each}
+    </div>
+  {/if}
   <p class="visually-hidden" role="status">{announcement}</p>
   {#if loading}<p class="library-empty" role="status">Loading strategies…</p>{/if}
   {#if failed.length}<div class="library-empty"><p role="alert">Unavailable: {failed.join(', ')}.</p><button class="action" type="button" onclick={load}>Retry</button></div>{/if}
@@ -247,12 +307,17 @@
       {#each shown as card (card.id)}
         <article class="preset-card">
           <header>
-            <h3><button class="open-preset" type="button" aria-haspopup="dialog" onclick={() => configure(card)}>{card.label}</button></h3>
+            <h3><button class="open-preset" type="button" aria-haspopup="dialog" onclick={() => configure(card)}>{card.versions[0].label}</button></h3>
             <button class="favorite" type="button" aria-label={`Favorite ${card.label}`} aria-pressed={favorites.includes(card.id)} onclick={() => toggleFavorite(card)}>
               <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 3 6 7 1-5 5 1 7-6-3-6 3 1-7-5-5 7-1z" /></svg>
             </button>
           </header>
           <p class="strategy-market">{card.versions[0].summary}</p>
+          {#if card.versions[0].metadata}
+            <ul class="strategy-badges" aria-label="Strategy metadata">
+              {#each badges(card.versions[0].metadata) as badge (badge)}<li>{badge}</li>{/each}
+            </ul>
+          {/if}
           <p class="run-status">{capabilities?.versions.some(item => item.strategy === card.id && card.versions.some(version => version.version === item.version))
             ? 'Ready to backtest' : card.versions[0].research ? 'Research evaluator' : card.id === recordedEntry ? 'Synthetic quote playback' : 'Configuration only'}</p>
         </article>
@@ -388,3 +453,14 @@
       disabled={saving} value={parameters[field.key]} oninput={event => setField(field, event.currentTarget)} />
   </label>
 {/snippet}
+
+<style>
+  .strategy-facets { display: flex; flex-wrap: wrap; align-items: start; gap: .5rem; margin: .75rem 0; }
+  .strategy-filter { border: 1px solid var(--border, #888); border-radius: var(--control-radius); font-size: 13px; }
+  .strategy-filter summary { cursor: pointer; padding: .45rem .65rem; }
+  .strategy-filter fieldset { border: 0; margin: 0; padding: 0 .65rem .65rem; display: grid; gap: .35rem; }
+  .strategy-filter input[type="checkbox"] { width: 1rem; min-height: 0; padding: 0; }
+  .strategy-filter label { display:flex; align-items:center; gap:8px; min-height:var(--control-height); }
+  .strategy-badges { display: flex; flex-wrap: wrap; gap: .25rem; list-style: none; margin: .4rem 0; padding: 0; }
+  .strategy-badges li { border: 1px solid var(--border, #888); border-radius: var(--control-radius); padding: 3px 6px; font-size: 12px; }
+</style>

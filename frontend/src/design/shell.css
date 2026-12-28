@@ -5,7 +5,7 @@ trend-shell {display:block}
 .rail-head {justify-content:space-between}
 .brand {font-size:16px;font-weight:750;letter-spacing:-.035em;white-space:nowrap}
 .brand-mark {display:grid;place-items:center;flex:none;width:34px;height:34px;border-radius:10px;background:#d9c9f2;color:#33234c;font-size:12px;letter-spacing:0}
-.rail .icon-button {width:32px;height:34px;color:#e1d8ef}
+.rail .icon-button {width:var(--control-height);height:var(--control-height);color:#e1d8ef}
 .rail .icon-button:hover {background:#44375f}
 .rail nav {display:grid;gap:5px}
 .nav-link {display:flex;gap:9px;align-items:center;min-height:43px;border:0;border-radius:7px;background:transparent;color:#d6cfe7;padding:0 9px;text-align:left;font-size:13px;font-weight:600;white-space:nowrap}
@@ -34,10 +34,10 @@ trend-shell {display:block}
 .rail-bottom .icon-button {flex:none}
 .rail-collapsed .rail-bottom {justify-content:center}
 .top-tools {position:relative}
-.top-dropdown {position:absolute;z-index:6;right:0;top:calc(100% + 8px);width:min(322px,calc(100vw - 28px));background:#fff;border:1px solid var(--border);border-radius:11px;box-shadow:0 10px 30px #28204320;padding:13px;color:var(--ink)}
+.top-dropdown {position:absolute;z-index:6;right:0;top:calc(100% + 8px);max-height:calc(100dvh - 80px);overflow:auto;overscroll-behavior:contain;width:min(360px,calc(100vw - 28px));background:#fff;border:1px solid var(--border);border-radius:11px;box-shadow:0 10px 30px #28204320;padding:13px;color:var(--ink)}
 .top-dropdown header,.top-dropdown footer {display:flex;align-items:center;justify-content:space-between;gap:7px}
-.top-dropdown h2 {font-size:15px;letter-spacing:-.014em}
-.top-dropdown p {font-size:12px;color:var(--muted);line-height:1.5}
+.top-dropdown h2 {font-size:17px;letter-spacing:-.014em}
+.top-dropdown p {font-size:13px;color:var(--muted);line-height:1.5}
 .top-dropdown .notice-item {margin-top:8px}
 .top-dropdown footer {justify-content:flex-end}
 
@@ -55,7 +55,7 @@ trend-shell {display:block}
 @media(max-width:720px) {
   .app,.rail-collapsed .app {display:block}
   .rail {position:static;height:auto;padding:10px 12px 5px;gap:5px}
-  .rail nav {display:flex;overflow:auto;gap:2px}
+  .rail nav {display:flex;flex-wrap:wrap;gap:2px}
   .nav-link {padding:0 8px;gap:5px;font-size:11px}
   .nav-link .icon {width:13px;height:13px}
   .rail-collapsed .rail nav,.rail-footer {display:none}
@@ -64,7 +64,7 @@ trend-shell {display:block}
   .topbar {justify-content:flex-end;min-height:47px}
   .crumb {display:none}
   .top-right {width:100%;justify-content:space-between}
-  .icon-button {width:34px;height:36px}
+  .top-dropdown {position:fixed;inset:12px 12px auto auto;width:min(360px,calc(100vw - 24px));max-height:calc(100dvh - 24px)}
   .rail-collapsed .rail-bottom {justify-content:flex-end}
 }
 @media(max-width:375px) {.sample {display:none}}

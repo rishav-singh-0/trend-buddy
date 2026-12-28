@@ -1,7 +1,7 @@
 //! Compiled strategies for the synthetic paper feed, not real-market signals.
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
-use trend_buddy_strategy_core::settings::{Definition, Field};
+use trend_buddy_strategy_core::settings::{Definition, Field, Metadata};
 
 const CEILING: Field = Field {
     key: "entryCeilingPaise",
@@ -20,6 +20,15 @@ const V1: Definition = Definition {
     label: "Infosys recorded entry",
     summary: "Exercise paper deployment against a synthetic quote recording.",
     requires: "Synthetic INFY quote playback.",
+    metadata: Metadata {
+        instruments: &["Equity"],
+        directions: &["Long"],
+        horizons: &[],
+        signal_timeframes: &[],
+        run_timeframes: Some(&[]),
+        market_caps: &[],
+        tags: &[],
+    },
     fields: &[CEILING],
     fixed_symbol: Some("INFY"),
     constraints: &[],

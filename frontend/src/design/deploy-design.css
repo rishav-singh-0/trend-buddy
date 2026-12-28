@@ -26,11 +26,6 @@
 .deploy-tabs button {border:0;border-radius:0;border-bottom:3px solid transparent;background:none;color:var(--muted);padding:10px 1px;min-height:44px;font-weight:700}
 .deploy-tabs button[aria-selected="true"] {color:var(--accent);border-bottom-color:var(--accent)}
 .run-summary {display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin-bottom:20px}
-.metric {text-align:left;padding:12px 14px;min-width:0;background:var(--surface);color:var(--muted);border:1px solid var(--border);border-radius:9px}
-.metric strong {display:block;color:var(--ink);font-size:26px;line-height:1.2;margin-top:4px;font-variant-numeric:tabular-nums}
-.metric[aria-pressed="true"] {border-color:var(--accent);background:var(--lavender)}
-.metric:hover {border-color:var(--accent);background:var(--canvas)}
-.metric[aria-pressed="true"]:hover {background:var(--lavender)}
 .table-frame {overflow-x:auto;background:var(--surface);border:1px solid var(--border);border-radius:11px}
 .deploy-preview table {width:100%;min-width:710px;border-collapse:collapse;text-align:left;font-variant-numeric:tabular-nums}
 .deploy-preview td,.deploy-preview th {padding:13px 14px;border-bottom:1px solid var(--border);vertical-align:middle}

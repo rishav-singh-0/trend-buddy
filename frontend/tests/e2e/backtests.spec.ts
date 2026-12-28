@@ -95,7 +95,9 @@ for (const symbols of [['TITAN'], ['TITAN', 'INFY']]) {
 test('backtests: missing history identifies the symbol without dropping it', async ({ page }) => {
   await configure(page, ['TITAN', 'TCS'], 'individual')
   await fillSetup(page, dates['two sessions'])
-  await expect(page.getByText(/TCS.*missing candle range.*2025-12-31/)).toBeVisible()
+  await expect(page.getByText(/missing.*one-minute candles.*for TCS/)).toBeVisible()
+  await page.getByText('Show missing candles (IST)', { exact: true }).click()
+  await expect(page.getByText(/31 Dec 2025, 09:15/)).toBeVisible()
   await expect(page.getByRole('heading', { name: 'Backtest setup' })).toBeVisible()
 })
 

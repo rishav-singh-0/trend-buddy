@@ -35,10 +35,7 @@ pub fn summarize(
     model: ReportModel,
 ) -> anyhow::Result<Simulation> {
     let starting_cash = u128::from(starting_cash);
-    let cutoff = frames
-        .last()
-        .ok_or_else(|| anyhow::anyhow!("No simulated candle closes"))?
-        .time;
+    anyhow::ensure!(!frames.is_empty(), "No simulated candle closes");
     let mut benchmark_cash = starting_cash;
     let mut benchmark = BTreeMap::<String, BenchmarkPosition>::new();
     let mut entries = BTreeMap::new();
@@ -86,7 +83,15 @@ pub fn summarize(
                         benchmark_cash -= position.shares * u128::from(ask) + fee;
                     }
                 }
-            } else {
+            } else if stocks[index]
+                .windows
+                .get(
+                    stocks[index]
+                        .windows
+                        .partition_point(|window| window.end < time),
+                )
+                .is_some_and(|window| window.start < time)
+            {
                 let missing = time - 60;
                 let gaps = &mut coverage[index].1;
                 if let Some((_, last, count)) =
@@ -138,11 +143,14 @@ pub fn summarize(
             events.push(json!({"time":event_time,"kind":decision["type"],"decision":decision}));
         }
 
-        if time == cutoff {
-            for position in benchmark
-                .values_mut()
-                .filter(|position| position.shares > 0)
-            {
+        for stock in stocks.iter().filter(|stock| {
+            stock
+                .windows
+                .last()
+                .is_some_and(|window| window.end == time)
+        }) {
+            let position = benchmark.entry(stock.symbol.clone()).or_default();
+            if position.shares > 0 {
                 let (bid, _) = costs.bid_ask(position.mark)?;
                 benchmark_cash +=
                     position.shares * u128::from(bid) - u128::from(costs.charge_paise);
@@ -157,27 +165,25 @@ pub fn summarize(
                 .sum::<u128>();
         strategy.mark(final_strategy);
         baseline.mark(final_benchmark);
-        if stocks[0]
-            .windows
-            .binary_search_by_key(&time, |session| session.end)
-            .is_ok()
-        {
+        if stocks.iter().any(|stock| {
+            stock
+                .windows
+                .binary_search_by_key(&time, |session| session.end)
+                .is_ok()
+        }) {
             curve.push(json!({"time":time,"strategyPaise":final_strategy,"benchmarkPaise":fixed_cost.then_some(final_benchmark)}));
         }
     }
 
-    let expected: i64 = stocks[0]
-        .windows
-        .iter()
-        .map(|window| (window.end - window.start) / 60)
-        .sum();
-    let coverage: Vec<_> = stocks.iter().zip(coverage).map(|(stock, (observed, gaps))| json!({
+    let coverage: Vec<_> = stocks.iter().zip(coverage).map(|(stock, (observed, gaps))| {
+        let expected: i64 = stock.windows.iter().map(|window| (window.end - window.start) / 60).sum();
+        json!({
         "symbol": stock.symbol,
         "expected": expected, "observed": observed, "missing": expected - observed as i64,
         "gaps": gaps.into_iter().map(|(first,last,count)| json!({"first":first,"last":last,"count":count})).collect::<Vec<_>>(),
         "calendar": stock.calendar, "source": stock.source, "adjustment": stock.adjustment,
         "sessionWindows": stock.windows,
-    })).collect();
+    })}).collect();
 
     let metrics = |value: u128, equity: Equity| {
         json!({

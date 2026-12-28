@@ -118,7 +118,7 @@
         <div>
           <p class="stats-context">Backtest #{run.id} · Version {run.inputs.version} {@render status(run)}</p>
           <h1>{name(run)}</h1>
-          <p class="stats-subtitle">{symbols(run)} · {#if tradeView && run.inputs.stocks.length > 1}Shared account · {/if}{#if interval}{interval} candles · {/if}{run.inputs.from} to {run.inputs.to}</p>
+          <p class="stats-subtitle">{symbols(run)} · {#if tradeView && run.inputs.stocks.length > 1}Shared account · {/if}{#if run.inputs.timeframe}{run.inputs.timeframe} strategy timeframe · {/if}{#if interval && interval !== run.inputs.timeframe}{interval} source candles · {/if}{run.inputs.from} to {run.inputs.to}</p>
         </div>
         {#if run.result && !executionView && !tradeView}<button class="action" id="stats-print" type="button" onclick={() => window.print()}>Print report</button>{/if}
       </header>
@@ -128,18 +128,18 @@
         <nav class="stats-views" aria-label="Backtest views">
           <a href={runUrl(run.id)} aria-current={tradeView || executionView ? undefined : 'page'}>Portfolio stats</a>
           <a href={runUrl(run.id) + '&view=trades'} aria-current={tradeView ? 'page' : undefined}>Trade explorer</a>
+          <a href={runUrl(run.id) + '&view=execution'} aria-current={executionView ? 'page' : undefined}>Execution trace, coverage, and run inputs</a>
         </nav>
       {/if}
       {#if run.result && !executionView && !tradeView}
         <BacktestReport {run} result={run.result} />
       {:else if run.result && tradeView}
         <TradeExplorer {run} result={run.result} {onSignedOut} />
-        <a class="text-action" href={runUrl(run.id) + '&view=execution'}>Execution trace, coverage, and run inputs</a>
       {:else}
         {#if run.result}
           {@const result = run.result}
           <section class="card stats-card" id="execution"><h2>Decisions and execution</h2>
-            <label><input type="checkbox" bind:checked={fills} disabled={pending} onchange={() => loadEvents()} /> Fills only</label>
+            <label class="choice-row"><input type="checkbox" bind:checked={fills} disabled={pending} onchange={() => loadEvents()} /> Fills only</label>
             {#if eventError}<p role="alert">{eventError}</p><button class="action" type="button" onclick={() => loadEvents()}>Retry</button>{/if}
             {#each rows as row (row.seq)}
               <details><summary>{dateTime(row.event.time)} IST · {row.event.decision.symbol} · {row.event.decision.type}</summary>
@@ -211,7 +211,7 @@
     <div class="bt-ledger">
       <div class="bt-metrics" role="group" aria-label="Filter by run status">
         {#each filters as group, i (group.label)}
-          <button class="bt-metric" type="button" aria-pressed={filter === i}
+          <button class="status-metric" type="button" aria-pressed={filter === i}
             disabled={!runs} onclick={() => { filter = i }}>
             <span>{group.label}</span><strong>{counts[i] ?? '—'}</strong>
           </button>

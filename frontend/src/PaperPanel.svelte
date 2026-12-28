@@ -694,7 +694,7 @@
         <span class="muted">{libraryDraft ? draftSymbols.join(', ') : 'INFY'} · NSE</span>
       </div>
       <section class="start-group">
-        <label>Execution destination
+        <label class="destination-field">Execution destination
           <select bind:value={destination} onchange={() => { if (destination !== 'paper') void loadBrokerStatus() }}>
             <option value="paper">Paper account</option>
             {#if executionBroker === 'zerodha'}<option value="zerodha">Zerodha · Real money</option>{/if}
@@ -931,7 +931,10 @@
         {@render issues(run)}
         <dl class="deploy-facts">
           {@render metric('Allocation', cash(run.allocationPaise))}
+          {@render metric('Valuation as of', time(run.valuationTime))}
+          {@render metric('Feed', feedLabels[run.feedStatus])}
           {@render metric('Position', `${run.positionShares} ${run.instrument} shares`)}
+          {@render metric('Marked position value', run.valuationPricePaise === null ? 'Unavailable' : cash(run.valuationPricePaise * run.positionShares))}
           {@render metric('Open orders', pending.length)}
           {@render metric('Blocked cash', cash(run.blockedPaise))}
         </dl>
@@ -998,7 +1001,7 @@
       {/if}
       <details class="card run-diagnostics" bind:open={diagnosticsOpen}>
         <summary>Recorded activity, fills and settings</summary>
-        <p>{run.feedRevision} · {feedLabels[run.feedStatus]} · Last usable tick: {time(run.valuationTime)}</p>
+        <p>{run.feedRevision}</p>
         <div class="run-columns">
           <div>
             <section class="panel">
@@ -1107,6 +1110,8 @@
         {@render metric('Cash', cash(overview.account.cashPaise))}
         {@render metric('Blocked cash', cash(overview.account.blockedPaise))}
         {@render metric('Available cash', cash(overview.account.availablePaise))}
+        {@render metric('Recorded feed', playbackLabels[overview.playback.status])}
+        {@render metric('Last recorded quote', time(overview.playback.latestQuoteTime))}
       </dl>
       <details class="feed-controls">
         <summary>Replay testing and feed controls</summary>
@@ -1124,7 +1129,7 @@
     </section>
     <div class="run-summary" aria-label="Paper run counts">
       {#each runFilters as filter (filter)}
-        <button class="metric" type="button" aria-pressed={appliedFilter === filter} onclick={() => { runFilter = filter }}>
+        <button class="status-metric" type="button" aria-pressed={appliedFilter === filter} onclick={() => { runFilter = filter }}>
           <span>{filter}</span><strong>{runs.filter(run => matches(run, filter)).length}</strong>
         </button>
       {/each}
@@ -1192,13 +1197,13 @@
   .fill-rules, .review-actions, .close-notice { border-top: 1px solid var(--grid); }
   .close-type { border-bottom: 1px solid var(--grid); }
   .start-allocation, .close-group + .close-group + .close-group { border-inline-start: 1px solid var(--grid); }
-  .close-group h2 { margin-bottom: 4px; font-size: 15px; }
+  .close-group h2 { margin-bottom: 4px; font-size: 17px; }
   .value-list, .fields { display: grid; gap: 4px; }
   .value-list div { display: grid; grid-template-columns: minmax(108px, .8fr) minmax(0, 1.2fr); gap: 8px; align-items: baseline; }
   .value-list dd { font-size: 14px; overflow-wrap: anywhere; }
   .fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr)); align-items: end; gap: 8px; }
   .fields + .value-list { margin-top: 8px; }
-  .fields label { display: grid; gap: 4px; font-size: 13px; color: var(--quiet); }
+  .destination-field, .fields label { display: grid; gap: 4px; font-size: 13px; color: var(--quiet); }
   .fields input, .fields select {
     min-width: 0;
     min-height: 42px;

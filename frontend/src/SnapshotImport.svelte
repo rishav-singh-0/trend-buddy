@@ -112,8 +112,8 @@
   onDestroy(() => request?.abort())
 </script>
 
-<section class="panel" aria-labelledby="snapshot-import-title">
-  <header class="panel-heading">
+<section class="card snapshot-import" aria-labelledby="snapshot-import-title">
+  <header class="card-head">
     <h2 id="snapshot-import-title">Import candles</h2>
     <span class="muted">NSE · 1 minute</span>
   </header>
@@ -125,12 +125,12 @@
         <input id="snapshot-file" type="file" accept=".json,application/json"
           bind:files onchange={clearFeedback} disabled={submitting}
           aria-describedby="snapshot-import-help" required />
-        <button type="submit" disabled={submitting}>
+        <button class="action primary" type="submit" disabled={submitting}>
           {submitting ? 'Validating…' : 'Import and open'}
         </button>
       </div>
       {#if allowHistoryAssignment}
-        <label><input type="checkbox" bind:checked={assignHistory} disabled={submitting} /> Use this series as the backtest source for this symbol (replaces any current assignment)</label>
+        <label class="choice-row"><input type="checkbox" bind:checked={assignHistory} disabled={submitting} /> Use this series as the backtest source for this symbol (replaces any current assignment)</label>
       {/if}
     </form>
     {#if error}<p role="alert" class="warning">{error}</p>{/if}
@@ -149,11 +149,11 @@
 </section>
 
 <style>
-  .import-body { display: grid; gap: 12px; padding: 12px 16px; }
-  form { display: grid; gap: 4px; }
+  .import-body { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; overflow-wrap:anywhere; }
+  form { display:grid; grid-template-columns:minmax(0,1fr); gap:8px; }
   label { font-weight: 650; }
   .upload-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
-  input { font: inherit; max-width: 100%; min-height: 42px; }
+  input[type="file"] { flex:1 1 14rem; min-width:0; width:100%; max-width:100%; min-height:var(--control-height); font:inherit; }
   input::file-selector-button { margin: 4px 6px 4px 0; padding: 6px; font: inherit; }
   button:disabled { opacity: .6; cursor: wait; }
   pre { overflow: auto; padding: 12px; background: var(--shelf); border-radius: 8px; }

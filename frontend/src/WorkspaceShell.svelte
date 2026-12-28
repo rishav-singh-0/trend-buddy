@@ -19,6 +19,7 @@
     { name: 'Strategies', href: '/strategies', icon: 'strategies' },
     { name: 'Backtests', href: '/backtests', icon: 'backtests' },
     { name: 'Deploy', href: '/deploy', icon: 'paper' },
+    { name: 'Market Data', href: '/market-data', icon: 'market-data' },
   ]
   const themeKey = 'trend-buddy-theme'
   const sidebarKey = 'trend-buddy-content:sidebar'
@@ -194,9 +195,12 @@
   }
   function dismiss(event: KeyboardEvent) {
     if (event.key !== 'Escape' || !menu) return
+    closeMenu()
+  }
+  function closeMenu() {
     const trigger = menu === 'settings' ? settings : notifications
-    trigger?.focus()
     menu = undefined
+    trigger?.focus()
   }
 </script>
 
@@ -269,7 +273,9 @@
                 </footer>
               </section>
               <section class="top-dropdown" id="settings-dropdown" aria-labelledby="settings-title" hidden={menu !== 'settings'}>
-                <header><h2 id="settings-title">Settings</h2></header>
+                <header><h2 id="settings-title">Settings</h2><button class="icon-button" type="button" aria-label="Close Settings" onclick={closeMenu}>×</button></header>
+                <div class="settings-group">
+                  <h3>Appearance</h3>
                 <label class="theme-switch">
                   <span>Dark mode</span>
                   <input type="checkbox" role="switch" checked={dark} onchange={event => { theme = event.currentTarget.checked ? 'dark' : 'light'; save(themeKey, theme) }} />
@@ -278,7 +284,9 @@
                 {#if theme !== 'system'}
                   <button class="text-action" type="button" onclick={() => { theme = 'system'; save(themeKey, theme) }}>Use system appearance</button>
                 {/if}
-                <form class="notice-item provider-settings" onsubmit={saveProviders}>
+                </div>
+                <form class="settings-group provider-settings" onsubmit={saveProviders}>
+                  <h3>Data providers and execution</h3>
                   {#if providers}
                     <label>Live data provider
                       <select bind:value={providers.live} disabled={providerBusy}>
@@ -289,7 +297,7 @@
                       </select>
                     </label>
                     {#if providers.live === 'upstox'}<p>Upstox uses the access token configured on the server.</p>{/if}
-                    <label>Historical data provider
+                    <label>Historical data provider (backtests)
                       <select bind:value={providers.historical} disabled={providerBusy}>
                         <option value="assigned">Assigned imports</option>
                         <option value="zerodha">Zerodha</option>
@@ -306,16 +314,17 @@
                       </select>
                     </label>
                     {#if [providers.live, providers.historical, providers.broker].includes('zerodhaKiteCli')}
-                      <p>Kite CLI uses the session from <code>kite auth login</code> on the backend host.</p>
+                      <p>Sign in where Trend Buddy runs: <code>docker compose exec app kite auth login</code> for Docker, or <code>kite auth login</code> for a native backend.</p>
                     {/if}
-                    <label><input type="checkbox" bind:checked={providers.yfinanceFallback} disabled={providerBusy}> Try yfinance if the primary source is incomplete</label>
+                    <label class="choice-row"><input type="checkbox" bind:checked={providers.yfinanceFallback} disabled={providerBusy}> Allow yfinance fallback for unavailable candle data</label>
                     <button class="action" type="submit" disabled={providerBusy}>Save providers</button>
                   {:else if providerNotice}
                     <button class="text-action" type="button" onclick={() => loadProviders()}>Retry provider settings</button>
                   {/if}
                   {#if providerNotice}<p role="status">{providerNotice}</p>{/if}
                 </form>
-                <div class="notice-item">
+                <div class="settings-group">
+                  <h3>Broker connection</h3>
                   {#if broker === 'connected' || broker === 'disconnected'}
                     <button class="action" type="button" disabled={brokerBusy} onclick={changeBroker}>{broker === 'connected' ? 'Disconnect Zerodha' : 'Connect Zerodha'}</button>
                   {:else if broker === 'unconfigured'}
@@ -339,7 +348,9 @@
 </div>
 
 <style>
-  .provider-settings, .provider-settings label:has(select) { display: grid; gap: 6px; }
+  .settings-group { display:grid; gap:8px; border-top:1px solid var(--border); padding-block:12px; }
+  .settings-group h3, .provider-settings label { font-size:13px; font-weight:650; }
+  .provider-settings label:has(select) { display:grid; gap:4px; min-width:0; }
   .provider-settings button { justify-self: start; }
   .workspace-body { min-width: 0; }
   .workspace-content { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; align-content: start; }

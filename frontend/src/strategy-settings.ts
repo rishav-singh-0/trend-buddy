@@ -9,12 +9,24 @@ export type Field = {
   integer: boolean
   advanced: boolean
 }
+export const timeframes = ['1m', '5m', '1h', '1d', '1w'] as const
+export type Timeframe = typeof timeframes[number]
+export type Metadata = {
+  instruments: string[]
+  directions: string[]
+  horizons: string[]
+  signalTimeframes: Timeframe[]
+  runTimeframes: Timeframe[] | null
+  marketCaps: string[]
+  tags: string[]
+}
 export type Definition = {
   id: string
   label: string
   version: number
   summary: string
   requires: string
+  metadata?: Metadata
   fields: Field[]
   fixedSymbol: string | null
   constraints: [lower: string, gap: number, upper: string][]

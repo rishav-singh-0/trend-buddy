@@ -204,8 +204,12 @@ fn run_scheduled_backtest_with_costs(
     costs: NativeCosts,
 ) -> anyhow::Result<Vec<NativeFrame>> {
     run_inputs(
-        &[(instrument_id, candles)],
-        sessions,
+        &[ReplayStock {
+            instrument: instrument_id,
+            candles,
+            sessions,
+            signal_bars: None,
+        }],
         config.run(),
         "SMA",
         false,
@@ -252,8 +256,15 @@ fn run_stock_pool_with_costs(
         "The stock pool must have at least two inputs"
     );
     run_inputs(
-        inputs,
-        sessions,
+        &inputs
+            .iter()
+            .map(|&(instrument, candles)| ReplayStock {
+                instrument,
+                candles,
+                sessions,
+                signal_bars: None,
+            })
+            .collect::<Vec<_>>(),
         config.run(),
         "SMA",
         true,
@@ -263,9 +274,15 @@ fn run_stock_pool_with_costs(
     )
 }
 
+pub(super) struct ReplayStock<'a> {
+    pub instrument: InstrumentId,
+    pub candles: &'a [NativeCandle],
+    pub sessions: &'a [Range<i64>],
+    pub signal_bars: Option<&'a [Vec<Range<i64>>]>,
+}
+
 pub(super) fn simulate(
-    inputs: &[(InstrumentId, &[NativeCandle])],
-    sessions: &[Range<i64>],
+    inputs: &[ReplayStock<'_>],
     run: CloseRun,
     order_tag: &'static str,
     costs: NativeCosts,
@@ -273,7 +290,6 @@ pub(super) fn simulate(
 ) -> anyhow::Result<Vec<NativeFrame>> {
     run_inputs(
         inputs,
-        sessions,
         run,
         order_tag,
         true,
@@ -284,8 +300,7 @@ pub(super) fn simulate(
 }
 
 fn run_inputs(
-    inputs: &[(InstrumentId, &[NativeCandle])],
-    sessions: &[Range<i64>],
+    inputs: &[ReplayStock<'_>],
     run: CloseRun,
     order_tag: &'static str,
     stock_pool: bool,
@@ -294,26 +309,29 @@ fn run_inputs(
     starting_cash: u64,
 ) -> anyhow::Result<Vec<NativeFrame>> {
     let lookback = run.lookback;
-    let venue = inputs[0].0.venue;
+    let venue = inputs[0].instrument.venue;
     let mut instruments = BTreeSet::new();
-    for &(instrument, candles) in inputs {
+    for input in inputs {
         ensure!(
-            instrument.venue == venue && instruments.insert(instrument),
+            input.instrument.venue == venue && instruments.insert(input.instrument),
             "Stock pool instruments must be distinct and share a venue"
         );
-        validate_schedule(candles, sessions, lookback)?;
-        validate_candles(costs, candles)?;
+        validate_schedule(input.candles, input.sessions, lookback)?;
+        validate_candles(costs, input.candles)?;
     }
-    let end_time = sessions.last().expect("validated backtest schedule").end;
-    let next_session: BTreeMap<_, _> = sessions
-        .windows(2)
-        .map(|pair| (pair[0].end, pair[1].start))
-        .collect();
-    let previous_session_close = next_session
+    let mut windows = inputs
         .iter()
-        .map(|(&end, &start)| (start, end))
-        .collect();
-    let end_ns = timestamp(end_time)?;
+        .flat_map(|input| input.sessions.iter().cloned())
+        .collect::<Vec<_>>();
+    windows.sort_by_key(|window| window.start);
+    let mut sessions: Vec<Range<i64>> = Vec::new();
+    for window in windows {
+        if let Some(last) = sessions.last_mut().filter(|last| window.start <= last.end) {
+            last.end = last.end.max(window.end);
+        } else {
+            sessions.push(window);
+        }
+    }
     let mut engine = BacktestEngine::new(BacktestEngineConfig {
         bypass_logging: true,
         ..Default::default()
@@ -343,7 +361,12 @@ fn run_inputs(
     let mut data = Vec::new();
     let mut states = BTreeMap::new();
     let mut close_batch_sizes = BTreeMap::new();
-    for (index, &(instrument_id, candles)) in inputs.iter().enumerate() {
+    for (index, input) in inputs.iter().enumerate() {
+        let instrument_id = input.instrument;
+        let candles = input.candles;
+        let sessions = input.sessions;
+        let end_time = sessions.last().expect("validated backtest schedule").end;
+        let end_ns = timestamp(end_time)?;
         let Some(last_candle) = candles.last() else {
             continue;
         };
@@ -406,6 +429,22 @@ fn run_inputs(
                 last_candle_time: last_candle.time,
                 signal: (run.signal)(),
                 last_completed: None,
+                signal_closes: input
+                    .signal_bars
+                    .map(|bars| super::signal_bars::complete_closes(bars, candles)),
+                end_time,
+                session_starts: sessions
+                    .chunk_by(|left, right| trading_date(left.start) == trading_date(right.start))
+                    .map(|day| day[0].start)
+                    .collect(),
+                next_session: sessions
+                    .windows(2)
+                    .map(|pair| (pair[0].end, pair[1].start))
+                    .collect(),
+                previous_session_close: sessions
+                    .windows(2)
+                    .map(|pair| (pair[1].start, pair[0].end))
+                    .collect(),
                 pending: None,
             },
         );
@@ -413,7 +452,7 @@ fn run_inputs(
     if data.is_empty() {
         return frames(
             inputs,
-            sessions,
+            &sessions,
             lookback,
             BTreeMap::new(),
             stock_pool,
@@ -431,13 +470,6 @@ fn run_inputs(
         }),
         run,
         order_tag,
-        session_starts: sessions
-            .chunk_by(|left, right| trading_date(left.start) == trading_date(right.start))
-            .map(|day| day[0].start)
-            .collect(),
-        end_time,
-        next_session,
-        previous_session_close,
         stocks: states,
         close_batch_sizes,
         completed_bars: Vec::with_capacity(inputs.len()),
@@ -493,7 +525,7 @@ fn run_inputs(
     }
     frames(
         inputs,
-        sessions,
+        &sessions,
         lookback,
         std::mem::take(&mut trace.events),
         stock_pool,
@@ -689,10 +721,6 @@ struct NativeStrategy {
     core: StrategyCore,
     run: CloseRun,
     order_tag: &'static str,
-    session_starts: Vec<i64>,
-    end_time: i64,
-    next_session: BTreeMap<i64, i64>,
-    previous_session_close: BTreeMap<i64, i64>,
     stocks: BTreeMap<InstrumentId, StockState>,
     close_batch_sizes: BTreeMap<u64, usize>,
     completed_bars: Vec<Bar>,
@@ -705,11 +733,16 @@ struct NativeStrategy {
 
 #[derive(Debug)]
 struct StockState {
+    end_time: i64,
+    session_starts: Vec<i64>,
+    next_session: BTreeMap<i64, i64>,
+    previous_session_close: BTreeMap<i64, i64>,
     bar_type: BarType,
     opens: BTreeSet<i64>,
     last_candle_time: i64,
     signal: Box<dyn CloseSignal>,
     last_completed: Option<i64>,
+    signal_closes: Option<BTreeMap<i64, Option<i64>>>,
     pending: Option<Intent>,
 }
 
@@ -770,7 +803,7 @@ impl DataActor for NativeStrategy {
             .get_mut(&instrument)
             .context("Unknown backtest stock")?;
         let time = epoch_seconds(quote.ts_event.as_u64());
-        let execution = if time == self.end_time {
+        let execution = if time == stock.end_time {
             let mut trace = self.trace.borrow_mut();
             trace.cutoff_seen.insert(instrument);
             if let Some(intent) = stock.pending.take() {
@@ -816,7 +849,9 @@ impl DataActor for NativeStrategy {
             let first_candle_frame = match self.opening_frame {
                 #[cfg(test)]
                 OpeningFramePlacement::ByIntent => intent.overnight,
-                OpeningFramePlacement::BySession => self.previous_session_close.contains_key(&time),
+                OpeningFramePlacement::BySession => {
+                    stock.previous_session_close.contains_key(&time)
+                }
             };
             Execution {
                 instrument,
@@ -854,13 +889,22 @@ impl NativeStrategy {
             .get_mut(&instrument)
             .context("Unknown backtest stock")?;
         let time = epoch_seconds(bar.ts_event.as_u64());
-        let preceding_close = self
-            .previous_session_close
-            .get(&(time - MINUTE))
-            .copied()
-            .filter(|&close| trading_date(close - MINUTE) != trading_date(time - MINUTE))
-            .unwrap_or(time - MINUTE);
-        if stock.last_completed != Some(preceding_close) {
+        let preceding_close = if let Some(closes) = &stock.signal_closes {
+            let Some(previous) = closes.get(&time) else {
+                return Ok(());
+            };
+            *previous
+        } else {
+            Some(
+                stock
+                    .previous_session_close
+                    .get(&(time - MINUTE))
+                    .copied()
+                    .filter(|&close| trading_date(close - MINUTE) != trading_date(time - MINUTE))
+                    .unwrap_or(time - MINUTE),
+            )
+        };
+        if stock.last_completed != preceding_close {
             stock.signal = (self.run.signal)();
         }
         stock.last_completed = Some(time);
@@ -903,13 +947,13 @@ impl NativeStrategy {
             "Strategy must buy from flat or sell its one share"
         );
         trace.record(instrument, time, NativeEvent::Signal { side, metrics });
-        let overnight_open = self.next_session.get(&time).copied();
+        let overnight_open = stock.next_session.get(&time).copied();
         let due_time = overnight_open.unwrap_or(time);
         let reserved_paise = if side == NativeSide::Buy {
             let estimated_price = close + self.costs.slippage_paise;
             let charges = quote_charges(
                 self.costs,
-                &self.session_starts,
+                &stock.session_starts,
                 &trace,
                 instrument,
                 side,
@@ -928,7 +972,7 @@ impl NativeStrategy {
             overnight: overnight_open.is_some(),
             reserved_paise,
         };
-        let status = if time == self.end_time {
+        let status = if time == stock.end_time {
             IntentStatus::CanceledAtCutoff
         } else if !intent.overnight && !stock.opens.contains(&time) {
             IntentStatus::MissingOpen
@@ -969,13 +1013,17 @@ impl NativeStrategy {
         );
         trace.release_cash(execution.intent.reserved_paise);
         let side = execution.intent.side;
+        let stock = self
+            .stocks
+            .get(&instrument)
+            .context("Unknown backtest stock")?;
         ensure!(
             trace.shares(instrument) == u64::from(side == NativeSide::Sell),
             "Strategy holdings do not match the requested order side"
         );
         let charges = quote_charges(
             self.costs,
-            &self.session_starts,
+            &stock.session_starts,
             &trace,
             instrument,
             side,
@@ -1120,7 +1168,7 @@ fn order_id(stock_pool: bool, instrument: InstrumentId, kind: &str, time: i64) -
 }
 
 fn frames(
-    inputs: &[(InstrumentId, &[NativeCandle])],
+    inputs: &[ReplayStock<'_>],
     sessions: &[Range<i64>],
     lookback: usize,
     mut events: BTreeMap<i64, FrameTrace>,
@@ -1133,7 +1181,7 @@ fn frames(
     let mut positions = BTreeMap::new();
     let mut candles: Vec<_> = inputs
         .iter()
-        .map(|(_, candles)| candles.iter().copied().peekable())
+        .map(|input| input.candles.iter().copied().peekable())
         .collect();
     let mut frames = Vec::new();
     let closes = sessions
@@ -1153,11 +1201,16 @@ fn frames(
         let stocks: Vec<_> = inputs
             .iter()
             .zip(&mut candles)
-            .map(|(&(instrument, _), candles)| {
+            .map(|(input, candles)| {
+                let instrument = input.instrument;
                 let candle = candles.next_if(|candle| candle.time == time - MINUTE);
                 if let Some(candle) = candle {
                     marks.insert(instrument, candle.close_paise);
-                } else {
+                } else if input
+                    .sessions
+                    .get(input.sessions.partition_point(|window| window.end < time))
+                    .is_some_and(|window| window.start < time)
+                {
                     missing.push((
                         instrument,
                         skipped(lookback, 0, "One-minute candle is missing"),
@@ -1241,6 +1294,103 @@ mod tests {
 
     fn crossover() -> Vec<NativeCandle> {
         vec![candle(0, 100, 100), candle(1, 100, 90), candle(2, 100, 110)]
+    }
+
+    #[test]
+    fn mixed_session_closes_are_not_reported_as_missing_candles() -> anyhow::Result<()> {
+        let early = [START..START + 4 * MINUTE];
+        let regular = [START..START + 6 * MINUTE];
+        let candles: Vec<_> = (0..6).map(|minute| candle(minute, 100, 100)).collect();
+        let inputs = [
+            ReplayStock {
+                instrument: InstrumentId::from("ASIANPAINT.NSE"),
+                candles: &candles[..4],
+                sessions: &early,
+                signal_bars: None,
+            },
+            ReplayStock {
+                instrument: InstrumentId::from("OTHER.NSE"),
+                candles: &candles,
+                sessions: &regular,
+                signal_bars: None,
+            },
+        ];
+        let frames = simulate(
+            &inputs,
+            CONFIG.run(),
+            "SMA",
+            NativeCosts::default(),
+            INITIAL_CASH_PAISE,
+        )?;
+        assert_eq!(frames.len(), 6);
+        let final_frame = frames.last().unwrap().stock_pool.as_ref().unwrap();
+        assert!(final_frame.stocks[0].candle.is_none());
+        assert!(final_frame.stocks[1].candle.is_some());
+        assert!(
+            !final_frame
+                .events
+                .iter()
+                .any(|event| event.symbol == "ASIANPAINT")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn five_minute_sma_uses_completed_bars_and_keeps_minute_fills() -> anyhow::Result<()> {
+        use trend_buddy_strategy_core::settings::Timeframe;
+        let sessions = [START..START + 20 * MINUTE];
+        let date = chrono::DateTime::from_timestamp(START, 0)
+            .unwrap()
+            .date_naive();
+        let bars =
+            crate::backtests::signal_bars::schedule(Timeframe::FiveMinutes, &sessions, date, date);
+        let candles = (0..20)
+            .map(|minute| candle(minute, 150, [100, 90, 110, 120][minute as usize / 5]))
+            .collect::<Vec<_>>();
+        let run = |candles: &[NativeCandle]| {
+            run_inputs(
+                &[ReplayStock {
+                    instrument: InstrumentId::from("INFY.NSE"),
+                    candles,
+                    sessions: &sessions,
+                    signal_bars: Some(&bars),
+                }],
+                CONFIG.run(),
+                "SMA",
+                false,
+                OpeningFramePlacement::ByIntent,
+                NativeCosts::default(),
+                INITIAL_CASH_PAISE,
+            )
+        };
+        let frames = run(&candles)?;
+        let buy = |event: &NativeEvent| {
+            matches!(
+                event,
+                NativeEvent::Fill {
+                    side: NativeSide::Buy,
+                    ..
+                }
+            )
+        };
+        assert!(
+            frames[..14]
+                .iter()
+                .all(|frame| !frame.events.iter().any(buy))
+        );
+        assert!(frames[14].events.iter().any(|event| matches!(
+            event,
+            NativeEvent::Fill {
+                side: NativeSide::Buy,
+                price_paise: 150,
+                ..
+            }
+        )));
+        let mut with_gap = candles;
+        with_gap.remove(11);
+        let frames = run(&with_gap)?;
+        assert!(frames.iter().all(|frame| !frame.events.iter().any(buy)));
+        Ok(())
     }
 
     #[test]

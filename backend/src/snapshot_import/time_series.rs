@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
 use super::{
-    ApiError, DateTime, Duration, MINUTE, NaiveDate, PgConnection, RANGE_CALENDAR_ID,
+    ApiError, DateTime, Duration, Gap, MINUTE, MissingHistory, NaiveDate, PgConnection, RANGE_CALENDAR_ID,
     RangeCoverage, RangeDay, Session, SnapshotMetadata, StoredCandle, Utc, database_error,
     declared_calendar_id, invalid, is_closed, is_verified_date, local_midnight, publish_revision,
 };
 
-#[derive(sqlx::FromRow)]
+#[derive(Clone, sqlx::FromRow)]
 pub(super) struct IndexedDay {
     #[sqlx(flatten)]
     pub(super) day: RangeDay,
@@ -179,17 +179,28 @@ pub(super) fn complete_observations(
         sessions.push((session, candles));
     }
     if !gaps.is_empty() {
-        let display = |time| DateTime::<Utc>::from_timestamp(time, 0).expect("calendar timestamp");
-        let ranges = gaps
-            .iter()
-            .take(8)
-            .map(|&(start, end)| format!("{} to {}", display(start), display(end)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(invalid(format!(
-            "{symbol}: {} missing candle ranges (ends excluded): {ranges}",
-            gaps.len()
-        )));
+        let first = DateTime::<Utc>::from_timestamp(gaps[0].0, 0).expect("calendar timestamp");
+        let mut error = invalid(format!(
+            "{symbol}: {} missing candle ranges, starting {} IST.",
+            gaps.len(),
+            (first + Duration::minutes(330)).format("%Y-%m-%d %H:%M"),
+        ));
+        error.1.missing_history = Some(MissingHistory {
+            symbol: symbol.into(),
+            provider: None,
+            missing_minutes: gaps.iter().map(|(start, end)| (end - start) / MINUTE).sum(),
+            range_count: gaps.len(),
+            gaps: gaps
+                .into_iter()
+                .take(8)
+                .map(|(start, end)| Gap {
+                    first: start,
+                    last: end - MINUTE,
+                    count: (end - start) / MINUTE,
+                })
+                .collect(),
+        });
+        return Err(error);
     }
     if sessions.is_empty() {
         return Err(invalid(format!(
@@ -197,4 +208,39 @@ pub(super) fn complete_observations(
         )));
     }
     Ok(sessions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+
+    #[test]
+    fn missing_minutes_are_counted_with_inclusive_endpoints() {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+        let session = Session::regular(date);
+        let start = session.starts_at.timestamp();
+        let end = session.ends_at.timestamp();
+        let rows = (start..end)
+            .step_by(MINUTE as usize)
+            .filter(|&time| time != start && time != end - MINUTE && time != end - 2 * MINUTE)
+            .map(|time| StoredCandle {
+                starts_at: DateTime::from_timestamp(time, 0).unwrap(),
+                open_price: 100,
+                high_price: 100,
+                low_price: 100,
+                close_price: 100,
+                volume: 1,
+            })
+            .collect();
+        let (status, body) = complete_observations("BALAMINES", &[RangeDay::open(&session)], rows)
+            .err()
+            .expect("gaps block launch");
+        let coverage = body.missing_history.as_ref().expect("structured candle gaps");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(coverage.missing_minutes, 3);
+        assert_eq!(coverage.range_count, 2);
+        assert_eq!((coverage.gaps[0].first, coverage.gaps[0].last), (start, start));
+        assert_eq!(coverage.gaps[1].last, end - MINUTE);
+    }
 }

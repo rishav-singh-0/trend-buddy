@@ -1,4 +1,4 @@
-import type { Parameters } from './strategy-settings'
+import type { Parameters, Timeframe } from './strategy-settings'
 
 export type BrokerTariff = { type: 'zerodhaNseCashV1' | 'growwNseCashV1' }
 export type Costs = { chargePaise: number; slippagePaise: number; broker?: BrokerTariff }
@@ -6,6 +6,7 @@ export type Input = {
   strategy: string
   version: number
   parameters: Parameters
+  timeframe?: Timeframe
   stocks: { symbol: string; revision?: string }[]
   observations?: Record<string, unknown>
   from: string
@@ -48,13 +49,30 @@ export const backtestStatuses = {
 export const isBacktestActive = (run: Run) => run.status === 'queued' || run.status === 'running'
 
 export type EventRow = { seq: number; event: { time: number; decision: { symbol: string; type: string; [key: string]: unknown } } }
-export type Capabilities = { versions: { strategy: string; version: number; observationFile?: boolean; observationHelp?: string; supportsBrokerTariffs?: boolean }[]; maxCostPaise: number; brokerTariffs?: { id: BrokerTariff; label: string }[] }
+export type Capabilities = { build?: string; versions: { strategy: string; version: number; timeframes?: Timeframe[]; observationFile?: boolean; observationHelp?: string; supportsBrokerTariffs?: boolean }[]; maxCostPaise: number; brokerTariffs?: { id: BrokerTariff; label: string }[] }
+
+export type MissingHistory = {
+  symbol: string
+  provider: string | null
+  missingMinutes: number
+  rangeCount: number
+  gaps: Coverage['gaps']
+}
+
+export class BacktestRequestError extends Error {
+  readonly missingHistory?: MissingHistory
+
+  constructor(message: string, missingHistory?: MissingHistory) {
+    super(message)
+    this.missingHistory = missingHistory
+  }
+}
 
 export async function backtestRequest<T>(path: string, signal: AbortSignal, onSignedOut: () => void, init?: RequestInit): Promise<T> {
   const response = await fetch('/api/backtests' + path, { cache: 'no-store', ...init, signal })
   if (response.status === 401) onSignedOut()
   const result = await response.json().catch(() => null)
-  if (!response.ok) throw new Error(result?.error ?? 'Backtest request failed.')
+  if (!response.ok) throw new BacktestRequestError(result?.error ?? 'Backtest request failed.', result?.missingHistory)
   return result as T
 }
 
@@ -79,6 +97,7 @@ export function setupUrl(input: Input, runId: number) {
     observationsFromRun: String(runId),
     strategy: input.strategy, version: String(input.version), symbols: input.stocks.map(stock => stock.symbol).join(','),
     parameters: JSON.stringify(input.parameters),
+    ...(input.timeframe ? { timeframe: input.timeframe } : {}),
     sessionDate: input.from, endSessionDate: input.to, amount: String(input.startingCashPaise / 100),
     costProfile: input.costs.broker?.type ?? (input.costs.chargePaise ? 'fixed' : 'none'),
     charge: String(input.costs.chargePaise / 100), slippage: String(input.costs.slippagePaise / 100),

@@ -1,8 +1,10 @@
 use nautilus_model::identifiers::{InstrumentId, Symbol, Venue};
 use sqlx::postgres::PgConnection;
-use trend_buddy_strategy_core::scheduled_close::CloseBacktest;
+use trend_buddy_strategy_core::{scheduled_close::CloseBacktest, settings::Timeframe};
 
-use super::{ApiError, Launch, Prepared, candles::load_candles, invalid, native_replay};
+use super::{
+    ApiError, Launch, Prepared, candles::load_candles, invalid, native_replay, signal_bars,
+};
 use trend_buddy_strategy_core::replay::{ReportModel, report};
 
 pub(super) async fn prepare(
@@ -32,32 +34,43 @@ pub(super) async fn prepare(
         native_replay::validate_candles(costs, &stock.candles).map_err(invalid)?;
         stocks.push(stock);
     }
-    if stocks
+    let signal_bars: Vec<_> = stocks
         .iter()
-        .any(|stock| stock.windows != stocks[0].windows)
+        .map(|stock| {
+            input
+                .timeframe
+                .filter(|timeframe| *timeframe != Timeframe::Minute)
+                .map(|timeframe| {
+                    signal_bars::schedule(timeframe, &stock.windows, input.from, input.to)
+                })
+        })
+        .collect();
+    if signal_bars
+        .iter()
+        .flatten()
+        .any(|bars| bars.len() < run.lookback)
     {
         return Err(invalid(
-            "This strategy requires matching session windows across the selected symbols",
+            "Choose a longer date range or a shorter lookback for this timeframe",
         ));
     }
     let cash = input.starting_cash_paise;
     Ok(Box::new(move || {
         let native: Vec<_> = stocks
             .iter()
-            .map(|stock| {
+            .zip(&signal_bars)
+            .map(|(stock, bars)| {
                 let instrument =
                     InstrumentId::new(Symbol::new_checked(&stock.symbol)?, Venue::from("NSE"));
-                anyhow::Ok((instrument, stock.candles.as_slice()))
+                anyhow::Ok(native_replay::ReplayStock {
+                    instrument,
+                    candles: &stock.candles,
+                    sessions: &stock.windows,
+                    signal_bars: bars.as_deref(),
+                })
             })
             .collect::<anyhow::Result<_>>()?;
-        let frames = native_replay::simulate(
-            &native,
-            &stocks[0].windows,
-            run,
-            strategy.order_tag,
-            costs,
-            cash,
-        )?;
+        let frames = native_replay::simulate(&native, run, strategy.order_tag, costs, cash)?;
         report::summarize(
             &stocks,
             frames,

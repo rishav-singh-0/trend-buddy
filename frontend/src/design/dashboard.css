@@ -1,7 +1,7 @@
 .holdings-main {margin-bottom:14px}
 .filter-bar,.basis-tools,.filter-footer {display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 .filter-bar {justify-content:flex-end}
-.filter-chip {display:inline-flex;align-items:center;gap:6px;min-height:34px;padding:5px 10px;border:1px solid #dcd3eb;border-radius:7px;background:white;color:var(--accent);font-size:12px;font-weight:680;white-space:nowrap}
+.filter-chip {display:inline-flex;align-items:center;gap:6px;min-height:var(--control-height);padding:5px 10px;border:1px solid #dcd3eb;border-radius:7px;background:white;color:var(--accent);font-size:12px;font-weight:680;white-space:nowrap}
 .filter-chip[aria-pressed="true"],.filter-chip.active {background:var(--lavender);border-color:#b8a6d4;color:#493172}
 .filter-chip:hover {background:#f2ebfa}
 .filter-chip .icon {width:15px;height:15px}
@@ -25,7 +25,7 @@
 .basis-tools {background:#fff;border-top:1px solid #d2e7db;padding:10px 17px;gap:8px 16px}
 .basis-tools fieldset {display:flex;border:0;padding:0;margin:0;min-width:0}
 .basis-tools fieldset legend,.filter-fields legend {font-weight:720;font-size:12px;color:var(--ink);padding:0;margin-bottom:5px}
-.basis-tools label,.filter-fields label {display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--ink);line-height:1.35}
+.basis-tools label,.filter-fields label {display:inline-flex;align-items:center;min-height:var(--control-height);gap:5px;font-size:12px;color:var(--ink);line-height:1.35}
 .basis-tools input,.filter-fields input {accent-color:var(--accent);margin:0}
 .basis-tools fieldset label {
   min-width:90px;

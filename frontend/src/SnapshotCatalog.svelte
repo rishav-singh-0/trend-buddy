@@ -62,11 +62,11 @@
   })
 </script>
 
-<section class="panel notice" aria-labelledby="snapshot-catalog-title">
+<section class="card snapshot-catalog" aria-labelledby="snapshot-catalog-title">
   <h2 id="snapshot-catalog-title">Snapshot catalog</h2>
   {#if failed}
     <p role="alert">The snapshot catalog could not load.</p>
-    <button type="button" class="secondary" onclick={() => retry += 1}>Retry catalog</button>
+    <button type="button" class="action" onclick={() => retry += 1}>Retry catalog</button>
   {:else if !entries}
     <p role="status">Loading available snapshots…</p>
   {:else if entries.length === 0}
@@ -105,14 +105,15 @@
             <input type="date" required min={selected.firstDate} max={selected.lastDate} bind:value={date} />
           {/if}
         </label>
-        <button class="secondary" type="submit">Review session coverage</button>
+        <button class="action" type="submit">Review session coverage</button>
       {/if}
     </form>
   {/if}
 </section>
 
 <style>
+  .snapshot-catalog { display:grid; gap:12px; overflow-wrap:anywhere; }
   form { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; }
   label { display: grid; gap: 4px; min-width: 0; max-width: 100%; }
-  select, input { font: inherit; min-height: 42px; max-width: 100%; }
+  select, input { font: inherit; min-height: var(--control-height); max-width: 100%; }
 </style>

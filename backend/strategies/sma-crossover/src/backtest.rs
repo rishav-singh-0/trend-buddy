@@ -3,7 +3,7 @@ use std::{cmp::Ordering, collections::VecDeque};
 use trend_buddy_strategy_core::{
     intraday::REGULAR_MINUTES,
     scheduled_close::{CloseBacktest, CloseDecision, CloseRun, CloseSignal, Side},
-    settings::{Definition, Field},
+    settings::{Definition, Field, Metadata},
 };
 
 const FAST: Field = Field {
@@ -30,8 +30,17 @@ pub const BACKTEST: CloseBacktest = CloseBacktest {
         id: "infosys-sma-cross-v1",
         version: 1,
         label: "SMA crossover",
-        summary: "Buy on an upward moving-average crossover, sell on a downward crossover, and close remaining shares at the session cutoff.",
-        requires: "Consecutive one-minute closes.",
+        summary: "Buy on an upward moving-average crossover, sell on a downward crossover, and liquidate any remaining shares at the backtest cutoff.",
+        requires: "Consecutive completed signal bars built from one-minute market data.",
+        metadata: Metadata {
+            instruments: &["Equity"],
+            directions: &["Long"],
+            horizons: &[],
+            signal_timeframes: &[],
+            run_timeframes: None,
+            market_caps: &[],
+            tags: &["Moving Average Crossover"],
+        },
         fields: &[FAST, SLOW],
         fixed_symbol: None,
         constraints: &[(FAST.key, 1., SLOW.key)],

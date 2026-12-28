@@ -105,7 +105,7 @@
 
 {#if session?.mode === 'github' && !session.user}
   <main class="signin">
-    <section class="panel signin-card" aria-labelledby="signin-title">
+    <section class="card signin-card" aria-labelledby="signin-title">
       <div class="signin-brand">
         {@render brand()}
       </div>
@@ -142,7 +142,7 @@
       {:else if marketData}
         <MarketData onSignedOut={expireSession} />
       {:else if setup}
-        <BacktestSetup onSignedOut={expireSession} />
+        <BacktestSetup {providers} onSignedOut={expireSession} />
       {:else if backtests}
         <Backtests onSignedOut={expireSession} />
       {:else if deploy}

@@ -69,6 +69,14 @@ export function marketDate(sessionDate: string) {
   return marketCalendar.format(new Date(`${sessionDate}T00:00:00+05:30`))
 }
 
+export function marketMinuteRange(first: number, last: number) {
+  const day = marketCalendar.format(first * 1000)
+  const start = `${day}, ${marketTime(first)}`
+  if (first === last) return start
+  const lastDay = marketCalendar.format(last * 1000)
+  return `${start} – ${lastDay === day ? '' : lastDay + ', '}${marketTime(last)}`
+}
+
 export function marketDateRange(first: string, last = first) {
   return first === last ? marketDate(first) : `${marketDate(first)} to ${marketDate(last)}`
 }

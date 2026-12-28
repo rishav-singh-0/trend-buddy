@@ -32,6 +32,9 @@ jobs:
           driver: docker
       - run: npm ci
         working-directory: frontend
+      - name: Run frontend unit tests
+        if: matrix.suite == 'required'
+        run: npm --prefix frontend run test:unit
       - run: npx playwright install --with-deps chromium
         working-directory: frontend
       - name: Run customer workflows
