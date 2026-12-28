@@ -39,10 +39,7 @@
   let presetName = $state('')
   let saving = $state(false)
   let message = $state('')
-  let prompt = $state('')
-  let generatingVersion = $state(false)
   let configuration: HTMLDialogElement
-  let generate: HTMLDialogElement
 
   let cards = $derived.by(() => {
     const groups = new Map<string, Card>()
@@ -225,18 +222,11 @@
       if (token === presetLoad) message = error instanceof Error ? error.message : 'Could not change the preset.'
     } finally { saving = false }
   }
-
-  function generateStrategy(version = false) {
-    generatingVersion = version
-    prompt = ''
-    generate.showModal()
-  }
 </script>
 
 <div class="strategy-preview">
   <header class="strategy-heading">
     <div><h1>Strategies</h1><p>Choose a strategy version and stock pool.</p></div>
-    <button class="action primary" type="button" aria-haspopup="dialog" onclick={() => generateStrategy()}>Generate strategy</button>
   </header>
   <div class="library-tools">
     <div class="library-filters" role="group" aria-label="Filter strategies">
@@ -272,22 +262,11 @@
     </div>
   </section>
 
-  <dialog class="dialog" id="generate-dialog" bind:this={generate} aria-labelledby="generate-title">
-    <header class="preset-dialog-head">
-      <div><h2 id="generate-title">{generatingVersion ? 'Generate a new version' : 'Generate strategy'}</h2></div>
-      <button type="button" class="action dialog-close" aria-label="Close dialog" onclick={() => generate.close()}>×</button>
-    </header>
-    <label>Trading rules or idea <textarea rows="3" maxlength="500" bind:value={prompt}></textarea></label>
-    <section class="generation-panel"><h3>Generation unavailable</h3><p>This deployment cannot generate proposals or start builds.</p></section>
-    <footer><button class="action primary" type="button" disabled>Generate</button></footer>
-  </dialog>
-
   <dialog class="dialog" id="preset-dialog" bind:this={configuration} aria-labelledby="preset-title">
     <header class="preset-dialog-head">
       <div><h2 id="preset-title">{active?.label ?? 'Strategy'}</h2><p id="preset-context">{(definition?.fields.length || runnable) ? 'Configure a strategy version and stock pool' : 'Research strategy'}</p></div>
       <button class="action" id="close-preset" type="button" aria-label="Close dialog" onclick={() => configuration.close()}>×</button>
     </header>
-    <div class="version-tools"><button class="text-action" type="button" onclick={() => generateStrategy(true)}>Generate a new version</button></div>
     {#if active && definition}
       <div class="preset-periods">
         <label>Strategy version

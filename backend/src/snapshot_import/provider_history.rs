@@ -3,7 +3,7 @@ use std::time::Duration as Timeout;
 use anyhow::{Context, ensure};
 use serde_json::Value;
 
-use super::time_series::{complete_calendar, complete_observations};
+use super::time_series::{complete_calendar, complete_observations, pin_range};
 use super::*;
 use crate::{
     broker::Zerodha,

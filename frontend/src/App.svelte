@@ -121,34 +121,36 @@
   </main>
 {:else}
   <WorkspaceShell {page} {section} authenticated={!!session} onSignedOut={expireSession} account={accountControls}>
-    {#if signOutError}<p class="card warning" role="alert">Could not sign out. Try again.</p>{/if}
-    {#if !session}
-      <section class="card" aria-label="Workspace access">
-        {#if sessionError}
-          <p role="alert">Could not check workspace access.</p>
-          <button class="action" type="button" onclick={initialize}>Retry</button>
-        {:else}
-          <p role="status">Checking workspace access…</p>
-        {/if}
-      </section>
-    {:else if dashboard}
-      <Dashboard onSignedOut={expireSession} />
-    {:else if portfolio}
-      <h1>Portfolio</h1>
-      <Holdings onSignedOut={expireSession} />
-    {:else if strategies}
-      <Strategies onSignedOut={expireSession} />
-    {:else if marketData}
-      <MarketData onSignedOut={expireSession} />
-    {:else if setup}
-      <BacktestSetup onSignedOut={expireSession} />
-    {:else if backtests}
-      <Backtests onSignedOut={expireSession} />
-    {:else if deploy}
-      <PaperPanel onSignedOut={expireSession} />
-    {:else}
-      <h1>Page unavailable</h1>
-      <p>Open an available page from the workspace navigation.</p>
-    {/if}
+    {#snippet children(providers)}
+      {#if signOutError}<p class="card warning" role="alert">Could not sign out. Try again.</p>{/if}
+      {#if !session}
+        <section class="card" aria-label="Workspace access">
+          {#if sessionError}
+            <p role="alert">Could not check workspace access.</p>
+            <button class="action" type="button" onclick={initialize}>Retry</button>
+          {:else}
+            <p role="status">Checking workspace access…</p>
+          {/if}
+        </section>
+      {:else if dashboard}
+        <Dashboard {providers} onSignedOut={expireSession} />
+      {:else if portfolio}
+        <h1>Portfolio</h1>
+        <Holdings {providers} onSignedOut={expireSession} />
+      {:else if strategies}
+        <Strategies onSignedOut={expireSession} />
+      {:else if marketData}
+        <MarketData onSignedOut={expireSession} />
+      {:else if setup}
+        <BacktestSetup onSignedOut={expireSession} />
+      {:else if backtests}
+        <Backtests onSignedOut={expireSession} />
+      {:else if deploy}
+        <PaperPanel {providers} onSignedOut={expireSession} />
+      {:else}
+        <h1>Page unavailable</h1>
+        <p>Open an available page from the workspace navigation.</p>
+      {/if}
+    {/snippet}
   </WorkspaceShell>
 {/if}

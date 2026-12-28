@@ -13,7 +13,7 @@ pub(super) struct IndexedDay {
     pub(super) calendar_id: String,
 }
 
-pub(crate) async fn pin_range(
+pub(super) async fn pin_range(
     connection: &mut PgConnection,
     symbol: &str,
     from: NaiveDate,

@@ -73,10 +73,6 @@ export function marketDateRange(first: string, last = first) {
   return first === last ? marketDate(first) : `${marketDate(first)} to ${marketDate(last)}`
 }
 
-export function marketDateTime(time: number) {
-  return `${marketCalendar.format(time * 1000)} · ${marketTime(time)} IST`
-}
-
 export async function loadSnapshot(
   signal: AbortSignal,
   revision: string,

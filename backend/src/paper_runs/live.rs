@@ -72,8 +72,13 @@ pub(super) async fn review(pool: &PgPool, selection: Selection) -> Result<Review
         }
     };
     let revision = feed.revision();
-    let definition = strategies::definition(&selection.strategy, selection.version)
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Strategy version is unavailable"))?;
+    let selection = selection.validate()?;
+    selection.check_fixed_symbol()?;
+    let ValidatedSelection {
+        definition,
+        parameters,
+        symbols,
+    } = selection;
     let strategy = Strategy::Compiled(format!("{}@{}", definition.id, definition.version));
     if strategy.compiled().is_none() {
         return Err(ApiError::conflict(format!(
@@ -81,33 +86,9 @@ pub(super) async fn review(pool: &PgPool, selection: Selection) -> Result<Review
             definition.label, definition.requires
         )));
     }
-    let parameters = definition
-        .resolve(selection.parameters)
-        .map_err(|message| ApiError::new(StatusCode::BAD_REQUEST, message))?;
-    if selection.symbols.is_empty()
-        || selection.symbols.len() > 100
-        || selection
-            .symbols
-            .iter()
-            .any(|symbol| !providers::symbol_valid(symbol))
-        || selection.symbols.iter().collect::<BTreeSet<_>>().len() != selection.symbols.len()
-    {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "Choose 1 to 100 distinct NSE equity symbols",
-        ));
-    }
-    if let Some(symbol) = definition.fixed_symbol
-        && (selection.symbols.len() != 1 || selection.symbols[0] != symbol)
-    {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            format!("Choose {symbol} as the only stock"),
-        ));
-    }
     let mut jobs = tokio::task::JoinSet::new();
     let mut keys = BTreeMap::new();
-    for symbols in selection.symbols.chunks(8) {
+    for symbols in symbols.chunks(8) {
         for symbol in symbols.iter().cloned() {
             jobs.spawn(async move {
                 let key = feed.instrument(&symbol).await?;

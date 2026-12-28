@@ -1,10 +1,11 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
+  import type { ProviderSettings } from './provider-settings'
+  import { untrack } from 'svelte'
   import HoldingsChart from './HoldingsChart.svelte'
   import { assets, horizons, holdingsView, type Asset, type Basis, type Filters, type PortfolioSnapshot } from './holdings'
   import { marketDate } from './market-data'
 
-  let { totals = false, onSignedOut }: { totals?: boolean; onSignedOut: () => void } = $props()
+  let { totals = false, onSignedOut, providers }: { totals?: boolean; onSignedOut: () => void; providers: ProviderSettings | null | undefined } = $props()
   type BrokerHoldings = {
     broker: string
     fetchedAt: string
@@ -40,7 +41,7 @@
   }))
   let request: AbortController | undefined
 
-  async function load() {
+  async function load(choice: ProviderSettings['broker']) {
     request?.abort()
     const controller = request = new AbortController()
     const { signal } = controller
@@ -49,10 +50,6 @@
     pending = true
     unavailable = ''
     try {
-      const settings = await fetch('/api/settings/providers', { cache: 'no-store', signal })
-      if (settings.status === 401) onSignedOut()
-      if (!settings.ok) throw new Error()
-      const choice = (await settings.json()).broker
       const broker = choice === 'zerodhaKiteCli' ? 'zerodha-kite-cli' : 'zerodha'
       const response = await fetch(`/api/broker/${broker}/holdings`, { cache: 'no-store', signal })
       if (response.status === 401) onSignedOut()
@@ -85,13 +82,16 @@
     }
   }
 
-  onMount(() => {
-    void load()
-    window.addEventListener('provider-settings-saved', load)
-    return () => {
-      request?.abort()
-      window.removeEventListener('provider-settings-saved', load)
+  $effect(() => {
+    const settings = providers
+    if (settings === undefined) return
+    if (settings === null) {
+      unavailable = 'Could not load the portfolio snapshot.'
+      pending = false
+      return
     }
+    untrack(() => { void load(settings.broker) })
+    return () => request?.abort()
   })
 
   function openFilters() {

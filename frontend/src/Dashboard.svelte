@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { ProviderSettings } from './provider-settings'
   import { onMount } from 'svelte'
   import Holdings from './Holdings.svelte'
   import PaperOrderbook from './PaperOrderbook.svelte'
@@ -18,7 +19,7 @@
   }
   const labels = { running: 'Running', paused: 'Paused', closing: 'Closing' }
   const pnl = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', signDisplay: 'exceptZero' })
-  let { onSignedOut }: { onSignedOut: () => void } = $props()
+  let { onSignedOut, providers }: { onSignedOut: () => void; providers: ProviderSettings | null | undefined } = $props()
   let runs = $state.raw<Run[]>()
   let pending = $state(true)
   let failed = $state(false)
@@ -96,7 +97,7 @@
   })
 </script>
 
-<Holdings totals {onSignedOut} />
+<Holdings totals {onSignedOut} {providers} />
 <div class="grid">
   <section class="card" style:--span={5} aria-labelledby="deployed-strategies">
     <div class="card-head"><div><h2 id="deployed-strategies">Deployed strategies</h2><p>Simulated execution · P&amp;L before fees</p></div>

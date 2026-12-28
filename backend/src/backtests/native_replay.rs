@@ -82,8 +82,7 @@ impl Default for NativeConfig {
 #[cfg(test)]
 impl NativeConfig {
     fn run(self) -> CloseRun {
-        let strategy = crate::strategies::DISCOVERED
-            .iter()
+        let strategy = crate::strategies::scheduled_backtests()
             .find(|item| item.definition.id == crate::strategies::SMA)
             .unwrap();
         let parameters =

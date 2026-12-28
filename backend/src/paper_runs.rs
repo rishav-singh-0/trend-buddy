@@ -1334,6 +1334,26 @@ async fn start(
     create(&pool, input, None, &sources, None).await
 }
 
+struct ValidatedSelection {
+    definition: &'static trend_buddy_strategy_core::settings::Definition,
+    parameters: serde_json::Map<String, serde_json::Value>,
+    symbols: Vec<String>,
+}
+
+impl ValidatedSelection {
+    fn check_fixed_symbol(&self) -> Result<(), ApiError> {
+        if let Some(symbol) = self.definition.fixed_symbol
+            && (self.symbols.len() != 1 || self.symbols[0] != symbol)
+        {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("Choose {symbol} as the only stock"),
+            ));
+        }
+        Ok(())
+    }
+}
+
 struct Resolved<'a> {
     strategy: Strategy,
     parameters: serde_json::Map<String, serde_json::Value>,
@@ -1341,25 +1361,41 @@ struct Resolved<'a> {
 }
 
 impl Selection {
-    fn resolve<'a>(self, set: &'a RecordingSet) -> Result<Resolved<'a>, ApiError> {
+    fn validate(self) -> Result<ValidatedSelection, ApiError> {
         let definition = strategies::definition(&self.strategy, self.version).ok_or_else(|| {
             ApiError::new(StatusCode::NOT_FOUND, "Strategy version is unavailable")
         })?;
         let parameters = definition
             .resolve(self.parameters)
             .map_err(|message| ApiError::new(StatusCode::BAD_REQUEST, message))?;
-        if self.symbols.is_empty() {
+        let symbols = self.symbols;
+        if !(1..=100).contains(&symbols.len())
+            || symbols
+                .iter()
+                .any(|symbol| !crate::providers::symbol_valid(symbol))
+            || symbols.iter().collect::<BTreeSet<_>>().len() != symbols.len()
+        {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
-                "Select at least one stock",
+                "Choose 1 to 100 distinct NSE equity symbols",
             ));
         }
+        Ok(ValidatedSelection {
+            definition,
+            parameters,
+            symbols,
+        })
+    }
+
+    fn resolve<'a>(self, set: &'a RecordingSet) -> Result<Resolved<'a>, ApiError> {
+        let selection = self.validate()?;
+        let definition = selection.definition;
         if strategies::HISTORICAL.iter().any(|item| {
             item.definition.id == definition.id && item.definition.version == definition.version
         }) {
             return Err(ApiError::conflict(format!(
                 "{}: no current source is connected for {}",
-                self.symbols.join(", "),
+                selection.symbols.join(", "),
                 definition.requires
             )));
         }
@@ -1376,20 +1412,14 @@ impl Selection {
         } else {
             Strategy::Compiled(format!("{}@{}", definition.id, definition.version))
         };
-        let symbols: BTreeSet<_> = self
+        let instruments: BTreeSet<_> = selection
             .symbols
             .iter()
             .map(|symbol| format!("{symbol}.NSE"))
             .collect();
-        if symbols.len() != self.symbols.len() {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "Select each stock only once",
-            ));
-        }
         let mut sources = Vec::new();
         let mut missing = Vec::new();
-        for instrument in &symbols {
+        for instrument in &instruments {
             match set.sources.get(instrument) {
                 Some(source) => sources.push(source),
                 None => missing.push(instrument.trim_end_matches(".NSE")),
@@ -1401,6 +1431,8 @@ impl Selection {
                 missing.join(", ")
             )));
         }
+        selection.check_fixed_symbol()?;
+        let parameters = selection.parameters;
         if let Some((_, compiled)) = strategy.compiled() {
             let required = (compiled.configure)(&parameters).lookback;
             for tape in &sources {
@@ -2420,6 +2452,14 @@ mod tests {
             .oneshot(post("/api/paper-runs/confirm?replay=true", stale)?)
             .await?;
         assert_eq!(response.status(), StatusCode::CONFLICT);
+        let mut duplicate = selection.clone();
+        duplicate["symbols"] = json!(["INFY", "INFY"]);
+        let response = api
+            .clone()
+            .oneshot(post("/api/paper-runs/review?replay=true", duplicate)?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
         selection["symbols"] = json!(["RELIANCE"]);
         let response = api
             .oneshot(post("/api/paper-runs/review?replay=true", selection)?)

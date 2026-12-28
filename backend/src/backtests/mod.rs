@@ -14,7 +14,7 @@ struct Acquisition<'a> {
 
 #[cfg(test)]
 use crate::strategies::SMA;
-use crate::strategies::{DISCOVERED, HISTORICAL, definition};
+use crate::strategies::{HISTORICAL, definition, scheduled_backtests};
 use anyhow::ensure;
 use axum::{
     Json, Router,
@@ -74,7 +74,7 @@ struct Run {
 fn discovered(
     input: &Launch,
 ) -> Option<&'static trend_buddy_strategy_core::scheduled_close::CloseBacktest> {
-    DISCOVERED.iter().copied().find(|item| {
+    scheduled_backtests().find(|item| {
         item.definition.id == input.strategy && item.definition.version == input.version
     })
 }
@@ -157,8 +157,7 @@ pub fn routes(pool: PgPool) -> Router {
 }
 
 async fn capabilities() -> Json<Value> {
-    let versions = DISCOVERED
-        .iter()
+    let versions = scheduled_backtests()
         .map(|item| {
             json!({
                 "strategy": item.definition.id, "version": item.definition.version,

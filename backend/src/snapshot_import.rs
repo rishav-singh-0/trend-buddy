@@ -16,10 +16,41 @@ use sha2::{Digest, Sha256, digest::Output};
 use sqlx::postgres::types::PgRange;
 use sqlx::{FromRow, PgConnection, PgPool, Postgres, QueryBuilder};
 
-use crate::market_data::{self, StoredCandle};
-
 mod time_series;
-pub(crate) use time_series::pin_range;
+
+#[derive(Debug, FromRow, PartialEq, Eq)]
+pub(crate) struct StoredCandle {
+    pub(crate) starts_at: DateTime<Utc>,
+    pub(crate) open_price: i64,
+    pub(crate) high_price: i64,
+    pub(crate) low_price: i64,
+    pub(crate) close_price: i64,
+    pub(crate) volume: i64,
+}
+
+async fn read_candles(
+    connection: &mut PgConnection,
+    revision_id: i64,
+    series_id: i64,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> sqlx::Result<Vec<StoredCandle>> {
+    sqlx::query_as::<_, StoredCandle>(
+        r#"
+        SELECT starts_at, open_price, high_price, low_price, close_price, volume
+        FROM historical_candles
+        WHERE snapshot_revision_id = $1 AND series_id = $2
+          AND starts_at >= $3 AND starts_at < $4
+        ORDER BY starts_at
+        "#,
+    )
+    .bind(revision_id)
+    .bind(series_id)
+    .bind(start)
+    .bind(end)
+    .fetch_all(connection)
+    .await
+}
 
 const MINUTE: i64 = 60;
 use trend_buddy_strategy_core::intraday::REGULAR_MINUTES;
@@ -502,7 +533,7 @@ pub async fn publish_archive(
         .keys()
         .copied()
         .collect::<std::collections::BTreeSet<_>>();
-    let rows = market_data::read_candles(
+    let rows = read_candles(
         &mut transaction,
         stored.revision_id,
         stored.series_id,
@@ -863,7 +894,7 @@ async fn read(
 ) -> Result<Json<Snapshot>, ApiError> {
     let mut connection = pool.acquire().await.map_err(database_error)?;
     let (stored, session) = resolve(&mut connection, revision, date).await?;
-    let candles = market_data::read_candles(
+    let candles = read_candles(
         &mut connection,
         stored.revision_id,
         stored.series_id,
@@ -1011,7 +1042,7 @@ pub(crate) async fn backtest_range(
             .await.map_err(database_error)?;
         let sessions: Vec<_> = days.iter().filter_map(RangeDay::session).collect();
         let candles = match (sessions.first(), sessions.last()) {
-            (Some(first), Some(last)) => market_data::read_candles(
+            (Some(first), Some(last)) => read_candles(
                 connection,
                 stored.revision_id,
                 stored.series_id,
@@ -1027,10 +1058,9 @@ pub(crate) async fn backtest_range(
     }
     let start = Session::regular(from).starts_at.max(stored.starts_at);
     let end = Session::regular(to).ends_at.min(stored.ends_at);
-    let mut candles =
-        market_data::read_candles(connection, stored.revision_id, stored.series_id, start, end)
-            .await
-            .map_err(database_error)?;
+    let mut candles = read_candles(connection, stored.revision_id, stored.series_id, start, end)
+        .await
+        .map_err(database_error)?;
     let (sessions, calendar) = if first == last {
         (
             vec![Session {

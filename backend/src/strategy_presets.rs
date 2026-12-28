@@ -16,29 +16,10 @@ struct Preset {
     parameters: DbJson<Map<String, Value>>,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SmaPreset {
-    name: String,
-    fast_period: i16,
-    slow_period: i16,
-}
-
-impl From<Preset> for SmaPreset {
-    fn from(preset: Preset) -> Self {
-        Self {
-            name: preset.name,
-            fast_period: preset.parameters["fastPeriod"].as_f64().unwrap() as i16,
-            slow_period: preset.parameters["slowPeriod"].as_f64().unwrap() as i16,
-        }
-    }
-}
-
 type ApiError = (StatusCode, Json<Value>);
 
 pub fn routes(pool: PgPool) -> Router {
     Router::new()
-        .route("/strategies/sma/presets", get(list_sma).post(create_sma))
         .route(
             "/strategies/{id}/versions/{version}/presets",
             get(list).post(create),
@@ -89,15 +70,6 @@ async fn list(
     Path((id, version)): Path<(String, u32)>,
 ) -> Result<Json<Vec<Preset>>, ApiError> {
     Ok(Json(load(&pool, configurable(&id, version)?).await?))
-}
-
-async fn list_sma(State(pool): State<PgPool>) -> Result<Json<Value>, ApiError> {
-    let presets: Vec<_> = load(&pool, definition(SMA, 1).unwrap())
-        .await?
-        .into_iter()
-        .map(SmaPreset::from)
-        .collect();
-    Ok(Json(json!({ "strategy": SMA, "presets": presets })))
 }
 
 fn validate_name(name: &str) -> Result<&str, ApiError> {
@@ -157,26 +129,6 @@ async fn create(
         StatusCode::CREATED,
         Json(insert(&pool, configurable(&id, version)?, preset).await?),
     ))
-}
-
-async fn create_sma(
-    State(pool): State<PgPool>,
-    Json(preset): Json<SmaPreset>,
-) -> Result<(StatusCode, Json<SmaPreset>), ApiError> {
-    let values = Map::from_iter([
-        ("fastPeriod".into(), Value::from(preset.fast_period)),
-        ("slowPeriod".into(), Value::from(preset.slow_period)),
-    ]);
-    let saved = insert(
-        &pool,
-        definition(SMA, 1).unwrap(),
-        Preset {
-            name: preset.name,
-            parameters: DbJson(values),
-        },
-    )
-    .await?;
-    Ok((StatusCode::CREATED, Json(saved.into())))
 }
 
 async fn update(
@@ -291,11 +243,6 @@ mod tests {
             }
         };
 
-        let (_, legacy) = call("GET", "/api/strategies/sma/presets".into(), Value::Null).await?;
-        assert_eq!(
-            legacy["presets"][1],
-            json!({"name":"Old preset","fastPeriod":4,"slowPeriod":12})
-        );
         let sma_path = format!("/api/strategies/{SMA}/versions/1/presets");
         let (_, sma) = call("GET", sma_path, Value::Null).await?;
         assert_eq!(

@@ -140,8 +140,8 @@ a, summary { color: var(--accent); }
   border-bottom: 1px solid var(--grid);
 }
 
-.muted, dt, .instrument-symbol, .chart-credits { color: var(--quiet); }
-.muted, dt, .chart-credits { font-size: 13px; }
+.muted, dt, .instrument-symbol { color: var(--quiet); }
+.muted, dt { font-size: 13px; }
 .instrument-symbol { font-weight: 500; }
 
 .snapshot-meta {
@@ -218,8 +218,6 @@ button:disabled, button.secondary:disabled { color: var(--quiet); background: va
 .notice p.warning { color: var(--warning); }
 
 .chart { width: 100%; height: clamp(290px, 48vh, 460px); }
-.chart-credits { padding: 6px 16px; border-top: 1px solid var(--grid); }
-.chart-credits a { display: inline-flex; align-items: center; min-height: 42px; }
 .plot-message { padding: 24px 16px; background: var(--shelf); color: var(--quiet); }
 
 .candle-scroll {

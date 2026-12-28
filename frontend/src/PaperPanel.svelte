@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { ProviderSettings } from './provider-settings'
   import KiteActivity from './KiteActivity.svelte'
   import { onMount, tick, untrack } from 'svelte'
   import PaperOrderbook from './PaperOrderbook.svelte'
@@ -100,7 +101,7 @@
   interface Overview { account: Account; playback: Playback; runs: Run[] }
   interface RunResult { account: Account; playback: Playback; run: Run }
 
-  let { onSignedOut }: { onSignedOut: () => void } = $props()
+  let { onSignedOut, providers }: { onSignedOut: () => void; providers: ProviderSettings | null | undefined } = $props()
   let overview = $state.raw<Overview>()
   let historicalRun = $state.raw<Run>()
   let location = $state(window.location.pathname.replace(/\/$/, '').replace(/^\/paper(?=\/|$)/, '/deploy'))
@@ -190,7 +191,7 @@
   let needsLimit = $derived(orderType === 'limit' || orderType === 'stopLimit')
   let needsTrigger = $derived(orderType === 'stopMarket' || orderType === 'stopLimit')
   let brokerStatus = $state('')
-  let executionBroker = $state<'none' | 'zerodha' | 'zerodhaKiteCli'>('none')
+  let executionBroker = $derived(providers?.broker ?? 'none')
   let brokerRequest = 0
 
   async function loadBrokerStatus() {
@@ -219,14 +220,19 @@
     }
   }
 
+  let reviewRequest = 0
+
   async function reviewDraft() {
+    const current = ++reviewRequest
     review = undefined
     reviewError = ''
     try {
-      review = await request<PaperReview>('/review' + reviewQuery, 'POST', selection())
-      strategy = review.strategy
+      const result = await request<PaperReview>('/review' + reviewQuery, 'POST', selection())
+      if (current !== reviewRequest || lifecycle.signal.aborted) return
+      review = result
+      strategy = result.strategy
     } catch (error) {
-      if (!lifecycle.signal.aborted) reviewError = error instanceof SyntaxError
+      if (current === reviewRequest && !lifecycle.signal.aborted) reviewError = error instanceof SyntaxError
         ? 'The saved selection is invalid. Return to Strategies and select it again.'
         : error instanceof Error ? error.message : 'Deployment review is unavailable.'
     }
@@ -526,25 +532,19 @@
     })
   }
 
-  async function loadExecutionBroker() {
-    try {
-      const response = await fetch('/api/settings/providers', { signal: lifecycle.signal, cache: 'no-store' })
-      if (response.ok) executionBroker = (await response.json()).broker
-      if (destination !== executionBroker) destination = 'paper'
-    } catch { /* Keep paper available if broker preferences could not be read. */ }
-  }
+  $effect(() => {
+    const broker = executionBroker
+    if (untrack(() => destination) !== broker) destination = 'paper'
+  })
 
-  function providersChanged() {
-    void loadExecutionBroker()
-    if (startPage && libraryDraft && !replay) void reviewDraft()
-  }
+  $effect(() => {
+    if (providers === undefined || live || !libraryDraft || replay) return
+    if (untrack(() => startPage)) untrack(() => { void reviewDraft() })
+  })
 
   onMount(() => {
-    void loadExecutionBroker()
-    window.addEventListener('provider-settings-saved', providersChanged)
-    lifecycle.signal.addEventListener('abort', () => window.removeEventListener('provider-settings-saved', providersChanged), { once: true })
-    if (live) return
-    if (startPage && libraryDraft) void reviewDraft()
+    if (live) return () => lifecycle.abort()
+    if (startPage && libraryDraft && replay) void reviewDraft()
     void refresh().then(async () => {
       await tick()
       const target = document.getElementById(window.location.hash.slice(1))

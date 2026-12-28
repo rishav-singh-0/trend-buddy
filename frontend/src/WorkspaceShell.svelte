@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, type Snippet } from 'svelte'
+  import type { ProviderSettings } from './provider-settings'
   import WorkspaceIcons from './WorkspaceIcons.svelte'
   import { needsFeedReview, type FeedStatus, type RunStatus } from './paper-runs'
 
@@ -9,7 +10,7 @@
     authenticated: boolean
     onSignedOut: () => void
     account: Snippet
-    children: Snippet
+    children: Snippet<[ProviderSettings | null | undefined]>
   } = $props()
 
   const navigation = [
@@ -42,12 +43,7 @@
   let broker = $state<Broker>('loading')
   let brokerError = $state('')
   let brokerBusy = $state(false)
-  type ProviderSettings = {
-    live: 'none' | 'upstox' | 'zerodha' | 'zerodhaKiteCli'
-    historical: 'assigned' | 'zerodha' | 'upstox' | 'yfinance' | 'zerodhaKiteCli'
-    yfinanceFallback: boolean
-    broker: 'none' | 'zerodha' | 'zerodhaKiteCli'
-  }
+  let confirmedProviders = $state.raw<ProviderSettings | null>()
   let providers = $state<ProviderSettings>()
   let providerNotice = $state('')
   let providerBusy = $state(false)
@@ -57,10 +53,16 @@
       const response = await fetch('/api/settings/providers', { signal, cache: 'no-store' })
       if (response.status === 401) onSignedOut()
       if (!response.ok) throw new Error()
-      providers = await response.json()
+      const saved: ProviderSettings = await response.json()
+      if (signal?.aborted) return
+      confirmedProviders = saved
+      providers = { ...saved }
       providerNotice = ''
     } catch {
-      if (!signal?.aborted) providerNotice = 'Could not load provider settings.'
+      if (!signal?.aborted) {
+        confirmedProviders = null
+        providerNotice = 'Could not load provider settings.'
+      }
     }
   }
 
@@ -75,9 +77,10 @@
       })
       if (response.status === 401) onSignedOut()
       if (!response.ok) throw new Error()
-      providers = await response.json()
+      const saved: ProviderSettings = await response.json()
+      confirmedProviders = saved
+      providers = { ...saved }
       providerNotice = 'Provider settings saved.'
-      window.dispatchEvent(new Event('provider-settings-saved'))
     } catch {
       providerNotice = 'Could not save provider settings.'
     } finally {
@@ -329,7 +332,7 @@
         {/if}
       </header>
       <main class="content workspace-content" id="workspace-main" aria-label={page}>
-        {@render children()}
+        {@render children(confirmedProviders)}
       </main>
     </div>
   </div>

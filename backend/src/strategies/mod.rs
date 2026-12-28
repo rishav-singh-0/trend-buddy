@@ -13,13 +13,17 @@ use trend_buddy_strategy_core::settings::{CATALOG, Definition};
 
 mod discovered;
 pub(crate) mod recorded_entry;
-pub(crate) use discovered::{CLOSE_BUILDS, DISCOVERED, HISTORICAL};
+pub(crate) use discovered::{CLOSE_BUILDS, HISTORICAL};
 
 pub(crate) const SMA: &str = "infosys-sma-cross-v1";
 
+pub(crate) fn scheduled_backtests()
+-> impl Iterator<Item = &'static trend_buddy_strategy_core::scheduled_close::CloseBacktest> {
+    CLOSE_BUILDS.iter().map(|&(_, strategy)| strategy)
+}
+
 fn catalog() -> impl Iterator<Item = &'static Definition> {
-    DISCOVERED
-        .iter()
+    scheduled_backtests()
         .map(|strategy| &strategy.definition)
         .chain(HISTORICAL.iter().map(|item| item.definition))
         .chain(CATALOG)

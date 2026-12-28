@@ -29,7 +29,6 @@ fn main() {
         .collect::<Vec<_>>();
     entries.sort();
     let mut modules = String::new();
-    let mut scheduled = String::new();
     let mut historical = String::new();
     let mut builds = String::new();
     println!("cargo:rerun-if-changed=Cargo.lock");
@@ -61,7 +60,6 @@ fn main() {
                 "(\"{:016x}\", &strategy_{index}::backtest::BACKTEST),\n",
                 hash.finish()
             ));
-            scheduled.push_str(&format!("&strategy_{index}::backtest::BACKTEST,\n"));
         }
         if has_historical {
             historical.push_str(&format!(
@@ -70,8 +68,7 @@ fn main() {
         }
     }
     modules.push_str(&format!(
-        "pub(crate) const DISCOVERED: &[&CloseBacktest] = &[{scheduled}];\n\
-         pub(crate) const CLOSE_BUILDS: &[(&str, &CloseBacktest)] = &[{builds}];\n\
+        "pub(crate) const CLOSE_BUILDS: &[(&str, &CloseBacktest)] = &[{builds}];\n\
          pub(crate) const HISTORICAL: &[&HistoricalBacktest] = &[{historical}];\n"
     ));
     fs::write(

@@ -28,6 +28,8 @@ Open [the dashboard](http://localhost:8766/), [the design guide](http://localhos
 
 ## Shared components
 
+Five preview stylesheets link to their canonical copies in [the app styles](../frontend/src/design/). Run the preview from the repository checkout so those links resolve.
+
 - [components.js](components.js) defines the `<trend-shell page="…">` element and exports markup helpers for cards, status pills, list rows, and dialogs.
 - [components.css](components.css) defines the base tokens and styles for cards, controls, dialogs, grids, and lists.
 - [shell.css](shell.css) styles the shared sidebar, page navigation, top bar, and dropdowns.
