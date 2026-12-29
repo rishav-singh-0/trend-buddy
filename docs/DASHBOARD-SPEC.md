@@ -25,10 +25,10 @@ The default view uses the latest portfolio snapshot, all asset types, all holdin
 
 | Control | Behavior |
 | --- | --- |
-| Snapshot, additional assets, and **Filter** | Open the holdings filter dialog with the applied selection. Offer available snapshot dates, Equity, Debt, Mutual funds, Cash, and All terms, Long term, Mid term, Short term, or Untagged. **Apply filters** commits the draft. **Reset** restores the default draft for the dialog. **Cancel** or Escape discards the draft. |
-| Equity and Debt | Toggle the corresponding asset type immediately. A count on the additional-assets control reflects whether Mutual funds and Cash are included. |
+| Snapshot, additional assets, and **Filter** | Open the holdings filter dialog with the applied selection. Offer available snapshot dates, Equity, Debt, Mutual funds, Cash, Unclassified, and All terms, Long term, Mid term, Short term, or Untagged. **Apply filters** commits the draft. **Reset** restores the default draft for the dialog. **Cancel** or Escape discards the draft. |
+| Equity and Debt | Toggle the corresponding asset type immediately. A count on the additional-assets control reflects how many other groups are included. |
 | **Current** and **Invested** | Switch the calculation basis for the whole breakdown. Current uses values as of the selected snapshot. Invested uses invested amounts recorded for that snapshot. |
-| **Include stocks from mutual funds** | Include weighted fund constituents in stock exposure. Disable the control when the filtered holdings contain no mutual funds. Preserve the trader's choice as they change filters. |
+| **Include stocks from mutual funds** | Include weighted fund constituents in stock exposure. Disable the control when none of the filtered funds have constituent weights. Preserve the trader's choice as they change filters. |
 
 Show the selected date, matching holding count, horizon, asset selection, and basis. Apply the same filtered holding set and basis to all breakdown panels. A selection with no matching holdings is valid.
 
@@ -63,4 +63,12 @@ Default the order date range to the latest paper session with orders. The date f
 
 ## Data dependency
 
-Production needs a holding account snapshot source with dated holding amounts, asset types, horizon tags, stock classifications, and available fund constituent weights. Zerodha is the first connected broker for holdings; the connection does not require the app to use Zerodha for market data. The sources of historical snapshots, classifications, and constituent weights remain open. Paper runs, orders, and backtests use their own application records, not the connected broker's order history.
+Build portfolio history from successful Zerodha holdings syncs going forward. Keep the existing sync when Dashboard or Portfolio opens; do not add a background job. The first release does not reconstruct earlier holdings or support manual snapshot imports. The holdings connection does not require the app to use Zerodha for market data.
+
+Keep one snapshot per Zerodha account per India calendar day, using the latest successful sync that day. Kite Connect and Kite CLI share history when Zerodha reports the same account ID. Keep existing saved observations from both connection methods at their original sync times; if they fall on the same date for the same account, keep the later one. Show the actual sync time, not an end-of-day valuation time. A failed sync does not change history. When connected, show only the connected account's history. When disconnected, show the most recently synced Zerodha account's history; never combine accounts.
+
+Classify instruments by ISIN using a current reference catalog: asset type, and market-cap band and sector where applicable. Use [AMFI's published market-cap bands](https://www.amfiindia.com/otherdata/categorisation-of-stocks) and the [NSE sector taxonomy](https://betanseapi.nseindia.com/static/products-services/industry-classification) with verified instrument mappings. Record the source date on the reference input; apply the same current catalog to every holdings date. Show missing classifications as **Unclassified** rather than assuming equity. Holding horizon is a trader tag, not an instrument classification.
+
+Offer fund look-through only where constituent weights are available, and do not present missing weights as zero exposure. The production source for constituent weights remains open.
+
+Paper runs, orders, and backtests use their own application records, not the connected broker's order history.

@@ -20,7 +20,7 @@ test('fund look-through increases stock exposure without changing allocation or 
   strictEqual(direct.stockTotal, 50_000)
   strictEqual(lookThrough.stockTotal, 60_000)
   deepStrictEqual(lookThrough.sectors, [['Technology', 60_000]])
-  deepStrictEqual(lookThrough.allocation, [['Equity', 50_000], ['Debt', 0], ['Mutual funds', 50_000], ['Cash', 0]])
+  deepStrictEqual(lookThrough.allocation, [['Equity', 50_000], ['Debt', 0], ['Mutual funds', 50_000], ['Cash', 0], ['Unclassified', 0]])
   strictEqual(lookThrough.largest, 50_000)
   strictEqual(lookThrough.total, 100_000)
 })
@@ -37,4 +37,17 @@ test('an asset filter can leave valid holdings with no stock exposure', () => {
   strictEqual(view.total, 10_000)
   strictEqual(view.stockTotal, 0)
   strictEqual(view.hasFunds, false)
+  strictEqual(view.hasUnclassifiedExposure, false)
+})
+
+test('unclassified instruments count toward allocation without becoming stocks', () => {
+  const unclassified: PortfolioSnapshot = {
+    date: snapshot.date,
+    holdings: [{ symbol: 'Unmatched', asset: 'unknown', horizon: 'untagged', invested: 70, current: 100 }],
+  }
+  const view = holdingsView(unclassified, { ...all, assets: ['unknown'] }, 'current', false)
+  strictEqual(view.stockTotal, 0)
+  strictEqual(view.total, 100)
+  strictEqual(view.hasUnclassifiedExposure, true)
+  deepStrictEqual(view.allocation.at(-1), ['Unclassified', 100])
 })

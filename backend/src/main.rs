@@ -99,6 +99,7 @@ async fn main() -> Result<()> {
     let bind_host = env::var("BIND_HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let auth = auth::Auth::from_env()?;
     let broker = broker::Zerodha::from_env()?;
+    let classifications = broker::InstrumentClassifications::from_env()?;
     let pool = PgPoolOptions::new()
         .acquire_timeout(Duration::from_secs(5))
         .connect(&database_url)
@@ -115,7 +116,7 @@ async fn main() -> Result<()> {
     let listener = TcpListener::bind((bind_host.as_str(), port))
         .await
         .context("Could not bind the HTTP listener")?;
-    let mut router = app(pool, auth);
+    let mut router = app(pool, auth).layer(Extension(classifications));
     if let Some(broker) = broker {
         router = router.layer(Extension(broker));
     }

@@ -1,7 +1,8 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use axum::extract::{Query, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{Next, from_fn};
@@ -89,6 +90,65 @@ struct Holdings {
     fetched_at: DateTime<Utc>,
     cached: bool,
     holdings: Vec<Holding>,
+    history: Vec<DatedHoldings>,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+struct DatedHoldings {
+    date: chrono::NaiveDate,
+    fetched_at: DateTime<Utc>,
+    holdings: DbJson<Vec<Holding>>,
+    #[serde(skip)]
+    broker: String,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InstrumentClassifications {
+    source_date: Option<chrono::NaiveDate>,
+    instruments: BTreeMap<String, InstrumentClassification>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct InstrumentClassification {
+    asset: AssetType,
+    cap: Option<MarketCap>,
+    sector: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum AssetType {
+    Equity,
+    Debt,
+    Fund,
+    Cash,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+enum MarketCap {
+    #[serde(rename = "Large cap")]
+    Large,
+    #[serde(rename = "Mid cap")]
+    Mid,
+    #[serde(rename = "Small cap")]
+    Small,
+}
+
+impl InstrumentClassifications {
+    pub(crate) fn from_env() -> Result<Arc<Self>> {
+        let Some(path) = setting("PORTFOLIO_CLASSIFICATIONS_FILE")? else {
+            return Ok(Arc::new(Self::default()));
+        };
+        let data = std::fs::read(path).context("Could not read portfolio classifications")?;
+        let catalog: Self =
+            serde_json::from_slice(&data).context("Invalid portfolio classifications")?;
+        if catalog.source_date.is_none() {
+            bail!("Portfolio classifications require a sourceDate");
+        }
+        Ok(Arc::new(catalog))
+    }
 }
 
 #[derive(Serialize)]
@@ -146,10 +206,21 @@ pub(crate) fn routes(pool: PgPool) -> Router {
         .route("/broker/zerodha-kite-cli/holdings", get(cli_holdings))
         .route("/broker/zerodha-kite-cli/orders", get(cli_orders))
         .route("/broker/zerodha-kite-cli/trades", get(cli_trades))
+        .route("/broker/portfolio/classifications", get(classifications))
         .with_state(pool)
         .layer(from_fn(|request: Request, next: Next| async move {
             private(next.run(request).await)
         }))
+}
+
+async fn classifications(
+    catalog: Option<Extension<Arc<InstrumentClassifications>>>,
+) -> Json<InstrumentClassifications> {
+    Json(
+        catalog
+            .map(|Extension(catalog)| (*catalog).clone())
+            .unwrap_or_default(),
+    )
 }
 
 async fn connect(broker: Broker, lease: Lease) -> Result<Json<Connect>, StatusCode> {
@@ -291,11 +362,11 @@ async fn holdings(
                     Ok(holdings) => return save_holdings(&pool, ZERODHA, &account, holdings).await,
                     Err(error) => error,
                 };
-            return saved_holdings(&pool, ZERODHA, Some(&account), error).await;
+            return saved_holdings(&pool, Some(&account), error).await;
         }
-        return saved_holdings(&pool, ZERODHA, None, StatusCode::CONFLICT).await;
+        return saved_holdings(&pool, None, StatusCode::CONFLICT).await;
     }
-    saved_holdings(&pool, ZERODHA, None, StatusCode::SERVICE_UNAVAILABLE).await
+    saved_holdings(&pool, None, StatusCode::SERVICE_UNAVAILABLE).await
 }
 
 #[derive(Deserialize)]
@@ -326,20 +397,14 @@ fn cli_status_code(error: kite_cli::Error) -> StatusCode {
 }
 
 async fn cli_holdings(State(pool): State<PgPool>) -> Result<Json<Holdings>, StatusCode> {
-    let account: Profile = kite_cli::get("/user/profile", &[])
-        .await
-        .map_err(cli_status_code)?;
+    let account: Profile = match kite_cli::get("/user/profile", &[]).await {
+        Ok(account) => account,
+        Err(error @ kite_cli::Error::Unavailable) => return Err(cli_status_code(error)),
+        Err(error) => return saved_holdings(&pool, None, cli_status_code(error)).await,
+    };
     match kite_cli::get("/portfolio/holdings", &[]).await {
         Ok(rows) => save_holdings(&pool, KITE_CLI, &account.user_id, rows).await,
-        Err(error) => {
-            saved_holdings(
-                &pool,
-                KITE_CLI,
-                Some(&account.user_id),
-                cli_status_code(error),
-            )
-            .await
-        }
+        Err(error) => saved_holdings(&pool, Some(&account.user_id), cli_status_code(error)).await,
     }
 }
 
@@ -390,39 +455,51 @@ async fn save_holdings(
     sqlx::query(
         "INSERT INTO broker_portfolio_snapshots (broker, broker_account, fetched_at, holdings)
          VALUES ($1, $2, $3, $4)
-         ON CONFLICT (broker, broker_account) DO UPDATE SET
-             fetched_at = EXCLUDED.fetched_at, holdings = EXCLUDED.holdings
+         ON CONFLICT (broker_account, snapshot_date) DO UPDATE SET
+             broker = EXCLUDED.broker, fetched_at = EXCLUDED.fetched_at, holdings = EXCLUDED.holdings
          WHERE broker_portfolio_snapshots.fetched_at <= EXCLUDED.fetched_at",
     )
     .bind(broker.0)
     .bind(account)
     .bind(fetched_at)
-    .bind(DbJson(&holdings))
+    .bind(DbJson(holdings))
     .execute(pool)
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(holdings_response(broker.1, fetched_at, false, holdings))
+    let mut response =
+        saved_holdings(pool, Some(account), StatusCode::INTERNAL_SERVER_ERROR).await?;
+    response.cached = false;
+    Ok(response)
 }
 
 async fn saved_holdings(
     pool: &PgPool,
-    broker: (&'static str, &'static str),
     account: Option<&str>,
     missing: StatusCode,
 ) -> Result<Json<Holdings>, StatusCode> {
-    let (fetched_at, DbJson(holdings)) =
-        sqlx::query_as::<_, (DateTime<Utc>, DbJson<Vec<Holding>>)>(
-            "SELECT fetched_at, holdings FROM broker_portfolio_snapshots
-         WHERE broker = $1 AND ($2::text IS NULL OR broker_account = $2)
-         ORDER BY fetched_at DESC, broker_account LIMIT 1",
-        )
-        .bind(broker.0)
-        .bind(account)
-        .fetch_optional(pool)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(missing)?;
-    Ok(holdings_response(broker.1, fetched_at, true, holdings))
+    let mut snapshots = sqlx::query_as::<_, DatedHoldings>(
+        "SELECT snapshot_date AS date, fetched_at, holdings, broker
+         FROM broker_portfolio_snapshots
+         WHERE broker_account = COALESCE($1, (
+             SELECT broker_account FROM broker_portfolio_snapshots
+             ORDER BY fetched_at DESC, broker_account LIMIT 1
+         ))
+         ORDER BY snapshot_date DESC",
+    )
+    .bind(account)
+    .fetch_all(pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .into_iter();
+    let latest = snapshots.next().ok_or(missing)?;
+    let broker = if latest.broker == KITE_CLI.0 {
+        KITE_CLI.1
+    } else {
+        ZERODHA.1
+    };
+    let mut response = holdings_response(broker, latest.fetched_at, true, latest.holdings.0);
+    response.history = snapshots.collect();
+    Ok(response)
 }
 
 fn holdings_response(
@@ -437,6 +514,7 @@ fn holdings_response(
         fetched_at,
         cached,
         holdings,
+        history: Vec::new(),
     })
 }
 
@@ -483,6 +561,46 @@ mod tests {
     #[ignore = "requires a TimescaleDB DATABASE_URL with permission to create test databases"]
     async fn holds_last_successful_snapshot_when_broker_is_unavailable(pool: PgPool) {
         broker_flow(Some(pool)).await;
+    }
+
+    #[sqlx::test]
+    #[ignore = "requires a TimescaleDB DATABASE_URL with permission to create test databases"]
+    async fn reads_one_india_day_per_zerodha_account_across_connections(pool: PgPool) {
+        sqlx::query(
+            "INSERT INTO broker_portfolio_snapshots (broker, broker_account, fetched_at, holdings)
+             VALUES ('zerodha', 'merged', '2026-12-01T18:29:59Z', '[]'),
+                    ('zerodha-kite-cli', 'merged', '2026-12-01T18:30:00Z', '[]'),
+                    ('zerodha', 'other', '2026-12-03T12:00:00Z', '[]')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let merged = saved_holdings(&pool, Some("merged"), StatusCode::CONFLICT)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(merged.broker, KITE_CLI.1);
+        assert_eq!(merged.history.len(), 1);
+        assert_eq!(merged.history[0].date.to_string(), "2026-12-01");
+        let disconnected = saved_holdings(&pool, None, StatusCode::CONFLICT)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(disconnected.broker, ZERODHA.1);
+        assert!(disconnected.history.is_empty());
+
+        let first = save_holdings(&pool, ZERODHA, "today", vec![])
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(first.broker, ZERODHA.1);
+        let cli = save_holdings(&pool, KITE_CLI, "today", vec![])
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(cli.broker, KITE_CLI.1);
+        assert!(cli.history.is_empty());
     }
 
     async fn broker_flow(pool: Option<PgPool>) {
@@ -598,13 +716,7 @@ mod tests {
             );
             assert_eq!(saved.holdings[0].symbol, "INFY");
             assert!(matches!(
-                saved_holdings(
-                    pool,
-                    ZERODHA,
-                    Some("another-account"),
-                    StatusCode::BAD_GATEWAY
-                )
-                .await,
+                saved_holdings(pool, Some("another-account"), StatusCode::BAD_GATEWAY).await,
                 Err(StatusCode::BAD_GATEWAY)
             ));
 

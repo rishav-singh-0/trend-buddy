@@ -233,7 +233,27 @@ Submit orders from the production host's [registered static outbound IP](https:/
 
 The private API exposes `GET /api/broker/zerodha` for connection status, `POST /api/broker/zerodha/connect` to return the Kite login URL, and `DELETE /api/broker/zerodha` to revoke the session. Navigate to the returned URL from the signed-in workspace.
 
-`GET /api/broker/zerodha/holdings` persists the latest successful demat holdings fetch in the database, keyed by broker and broker account. The response includes the broker, fetch time (not a valuation timestamp), and whether the response uses saved data. An empty successful fetch replaces the previous holdings; a failed fetch does not. During a refresh failure, use only the connected account's saved holdings. With no session, return the most recently synced holdings for the broker, if any. Disconnect, session expiry, and restart do not delete saved holdings or imply that they are live. Do not persist broker tokens with holdings. This does not add historical snapshots, funds balances, open positions, broker orders, market data, classifications, or fund weights.
+The Kite Connect and Kite CLI holdings endpoints persist the latest successful demat holdings fetch per Zerodha account and India calendar date. They share history using Zerodha's account ID and keep the original timestamps of existing saved observations. The response keeps the latest holdings, source, fetch time (not a valuation timestamp), and cached flag at the top level, with earlier dates in `history`. An empty successful fetch is valid; a failed fetch does not replace it. A refresh failure for a known account reads only that account's history; when disconnected, read the most recently synced Zerodha account. Do not persist broker tokens with holdings.
+
+The session-protected `GET /api/broker/portfolio/classifications` returns the current ISIN catalog for both connection methods. Set `PORTFOLIO_CLASSIFICATIONS_FILE` to the reference JSON file on the backend, readable inside the container when using Compose. The backend loads the file at startup, so restart it when replacing the catalog. Example format (not a production dataset):
+
+```json
+{
+  "sourceDate": "2026-12-01",
+  "instruments": {
+    "INE009A01021": { "asset": "equity", "cap": "Large cap", "sector": "Information Technology" }
+  }
+}
+```
+
+Asset types are `equity`, `debt`, `fund`, and `cash`; cap bands are `Large cap`, `Mid cap`, and `Small cap`. Omit cap or sector if unavailable or inapplicable. If no catalog is configured, holdings still load and appear as Unclassified. This does not add new broker balances or holdings feeds, or supply fund constituent weights.
+
+For Compose, add the [portfolio override](../compose.portfolio.yaml) after the local or production Compose file, and set `PORTFOLIO_CLASSIFICATIONS_HOST_FILE` to the absolute path of the catalog on the Docker host. The override mounts the file read-only and sets its container path. Keep the override on subsequent app recreations. With the local app image built and TimescaleDB healthy, apply or refresh the catalog:
+
+```sh
+PORTFOLIO_CLASSIFICATIONS_HOST_FILE=/absolute/path/to/catalog.json \
+  docker compose -f compose.yaml -f compose.portfolio.yaml up -d --no-deps --no-build --force-recreate app
+```
 
 ## Shared contracts
 

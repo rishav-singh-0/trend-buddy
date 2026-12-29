@@ -1,4 +1,4 @@
-export const assets = { equity: 'Equity', debt: 'Debt', fund: 'Mutual funds', cash: 'Cash' }
+export const assets = { equity: 'Equity', debt: 'Debt', fund: 'Mutual funds', cash: 'Cash', unknown: 'Unclassified' }
 export const horizons = { all: 'All terms', long: 'Long term', mid: 'Mid term', short: 'Short term', untagged: 'Untagged' }
 export type Asset = keyof typeof assets
 export type Horizon = keyof typeof horizons
@@ -46,5 +46,7 @@ export function holdingsView(snapshot: PortfolioSnapshot | undefined, filters: F
     allocation: (Object.keys(assets) as Asset[]).map(asset =>
       [assets[asset], sum(rows.filter(row => row.asset === asset).map(row => row[basis]))] as const),
     largest: positions[0] ?? 0, topFive: sum(positions.slice(0, 5)), hasFunds: rows.some(row => row.asset === 'fund'),
+    hasFundWeights: rows.some(row => row.asset === 'fund' && row.constituents?.length),
+    hasUnclassifiedExposure: rows.some(row => row.asset === 'unknown' && row[basis] > 0),
   }
 }
