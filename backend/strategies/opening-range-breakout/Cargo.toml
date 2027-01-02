@@ -11,3 +11,8 @@ serde_json.workspace = true
 chrono.workspace = true
 serde.workspace = true
 trend-buddy-strategy-core = { path = "../core" }
+nautilus-backtest = "=0.71.0"
+nautilus-common = "=0.71.0"
+nautilus-execution = "=0.71.0"
+nautilus-model = "=0.71.0"
+nautilus-trading = "=0.71.0"

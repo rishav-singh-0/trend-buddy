@@ -8,8 +8,7 @@ use serde_json::json;
 use trend_buddy_strategy_core::{
     Decision,
     intraday::{
-        BAR_MINUTES, Bar, LAST_FLATTEN_MINUTE, Opening, Position, REGULAR_MINUTES,
-        SESSION_OPEN_MINUTE, Setup, manage,
+        BAR_MINUTES, Bar, LAST_FLATTEN_MINUTE, Opening, REGULAR_MINUTES, SESSION_OPEN_MINUTE, Setup,
     },
     settings::{Settings, VOLUME_LOOKBACK},
 };
@@ -216,12 +215,6 @@ fn prepare(input: HistoricalInput) -> anyhow::Result<HistoryPlan> {
     })
 }
 
-struct Holding {
-    shares: u64,
-    stop: f64,
-    target: f64,
-}
-
 fn feature(c: NativeCandle, minute: u16, prior_volumes: Vec<f64>) -> Bar {
     Bar {
         minute,
@@ -234,7 +227,7 @@ fn feature(c: NativeCandle, minute: u16, prior_volumes: Vec<f64>) -> Bar {
     }
 }
 
-fn fill(
+pub(super) fn fill(
     time: i64,
     side: NativeSide,
     price_paise: u64,
@@ -254,7 +247,7 @@ fn fill(
     }
 }
 
-fn note(reason: &str) -> NativeEvent {
+pub(super) fn note(reason: &str) -> NativeEvent {
     NativeEvent::Skipped {
         required_candles: 0,
         consecutive_candles: 0,
@@ -271,9 +264,7 @@ fn simulate(
     volume_filter: bool,
 ) -> anyhow::Result<Vec<NativeFrame>> {
     let mut frames = Vec::new();
-    let mut positions = (0..stocks.len())
-        .map(|_| None::<Holding>)
-        .collect::<Vec<_>>();
+    let mut native = super::native::Replay::new(stocks, costs, cash)?;
     let mut marks = vec![0; stocks.len()];
     let symbols = stocks
         .iter()
@@ -319,22 +310,14 @@ fn simulate(
                 });
             };
             for i in 0..stocks.len() {
-                if positions[i].is_some() && (minute >= flatten || !traded[i]) {
+                if native.shares(i) > 0 && (minute >= flatten || !traded[i]) {
                     ensure!(
                         !days[i].action,
                         "{}: failed exit carried into a corporate action",
                         symbols[i]
                     );
                     if let Some(c) = days[i].minutes[minute].filter(|c| c.volume > 0) {
-                        close(
-                            &mut positions[i],
-                            &mut cash,
-                            c.open_paise,
-                            costs,
-                            time,
-                            i,
-                            &mut record,
-                        )?;
+                        native.replay(i, c, false, None, &mut cash, &mut record)?;
                         if minute < flatten {
                             traded[i] = true;
                         }
@@ -346,7 +329,7 @@ fn simulate(
             if minute % usize::from(BAR_MINUTES) == 0 && minute < flatten {
                 let mut candidates = Vec::new();
                 for (i, setup) in setups.iter_mut().enumerate() {
-                    if traded[i] || positions[i].is_some() {
+                    if traded[i] || native.shares(i) > 0 {
                         continue;
                     }
                     setup.entries_today = entries;
@@ -381,22 +364,17 @@ fn simulate(
                         prior_volumes: days[i].history[slot].clone(),
                     });
                     match evaluate_setup(setup, settings, volume_filter) {
-                        Decision::Enter { trades } => {
-                            let trade = &trades[0];
+                        Decision::Enter { mut trades } => {
+                            let mut trade = trades.remove(0);
                             let shares = trade.legs[0]
                                 .quantity
                                 .min(cash.saturating_sub(costs.charge_paise) / ask);
                             if shares == 0 {
                                 continue;
                             }
-                            cash -= shares * ask + costs.charge_paise;
+                            trade.legs[0].quantity = shares;
+                            native.replay(i, c, false, Some(trade), &mut cash, &mut record)?;
                             entries += 1;
-                            positions[i] = Some(Holding {
-                                shares,
-                                stop: trade.stop.context("No breakout stop")? * 100.0,
-                                target: trade.target.context("No breakout target")? * 100.0,
-                            });
-                            record(i, fill(time, NativeSide::Buy, ask, shares, costs));
                         }
                         Decision::Skip { reason } | Decision::Hold { reason } => {
                             record(i, note(reason))
@@ -410,32 +388,8 @@ fn simulate(
                     if let Some(bar) = days[i].five[slot] {
                         let slot_minute =
                             SESSION_OPEN_MINUTE + (slot * usize::from(BAR_MINUTES)) as u16;
-                        if let Some(position) = &positions[i] {
-                            let traded_through = bar.high_paise as f64 > position.target
-                                && bar.volume >= position.shares;
-                            let view = feature(bar, slot_minute, Vec::new());
-                            if let Decision::PriceExit { reason, price, .. } =
-                                manage(Position::long(
-                                    symbols[i].clone(),
-                                    position.stop,
-                                    position.target,
-                                    view,
-                                    traded_through && bar.volume > 0,
-                                ))
-                            {
-                                if bar.volume > 0 {
-                                    record(i, note(reason));
-                                    close(
-                                        &mut positions[i],
-                                        &mut cash,
-                                        price.floor() as u64,
-                                        costs,
-                                        time + 60,
-                                        i,
-                                        &mut record,
-                                    )?;
-                                }
-                            }
+                        if native.shares(i) > 0 && bar.volume > 0 {
+                            native.replay(i, bar, true, None, &mut cash, &mut record)?;
                         }
                         let setup = &mut setups[i];
                         if setup.bars.len() == slot {
@@ -458,7 +412,7 @@ fn simulate(
                     StockFrame {
                         symbol: symbols[i].clone(),
                         candle,
-                        shares: positions[i].as_ref().map_or(0, |p| p.shares),
+                        shares: native.shares(i),
                     }
                 })
                 .collect::<Vec<_>>();
@@ -486,24 +440,8 @@ fn simulate(
             });
         }
     }
+    native.finish()?;
     Ok(frames)
-}
-
-fn close(
-    position: &mut Option<Holding>,
-    cash: &mut u64,
-    reference: u64,
-    costs: NativeCosts,
-    time: i64,
-    index: usize,
-    record: &mut impl FnMut(usize, NativeEvent),
-) -> anyhow::Result<()> {
-    let (bid, _) = costs.bid_ask(reference)?;
-    let shares = position.take().context("Missing breakout position")?.shares;
-    let value = shares.checked_mul(bid).context("Sale proceeds overflow")? - costs.charge_paise;
-    *cash = cash.checked_add(value).context("Cash overflow")?;
-    record(index, fill(time, NativeSide::Sell, bid, shares, costs));
-    Ok(())
 }
 
 #[cfg(test)]
