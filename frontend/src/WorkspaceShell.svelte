@@ -19,7 +19,6 @@
     { name: 'Strategies', href: '/strategies', icon: 'strategies' },
     { name: 'Backtests', href: '/backtests', icon: 'backtests' },
     { name: 'Deploy', href: '/deploy', icon: 'paper' },
-    { name: 'Market Data', href: '/market-data', icon: 'market-data' },
   ]
   const themeKey = 'trend-buddy-theme'
   const sidebarKey = 'trend-buddy-content:sidebar'

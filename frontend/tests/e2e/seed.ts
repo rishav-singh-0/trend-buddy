@@ -22,8 +22,14 @@ export default async function seed(config: FullConfig) {
     expect(saved.ok()).toBe(true)
 
     for (const symbol of ['TITAN', 'INFY', 'TCS']) {
-      const days = [firstDay, secondDay].map(sessionDate => ({ sessionDate, kind: 'regular' }))
-      const sessions = days.map(({ sessionDate }) => {
+      const days = [
+        ...['22', '23', '24', '25', '26', '27', '28', '29'].map(day => `2025-12-${day}`),
+        firstDay, secondDay,
+      ].map(sessionDate => ({
+        sessionDate,
+        kind: ['2025-12-25', '2025-12-27', '2025-12-28'].includes(sessionDate) ? 'closed' : 'regular',
+      }))
+      const sessions = days.filter(day => day.kind === 'regular').map(({ sessionDate }) => {
         const openTime = Date.parse(sessionDate + 'T09:15:00+05:30') / 1000
         const count = symbol === 'TCS' && sessionDate === secondDay ? 0 : 375
         const candles = Array.from({ length: count }, (_, index) => {

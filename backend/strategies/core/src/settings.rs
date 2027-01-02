@@ -64,6 +64,8 @@ pub enum Timeframe {
     Minute,
     #[serde(rename = "5m")]
     FiveMinutes,
+    #[serde(rename = "15m")]
+    FifteenMinutes,
     #[serde(rename = "1h")]
     Hour,
     #[serde(rename = "1d")]
@@ -72,9 +74,10 @@ pub enum Timeframe {
     Week,
 }
 impl Timeframe {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Minute,
         Self::FiveMinutes,
+        Self::FifteenMinutes,
         Self::Hour,
         Self::Day,
         Self::Week,

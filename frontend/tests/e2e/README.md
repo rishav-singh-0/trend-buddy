@@ -35,10 +35,16 @@ known fixture outcomes, not the internal shape of the application.
 
 The backtest matrix crosses stock pool, selection method, candle interval, and
 date range for the reference crossover strategy. Intervals the product does
-not yet support are acceptance gaps, not skipped cases. The two-session
-crossover fixture follows the strategy card's stated session cutoff: one
-share bought at ₹104 and closed at ₹105 per symbol per session. The automated
-paper tests are separate from an actual provider connectivity check.
+not yet support are acceptance gaps, not skipped cases. The crossover fixture
+uses no charges. Each symbol buys at ₹104 and closes at
+₹105 at the backtest cutoff. In the two-session run, the first position
+carries overnight and sells at ₹99 after the next morning's downward
+crossover, before the second buy. The automated paper tests are separate from
+an actual provider connectivity check.
+
+Weekly scenarios cover a complete Monday–Sunday week with a declared holiday.
+They verify that a signal evaluation appears at the last trading close and
+that a date range with no complete week is rejected.
 
 ### Real provider smoke check
 

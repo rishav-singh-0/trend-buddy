@@ -62,6 +62,16 @@ struct Stock {
     symbol: String,
     #[serde(default)]
     revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    warmup: Option<WarmupPin>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WarmupPin {
+    revision: String,
+    from: NaiveDate,
+    to: NaiveDate,
 }
 
 #[derive(FromRow, Serialize)]
@@ -330,6 +340,9 @@ async fn enqueue_with_provider(
             return Err(invalid("A stock may appear only once in the stock pool"));
         }
         stock.revision.make_ascii_lowercase();
+        if expected_build.is_none() {
+            stock.warmup = None;
+        }
     }
     let build = build().await.map_err(internal)?;
     if expected_build.is_some_and(|expected| expected != build) {

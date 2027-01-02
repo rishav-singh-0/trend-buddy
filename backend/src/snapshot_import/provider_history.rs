@@ -4,7 +4,7 @@ use tokio::{sync::Mutex, time::Instant};
 use anyhow::{Context, ensure};
 use serde_json::Value;
 
-use super::time_series::{IndexedDay, complete_calendar, complete_observations, pin_range};
+use super::time_series::{IndexedDay, complete_calendar, observations, pin_range};
 use super::*;
 use crate::{
     broker::Zerodha,
@@ -39,8 +39,8 @@ pub(crate) async fn pin_history(
     .flatten()
     {
         let result = match provider {
-            History::Assigned => pin_range(connection, stock, from, to, None).await,
-            _ => pin_download(connection, stock, from, to, provider, broker).await,
+            History::Assigned => pin_range(connection, stock, from, to, None, false).await,
+            _ => pin_download(connection, stock, from, to, provider, broker, false).await,
         };
         match result {
             Ok(revision) => return Ok(revision),
@@ -68,6 +68,56 @@ pub(crate) async fn pin_history(
     Err(error)
 }
 
+// The scored pin selects the source. Warm-up never triggers provider fallback.
+pub(crate) async fn pin_warmup(
+    connection: &mut PgConnection,
+    snapshot: &StoredSnapshot,
+    from: NaiveDate,
+    to: NaiveDate,
+    broker: Option<&Zerodha>,
+) -> Result<String, ApiError> {
+    let metadata = &snapshot.metadata;
+    let source = Some((
+        metadata.source.as_str(),
+        metadata.adjustment_policy.as_str(),
+    ));
+    let provider = match (
+        metadata.source.as_str(),
+        metadata.adjustment_policy.as_str(),
+    ) {
+        ("zerodha-kite", "provider-native") => Some(History::Zerodha),
+        (crate::kite_cli::ID, "provider-native") => Some(History::ZerodhaKiteCli),
+        ("upstox", "provider-native") => Some(History::Upstox),
+        ("yfinance", "yahoo-ohlc-auto-adjust-disabled") => Some(History::Yfinance),
+        _ => None,
+    };
+    if let Some(provider) = provider {
+        match pin_download(
+            connection,
+            &metadata.symbol,
+            from,
+            to,
+            provider,
+            broker,
+            true,
+        )
+        .await
+        {
+            Ok(revision) => return Ok(revision),
+            Err(error)
+                if matches!(
+                    error.0,
+                    StatusCode::CONFLICT | StatusCode::INTERNAL_SERVER_ERROR
+                ) =>
+            {
+                return Err(error);
+            }
+            Err(_) => {} // An unavailable download does not invalidate stored warm-up.
+        }
+    }
+    pin_range(connection, &metadata.symbol, from, to, source, true).await
+}
+
 fn validate_history_session(session: &Session, now: DateTime<Utc>) -> Result<(), ApiError> {
     if session.ends_at <= now {
         return Ok(());
@@ -91,6 +141,7 @@ async fn pin_download(
     to: NaiveDate,
     provider: History,
     broker: Option<&Zerodha>,
+    allow_gaps: bool,
 ) -> Result<String, ApiError> {
     let (source, adjustment) = match provider {
         History::Zerodha => ("zerodha-kite", "provider-native"),
@@ -103,7 +154,16 @@ async fn pin_download(
     if std::env::var_os("NSE_CALENDAR_PATH").is_none()
         && !session_profiles::needs_instrument_profile(from, to)
     {
-        match pin_range(connection, stock, from, to, Some((source, adjustment))).await {
+        match pin_range(
+            connection,
+            stock,
+            from,
+            to,
+            Some((source, adjustment)),
+            false,
+        )
+        .await
+        {
             Ok(revision) => return Ok(revision),
             Err((StatusCode::UNPROCESSABLE_ENTITY, _)) => {}
             Err(error) => return Err(error),
@@ -248,13 +308,13 @@ async fn pin_download(
             candles.extend(normalize_candles(&rows, &session, DEFAULT_PRICE_SCALE)?);
         }
     }
-    let sessions =
-        complete_observations(stock, &calendar.days, candles).map_err(|(status, mut body)| {
+    let sessions = observations(stock, &calendar.days, candles, allow_gaps).map_err(
+        |(status, mut body)| {
             body.error = format!("{source}: {}", body.error);
             (status, body)
-        })?;
-    // Persist only a fully validated provider response. A failed primary cannot
-    // change the source assignment or contribute bars to a fallback revision.
+        },
+    )?;
+    // A failed scored range cannot contribute bars to a fallback revision.
     sqlx::query("INSERT INTO venues (code) VALUES ('NSE') ON CONFLICT DO NOTHING")
         .execute(&mut *connection)
         .await

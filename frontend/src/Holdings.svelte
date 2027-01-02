@@ -2,19 +2,23 @@
   import type { ProviderSettings } from './provider-settings'
   import { untrack } from 'svelte'
   import HoldingsChart from './HoldingsChart.svelte'
-  import { assets, horizons, holdingsView, type Asset, type Basis, type Filters, type PortfolioSnapshot } from './holdings'
+  import PortfolioPositions from './PortfolioPositions.svelte'
+  import { assets, horizons, brokerHoldingQuantity, holdingsView, type Asset, type Basis, type BrokerHolding, type Filters, type PortfolioSnapshot } from './holdings'
   import { marketDate } from './market-data'
 
   let { totals = false, onSignedOut, providers }: { totals?: boolean; onSignedOut: () => void; providers: ProviderSettings | null | undefined } = $props()
-  type BrokerHolding = { isin: string; symbol: string; quantity: number; t1Quantity: number; usedQuantity: number; averagePrice: number; lastPrice: number }
   type BrokerHoldings = {
     broker: string
     fetchedAt: string
     cached: boolean
+    fundsUnavailable?: boolean
     holdings: BrokerHolding[]
     history?: { date: string; fetchedAt: string; holdings: BrokerHolding[] }[]
   }
-  type Classifications = { instruments: Record<string, { asset: Asset; cap?: string; sector?: string }> }
+  type Classifications = {
+    instruments: Record<string, { asset: Asset; cap?: string; sector?: string }>
+    symbols?: Record<string, string>
+  }
   const assetKeys = Object.keys(assets) as Asset[]
   const money = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0 })
   const signed = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0, signDisplay: 'exceptZero' })
@@ -23,7 +27,7 @@
   const syncTime = new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' })
   const tones = ['large', 'mid', 'small', 'sector-4', 'sector-5', 'sector-6', 'sector-7'].map(name => `var(--chart-${name})`)
   let snapshots = $state.raw<(PortfolioSnapshot & { fetchedAt: string })[]>([])
-  let source = $state.raw<Pick<BrokerHoldings, 'broker' | 'fetchedAt' | 'cached'>>()
+  let source = $state.raw<Pick<BrokerHoldings, 'broker' | 'fetchedAt' | 'cached' | 'fundsUnavailable'>>()
   let pending = $state(true)
   let unavailable = $state('')
   let basis = $state<Basis>('current')
@@ -62,8 +66,8 @@
       const [response, catalog] = await Promise.all([
         fetch(`/api/broker/${broker}/holdings`, { cache: 'no-store', signal }),
         fetch('/api/broker/portfolio/classifications', { cache: 'no-store', signal })
-          .then(async response => response.ok ? (await response.json() as Classifications).instruments : {})
-          .catch((): Classifications['instruments'] => ({})),
+          .then(async (response): Promise<Classifications> => response.ok ? await response.json() as Classifications : { instruments: {} })
+          .catch((): Classifications => ({ instruments: {} })),
       ])
       if (response.status === 401) onSignedOut()
       if (response.status === 409 || response.status === 503) {
@@ -76,15 +80,19 @@
       const result: BrokerHoldings = await response.json()
       if (signal.aborted) return
       const date = dateIST.format(new Date(result.fetchedAt))
-      source = { broker: result.broker, fetchedAt: result.fetchedAt, cached: result.cached }
+      source = { broker: result.broker, fetchedAt: result.fetchedAt, cached: result.cached, fundsUnavailable: result.fundsUnavailable }
       snapshots = [{ date, fetchedAt: result.fetchedAt, holdings: result.holdings }, ...(result.history ?? [])].map(item => ({
         date: item.date,
         fetchedAt: item.fetchedAt,
         holdings: item.holdings.flatMap(row => {
-          const quantity = row.quantity + row.t1Quantity - row.usedQuantity
-          const classification = catalog[row.isin.trim().toUpperCase()]
+          const quantity = brokerHoldingQuantity(row)
+          const key = `${row.exchange}:${row.symbol}`.toUpperCase()
+          const isin = row.isin?.trim().toUpperCase() || catalog.symbols?.[key]
+          const classification = isin ? catalog.instruments[isin] : undefined
+          const asset = row.coinFund ? 'fund' : classification?.asset ?? 'unknown'
           return quantity > 0 ? [{
-            symbol: row.symbol, asset: classification?.asset ?? 'unknown', horizon: 'untagged',
+            symbol: row.symbol, name: row.fundName ?? undefined, asset, horizon: 'untagged',
+            listedFund: asset === 'fund' && !row.coinFund && /^(NSE|BSE)$/i.test(row.exchange),
             cap: classification?.cap, sector: classification?.sector,
             invested: quantity * row.averagePrice, current: quantity * row.lastPrice,
           }] : []
@@ -149,6 +157,7 @@
       <p class="filter-caption">
         {source.broker} · Last synced <time datetime={source.fetchedAt}>{syncTime.format(new Date(source.fetchedAt))} IST</time>{source.cached ? ' · Saved snapshot' : ''}
       </p>
+      {#if source.fundsUnavailable}<p class="filter-caption">Coin mutual fund holdings could not sync.</p>{/if}
       {#if snapshot !== latest}
         <p class="filter-caption">Selected snapshot · <time datetime={snapshot.fetchedAt}>{syncTime.format(new Date(snapshot.fetchedAt))} IST</time></p>
       {/if}
@@ -215,6 +224,9 @@
       </details>
     </div>
   </div>
+  {#if !totals && snapshot}
+    <PortfolioPositions holdings={view.rows} />
+  {/if}
 </section>
 
 <dialog class="dialog" bind:this={dialog} aria-labelledby="holdings-filter-title">

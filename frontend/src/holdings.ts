@@ -6,6 +6,8 @@ export type Holding = {
   asset: Asset
   horizon: Exclude<Horizon, 'all'>
   symbol: string
+  name?: string
+  listedFund?: boolean
   invested: number
   current: number
   cap?: string
@@ -15,6 +17,26 @@ export type Holding = {
 export type PortfolioSnapshot = { date: string; holdings: Holding[] }
 export type Filters = { date: string; assets: Asset[]; horizon: Horizon }
 export type Basis = 'current' | 'invested'
+
+export type BrokerHolding = {
+  isin: string
+  exchange: string
+  symbol: string
+  quantity: number
+  t1Quantity: number
+  usedQuantity: number
+  collateralQuantity?: number
+  mtf?: { quantity: number; used_quantity: number } | null
+  coinFund?: boolean
+  fundName?: string | null
+  averagePrice: number
+  lastPrice: number
+}
+
+export function brokerHoldingQuantity(row: BrokerHolding) {
+  const financed = row.mtf ? row.mtf.quantity - row.mtf.used_quantity : 0
+  return row.quantity + row.t1Quantity - row.usedQuantity + (row.collateralQuantity ?? 0) + financed
+}
 
 const sum = (values: number[]) => values.reduce((total, value) => total + value, 0)
 
@@ -41,7 +63,7 @@ export function holdingsView(snapshot: PortfolioSnapshot | undefined, filters: F
   for (const stock of stocks) sectors.set(stock.sector, (sectors.get(stock.sector) ?? 0) + stock.value)
   const positions = rows.map(row => row[basis]).sort((a, b) => b - a)
   return {
-    count: rows.length, total: sum(positions), stockTotal: sum(stocks.map(stock => stock.value)), stocks,
+    rows, count: rows.length, total: sum(positions), stockTotal: sum(stocks.map(stock => stock.value)), stocks,
     sectors: [...sectors].sort((a, b) => b[1] - a[1]),
     allocation: (Object.keys(assets) as Asset[]).map(asset =>
       [assets[asset], sum(rows.filter(row => row.asset === asset).map(row => row[basis]))] as const),

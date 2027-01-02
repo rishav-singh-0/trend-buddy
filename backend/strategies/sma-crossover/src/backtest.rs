@@ -59,6 +59,7 @@ pub const BACKTEST: CloseBacktest = CloseBacktest {
 pub fn configure(fast: usize, slow: usize) -> CloseRun {
     CloseRun {
         lookback: slow,
+        warmup_candles: slow,
         restore: |state| Ok(Box::new(serde_json::from_value::<Crossover>(state)?)),
         signal: Box::new(move || {
             Box::new(Crossover {

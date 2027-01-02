@@ -1,22 +1,11 @@
-<script module lang="ts">
-  import type { Snapshot } from './market-data'
-
-  export interface SnapshotWithGaps extends Snapshot {
-    gaps: { first: number; last: number; count: number }[]
-  }
-
-  export interface ImportedSnapshot extends SnapshotWithGaps {
-    created: boolean
-  }
-</script>
-
 <script lang="ts">
   import { onDestroy } from 'svelte'
 
-  let { onImported, onSessionExpired, allowHistoryAssignment = false }: {
+  type ImportedSnapshot = { symbol: string; sessionDate: string; created: boolean }
+
+  let { onImported, onSessionExpired }: {
     onImported: (snapshot: ImportedSnapshot) => void
     onSessionExpired: () => void
-    allowHistoryAssignment?: boolean
   } = $props()
 
   const maxUploadBytes = 24 * 1024 * 1024
@@ -100,7 +89,7 @@
       const snapshot: ImportedSnapshot = await response.json()
       if (signal.aborted) return
       result = assignHistory ? `${snapshot.symbol}: backtest source assigned.`
-        : snapshot.created ? 'Snapshot saved. Review its coverage below.' : 'This file matches an existing revision. Review its coverage below.'
+        : snapshot.created ? 'Snapshot saved.' : 'This file matches an existing revision.'
       onImported(snapshot)
     } catch {
       if (!signal.aborted) error = 'The snapshot could not be imported. Try again.'
@@ -126,12 +115,10 @@
           bind:files onchange={clearFeedback} disabled={submitting}
           aria-describedby="snapshot-import-help" required />
         <button class="action primary" type="submit" disabled={submitting}>
-          {submitting ? 'Validating…' : 'Import and open'}
+          {submitting ? 'Validating…' : 'Import snapshot'}
         </button>
       </div>
-      {#if allowHistoryAssignment}
-        <label class="choice-row"><input type="checkbox" bind:checked={assignHistory} disabled={submitting} /> Use this series as the backtest source for this symbol (replaces any current assignment)</label>
-      {/if}
+      <label class="choice-row"><input type="checkbox" bind:checked={assignHistory} disabled={submitting} /> Use this series as the backtest source for this symbol (replaces any current assignment)</label>
     </form>
     {#if error}<p role="alert" class="warning">{error}</p>{/if}
     {#if result}<p role="status">{result}</p>{/if}

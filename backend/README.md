@@ -92,7 +92,7 @@ Automatic provider backfill is not yet connected; populate missing historical
 data and retry. Saved legacy runs retain their original revisions, and reruns
 require the original worker build.
 
-The Market Data JSON uploader and `POST /api/market-data/snapshots` also accept
+The Backtest setup JSON uploader and `POST /api/market-data/snapshots` also accept
 one NSE cash-equity range. Keep the single-session metadata and use a
 `sessions` array in place of the top-level `sessionDate` and `candles`.
 For example, this payload contains synthetic candles:

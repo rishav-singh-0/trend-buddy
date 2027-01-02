@@ -1,0 +1,28 @@
+.position-preview { margin-block: 16px; container-type: inline-size; }
+.position-controls { display: flex; align-items: end; flex-wrap: wrap; gap: 10px; margin-block: 16px 10px; }
+.position-controls label { display: grid; min-width: 0; gap: 4px; font-size: 12px; color: var(--muted); }
+.position-controls label:first-child { flex: 1 1 210px; }
+.position-controls input { min-width: 0; width: 100%; min-height: var(--control-height); padding: 6px 10px; border: 1px solid var(--border); border-radius: var(--control-radius); color: var(--ink); background: var(--surface); font: inherit; font-size: 14px; }
+.position-preview .position-status { margin: 12px 0 5px; }
+.position-name { font-size: 13px; overflow-wrap: anywhere; }
+.position-name small { display: block; color: var(--muted); font-weight: 400; }
+.position-table { width: 100%; table-layout: fixed; border-collapse: collapse; white-space: normal; }
+.position-table th, .position-table td { padding: 9px 6px; vertical-align: top; text-align: right; border-bottom: 1px solid var(--border); }
+.position-table tbody tr:last-child > * { border-bottom: 0; }
+.position-table tr > :first-child { text-align: left; width: 46%; }
+.position-table td { font-size: 13px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.position-table button { padding: 0 2px; min-height: var(--control-height); border: 0; color: var(--accent); background: transparent; font-size: 12px; }
+.position-mobile-label { display: none; }
+.position-loss { color: var(--alert-text); }
+.position-gain { color: var(--green-text); }
+@container (max-width: 540px) {
+  .position-table thead tr { display: flex; flex-wrap: wrap; justify-content: space-between; }
+  .position-table thead tr > :first-child { width: auto; }
+  .position-table tbody tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding-block: 6px; border-bottom: 1px solid var(--border); }
+  .position-table tbody tr > * { border: 0; text-align: left; padding: 4px; }
+  .position-table tbody tr > :first-child { width: auto; grid-column: 1 / -1; }
+  .position-mobile-label { display: block; font-size: 11px; color: var(--muted); }
+}
+@container (max-width: 360px) {
+  .position-controls { display: grid; grid-template-columns: minmax(0, 1fr); }
+}

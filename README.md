@@ -14,7 +14,7 @@
 
 ![Architecture showing the dashboard, backend, external dependencies, and database](docs/architecture.svg)
 
-Historical candle imports are pinned to immutable snapshot revisions. The proposed NautilusTrader paper node shares one NSE feed connection across paper strategies, simulated execution, and live candles. Production hosting and the NSE feed provider remain open. [NautilusTrader integration proposal](docs/TECHNICAL-SPEC.md#nautilustrader-integration-proposal) · [Database decision](docs/adr/0004-local-timescaledb.md)
+Historical candle imports are pinned to immutable snapshot revisions. Private production uses a single-host design; the production paper feed still needs qualification. [Production runbook](docs/PRODUCTION.md) · [NautilusTrader integration proposal](docs/TECHNICAL-SPEC.md#nautilustrader-integration-proposal) · [Remaining work](TODO.md)
 
 ## Local app
 
@@ -27,7 +27,7 @@ docker-compose -f compose.yaml up -d
 
 If Buildx and Compose are installed as Docker CLI plugins, use `docker buildx` and `docker compose` instead.
 
-The local app opens on [Dashboard](http://127.0.0.1:8080/) with workspace status. Use **Market Data** to [import candles](#upload-a-candle-snapshot) and check coverage.
+The local app opens on [Dashboard](http://127.0.0.1:8080/) with workspace status. [Import candles](#upload-a-candle-snapshot) from **Backtest setup**.
 
 ### Faster local app rebuilds
 
@@ -113,20 +113,20 @@ services:
 
 ### Upload a candle snapshot
 
-1. Prepare a JSON file with one-minute candles you are authorized to use from a completed regular NSE cash-equity session. In **Market Data**, expand **JSON format** under **Import candles** for the file structure.
+1. Prepare a JSON file with one-minute candles you are authorized to use from a completed regular NSE cash-equity session. In **Backtest setup**, expand **Import candle data**, then **JSON format** for the file structure.
 2. For a symbol absent from the catalog, include an `instrument` object with `tickSize` (a positive plain decimal price increment, with up to six decimal places) and `lotSize` (a positive integer share count). Use values from your instrument data. The import registers the symbol as an NSE equity denominated in INR. For an existing symbol, you can omit `instrument` and the app retains its catalog values.
-3. Set the adjustment policy to `raw` or `unknown`. Use UTC epoch seconds for minute starts and decimal numbers or strings for prices. Choose the file and select **Import snapshot**. The app checks weekday and market hours, then refreshes the symbol catalog. Select the imported revision to check coverage. Regular-session status comes from the upload declaration.
+3. Set the adjustment policy to `raw` or `unknown`. Use UTC epoch seconds for minute starts and decimal numbers or strings for prices. Choose the file and select **Import snapshot**. The app checks weekday and market hours, then refreshes the symbol catalog. Backtest setup reports missing candles if they prevent a run from starting. Regular-session status comes from the upload declaration.
 
 An identical import reuses the existing revision. A corrected upload is stored as a distinct revision.
 
 ### Historical backtesting
 
-In **Strategies**, configure SMA and choose a stock pool. Continue to **Backtest setup**, select snapshot revisions and dates, enter starting capital and slippage, choose no charges, a custom fixed charge, or a simulated Zerodha or Groww tariff, then select **Start backtest**. **Backtests** shows queued, running, and saved results, including the decision trace and, for runs without a broker tariff, the buy-and-hold comparison. Same-input reruns require the original deployed build.
+In **Strategies**, configure SMA and choose a stock pool. Continue to **Backtest setup**, choose dates and enter starting capital and slippage. The backend resolves and pins candle inputs. Choose no charges, a custom fixed charge, or a simulated Zerodha or Groww tariff, then select **Start backtest**. **Backtests** shows queued, running, and saved results, including the decision trace and, for runs without a broker tariff, the buy-and-hold comparison. Same-input reruns require the original deployed build.
 
 **Turn of the month** also supports backtesting. Select a raw NIFTYBEES candle range imported with a declared exchange calendar, then attach an [ETF observation file](docs/TECHNICAL-SPEC.md#turn-of-the-month-observation-file). The report compares the month-end strategy, buy and hold, and an equally timed window starting on the 10th session. The chosen observation file is saved with the run. This model supports fixed per-fill charges and slippage, not broker tariffs or live orders.
 
 
-SMA is the first enabled adapter. The eight cash-equity research strategies can be configured, but do not yet have historical execution adapters. Archive snapshots without a pinned calendar replay only observed regular-hours candles (09:15 to just before 15:30 IST). They cannot identify completely missing sessions. To replay special hours, publish a revision with a declared calendar; the original archive rows are unchanged.
+**Opening Range Breakout** also supports backtesting with raw one-minute candles and an [observation file](docs/TECHNICAL-SPEC.md#opening-range-breakout-observation-file). It supports fixed costs and slippage, not broker tariffs or live orders. The remaining cash-equity research strategies can be configured but do not yet have historical execution adapters. Archive snapshots without a pinned calendar replay only observed regular-hours candles (09:15 to just before 15:30 IST). They cannot identify completely missing sessions. To replay special hours, publish a revision with a declared calendar; the original archive rows are unchanged.
 
 ### Recorded paper trading
 

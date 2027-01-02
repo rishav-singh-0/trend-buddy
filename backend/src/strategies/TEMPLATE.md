@@ -10,6 +10,13 @@ function before listing its version in the backend catalog.
 - **Point-in-time inputs:** dated universe, complete observation windows, price
   adjustment basis, calendar, vintages, and quote freshness. Specify history
   ordering and units. Never backfill missing observations with future data.
+- **Backtest warm-up:** declare a target number of completed candles per
+  instrument and signal interval (zero if unused). The count may depend on
+  effective strategy settings. Request those candles before the scored period
+  and pin the ones available. A shortfall, including zero available candles,
+  does not block launch. Seed indicators without orders, fills, or P&L, then
+  continue warming up in range and skip decisions until the indicators are
+  ready. Declare any mandatory historical observations separately.
 - **Portfolio inputs:** start-of-day/net equity, available cash or margin,
   actual filled positions, open trades and daily entry counts, as applicable.
 - **Output:** a skip with the missing requirement, a hold, a scheduled entry
@@ -44,7 +51,7 @@ contrast, declare a capability and must be enforced when starting a run.
 | Traded instruments | Equity, Futures, Options, ETF, Mutual Fund. List what the strategy trades. “F&O” can group Futures and Options in the UI; an F&O-eligible stock is still Equity when the cash stock is traded. |
 | Position direction | Long, Short, or both. A sell that closes a long position does not make the strategy Short. |
 | Holding horizon | Intraday, Short term, Medium term, Long term. Use Intraday for strategies designed to close within the session; for other horizons, describe the intended holding period rather than guessing a cutoff. |
-| Signal timeframes | List the candle intervals the rules use for signals, such as `1m`, `5m`, `1h`, `1d`, and `1w`. Omit for rules without a candle interval. Keep auxiliary inputs, decision cadence, and supported backtest intervals separate. |
+| Signal timeframes | List the candle intervals the rules use for signals, such as `1m`, `5m`, `15m`, `1h`, `1d`, and `1w`. Omit for rules without a candle interval. Keep auxiliary inputs, decision cadence, and supported backtest intervals separate. |
 | Supported run timeframes | Declare `Any` when the strategy imposes no interval restriction, or list the allowed intervals explicitly (for example, `1h` and `1d`). `Any` does not add intervals to a runner that cannot execute them. |
 | Market-cap focus | Large cap, Mid cap, Small cap. Only assign when the rules deliberately target these segments. Omit for broad or unspecified universes. |
 | Tags | Use reusable labels for the method or signal: Breakout, Gap Failure, Momentum, Mean Reversion, Volume, Fundamentals, Event-driven, Seasonality, Pairs, Basis Arbitrage. Use Volume when volume informs the strategy, not merely because the data has a volume column. |

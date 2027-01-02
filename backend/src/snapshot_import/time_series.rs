@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 
 use super::{
-    ApiError, DateTime, Duration, Gap, MINUTE, MissingHistory, NaiveDate, PgConnection, RANGE_CALENDAR_ID,
-    RangeCoverage, RangeDay, Session, SnapshotMetadata, StoredCandle, Utc, database_error,
-    declared_calendar_id, invalid, is_closed, is_verified_date, local_midnight, publish_revision,
+    ApiError, DateTime, Duration, Gap, MINUTE, MissingHistory, NaiveDate, PgConnection,
+    RANGE_CALENDAR_ID, RangeCoverage, RangeDay, Session, SnapshotMetadata, StoredCandle, Utc,
+    database_error, declared_calendar_id, invalid, is_closed, is_verified_date, local_midnight,
+    publish_revision,
 };
 
 #[derive(Clone, sqlx::FromRow)]
@@ -19,6 +20,7 @@ pub(super) async fn pin_range(
     from: NaiveDate,
     to: NaiveDate,
     provider: Option<(&str, &str)>,
+    allow_gaps: bool,
 ) -> Result<String, ApiError> {
     let date_count = (to - from).num_days() + 1;
     if !(1..=2192).contains(&date_count)
@@ -71,6 +73,35 @@ pub(super) async fn pin_range(
     .fetch_all(&mut *connection)
     .await
     .map_err(database_error)?;
+    let from = if allow_gaps {
+        // Keep the verified suffix rather than losing recent candles to an older
+        // unknown session whose continuity cannot be established.
+        let mut cutoff = from;
+        let mut indexed = days.iter().rev().peekable();
+        let mut date = to;
+        loop {
+            if indexed
+                .peek()
+                .is_some_and(|row| row.day.session_date == date)
+            {
+                indexed.next();
+            } else if !is_verified_date(date) {
+                cutoff = date.succ_opt().expect("validated date");
+                break;
+            }
+            if date == from {
+                break;
+            }
+            date = date.pred_opt().expect("validated date");
+        }
+        cutoff
+    } else {
+        from
+    };
+    let days = days
+        .into_iter()
+        .filter(|row| row.day.session_date >= from)
+        .collect();
     let (days, calendar_ids) = complete_calendar(symbol, from, to, days)?;
 
     let rows: Vec<StoredCandle> = sqlx::query_as(
@@ -84,7 +115,7 @@ pub(super) async fn pin_range(
     .fetch_all(&mut *connection)
     .await
     .map_err(database_error)?;
-    let sessions = complete_observations(symbol, &days, rows)?;
+    let sessions = observations(symbol, &days, rows, allow_gaps)?;
 
     let source_label = "Validated exchange windows from the assigned historical series";
     let calendar = RangeCoverage {
@@ -145,10 +176,20 @@ pub(super) fn complete_calendar(
     Ok((days, calendar_ids))
 }
 
+#[cfg(test)]
 pub(super) fn complete_observations(
     symbol: &str,
     days: &[RangeDay],
     rows: Vec<StoredCandle>,
+) -> Result<Vec<(Session, Vec<StoredCandle>)>, ApiError> {
+    observations(symbol, days, rows, false)
+}
+
+pub(super) fn observations(
+    symbol: &str,
+    days: &[RangeDay],
+    rows: Vec<StoredCandle>,
+    allow_gaps: bool,
 ) -> Result<Vec<(Session, Vec<StoredCandle>)>, ApiError> {
     let mut rows = rows.into_iter().peekable();
     let mut sessions = Vec::new();
@@ -178,7 +219,7 @@ pub(super) fn complete_observations(
         }
         sessions.push((session, candles));
     }
-    if !gaps.is_empty() {
+    if !allow_gaps && !gaps.is_empty() {
         let first = DateTime::<Utc>::from_timestamp(gaps[0].0, 0).expect("calendar timestamp");
         let mut error = invalid(format!(
             "{symbol}: {} missing candle ranges, starting {} IST.",
@@ -202,7 +243,8 @@ pub(super) fn complete_observations(
         });
         return Err(error);
     }
-    if sessions.is_empty() {
+    if sessions.is_empty() || (allow_gaps && sessions.iter().all(|(_, candles)| candles.is_empty()))
+    {
         return Err(invalid(format!(
             "{symbol}: no open exchange sessions in the requested period"
         )));
@@ -221,26 +263,38 @@ mod tests {
         let session = Session::regular(date);
         let start = session.starts_at.timestamp();
         let end = session.ends_at.timestamp();
-        let rows = (start..end)
-            .step_by(MINUTE as usize)
-            .filter(|&time| time != start && time != end - MINUTE && time != end - 2 * MINUTE)
-            .map(|time| StoredCandle {
-                starts_at: DateTime::from_timestamp(time, 0).unwrap(),
-                open_price: 100,
-                high_price: 100,
-                low_price: 100,
-                close_price: 100,
-                volume: 1,
-            })
-            .collect();
-        let (status, body) = complete_observations("BALAMINES", &[RangeDay::open(&session)], rows)
+        let rows = || {
+            (start..end)
+                .step_by(MINUTE as usize)
+                .filter(|&time| time != start && time != end - MINUTE && time != end - 2 * MINUTE)
+                .map(|time| StoredCandle {
+                    starts_at: DateTime::from_timestamp(time, 0).unwrap(),
+                    open_price: 100,
+                    high_price: 100,
+                    low_price: 100,
+                    close_price: 100,
+                    volume: 1,
+                })
+                .collect()
+        };
+        let days = [RangeDay::open(&session)];
+        let optional = observations("BALAMINES", &days, rows(), true)
+            .unwrap_or_else(|(_, body)| panic!("{}", body.error));
+        assert_eq!(optional[0].1.len(), 372);
+        let (status, body) = complete_observations("BALAMINES", &days, rows())
             .err()
             .expect("gaps block launch");
-        let coverage = body.missing_history.as_ref().expect("structured candle gaps");
+        let coverage = body
+            .missing_history
+            .as_ref()
+            .expect("structured candle gaps");
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(coverage.missing_minutes, 3);
         assert_eq!(coverage.range_count, 2);
-        assert_eq!((coverage.gaps[0].first, coverage.gaps[0].last), (start, start));
+        assert_eq!(
+            (coverage.gaps[0].first, coverage.gaps[0].last),
+            (start, start)
+        );
         assert_eq!(coverage.gaps[1].last, end - MINUTE);
     }
 }

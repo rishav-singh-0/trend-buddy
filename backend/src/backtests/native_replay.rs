@@ -111,7 +111,6 @@ pub fn validate_schedule(
         !sessions.is_empty(),
         "Native must contain a scheduled session"
     );
-    let mut scheduled_minutes = 0;
     let mut previous_end = None;
     for session in sessions {
         ensure!(
@@ -123,12 +122,11 @@ pub fn validate_schedule(
             session.end > session.start && previous_end.is_none_or(|end| session.start > end),
             "Native sessions must be nonempty and in ascending order"
         );
-        scheduled_minutes += usize::try_from((session.end - session.start) / MINUTE)?;
         previous_end = Some(session.end);
     }
     ensure!(
-        (1..=scheduled_minutes.min(MAX_LOOKBACK_MINUTES)).contains(&lookback),
-        "Lookback must fit within the backtest length in minutes"
+        (1..=MAX_LOOKBACK_MINUTES).contains(&lookback),
+        "Lookback is outside the supported range"
     );
     let mut windows = sessions.iter().peekable();
     let mut previous_time = None;
@@ -209,6 +207,7 @@ fn run_scheduled_backtest_with_costs(
             candles,
             sessions,
             signal_bars: None,
+            warmup: &[],
         }],
         config.run(),
         "SMA",
@@ -263,6 +262,7 @@ fn run_stock_pool_with_costs(
                 candles,
                 sessions,
                 signal_bars: None,
+                warmup: &[],
             })
             .collect::<Vec<_>>(),
         config.run(),
@@ -279,6 +279,7 @@ pub(super) struct ReplayStock<'a> {
     pub candles: &'a [NativeCandle],
     pub sessions: &'a [Range<i64>],
     pub signal_bars: Option<&'a [Vec<Range<i64>>]>,
+    pub warmup: &'a [u64],
 }
 
 pub(super) fn simulate(
@@ -421,14 +422,19 @@ fn run_inputs(
             index,
             quote(instrument_id, end_ns, last_candle.close_paise, costs)?,
         ));
+        let mut signal = (run.signal)();
+        for &close in input.warmup {
+            signal.on_close(close, 0);
+        }
         states.insert(
             instrument_id,
             StockState {
                 bar_type,
                 opens,
                 last_candle_time: last_candle.time,
-                signal: (run.signal)(),
-                last_completed: None,
+                signal,
+                last_completed: (!input.warmup.is_empty() && input.signal_bars.is_none())
+                    .then(|| input.sessions[0].start),
                 signal_closes: input
                     .signal_bars
                     .map(|bars| super::signal_bars::complete_closes(bars, candles)),
@@ -1297,6 +1303,43 @@ mod tests {
     }
 
     #[test]
+    fn pre_range_closes_seed_sma_without_trading_before_scoring() -> anyhow::Result<()> {
+        let sessions = [START..START + 2 * MINUTE];
+        let candles = [candle(0, 100, 110), candle(1, 110, 110)];
+        let replay = |warmup: &[u64]| {
+            run_inputs(
+                &[ReplayStock {
+                    instrument: InstrumentId::from("INFY.NSE"),
+                    candles: &candles,
+                    sessions: &sessions,
+                    signal_bars: None,
+                    warmup,
+                }],
+                CONFIG.run(),
+                "SMA",
+                false,
+                OpeningFramePlacement::ByIntent,
+                NativeCosts::default(),
+                INITIAL_CASH_PAISE,
+            )
+        };
+        for warmup in [&[][..], &[90][..]] {
+            let frames = replay(warmup)?;
+            assert!(frames.iter().all(|frame| frame.shares == 0));
+        }
+        let frames = replay(&[100, 90])?;
+        assert!(frames.iter().all(|frame| frame.time >= START));
+        assert!(frames[0].events.iter().any(|event| matches!(
+            event,
+            NativeEvent::Signal {
+                side: NativeSide::Buy,
+                ..
+            }
+        )));
+        Ok(())
+    }
+
+    #[test]
     fn mixed_session_closes_are_not_reported_as_missing_candles() -> anyhow::Result<()> {
         let early = [START..START + 4 * MINUTE];
         let regular = [START..START + 6 * MINUTE];
@@ -1307,12 +1350,14 @@ mod tests {
                 candles: &candles[..4],
                 sessions: &early,
                 signal_bars: None,
+                warmup: &[],
             },
             ReplayStock {
                 instrument: InstrumentId::from("OTHER.NSE"),
                 candles: &candles,
                 sessions: &regular,
                 signal_bars: None,
+                warmup: &[],
             },
         ];
         let frames = simulate(
@@ -1336,16 +1381,31 @@ mod tests {
     }
 
     #[test]
-    fn five_minute_sma_uses_completed_bars_and_keeps_minute_fills() -> anyhow::Result<()> {
-        use trend_buddy_strategy_core::settings::Timeframe;
-        let sessions = [START..START + 20 * MINUTE];
+    fn intraday_sma_uses_completed_bars_and_keeps_minute_fills() -> anyhow::Result<()> {
+        use trend_buddy_strategy_core::settings::Timeframe::{FifteenMinutes, FiveMinutes};
+        for (timeframe, minutes) in [(FiveMinutes, 5), (FifteenMinutes, 15)] {
+            check_intraday_signal_bar(timeframe, minutes)?;
+        }
+        Ok(())
+    }
+
+    fn check_intraday_signal_bar(
+        timeframe: trend_buddy_strategy_core::settings::Timeframe,
+        minutes: i64,
+    ) -> anyhow::Result<()> {
+        let sessions = [START..START + 4 * minutes * MINUTE];
         let date = chrono::DateTime::from_timestamp(START, 0)
             .unwrap()
             .date_naive();
-        let bars =
-            crate::backtests::signal_bars::schedule(Timeframe::FiveMinutes, &sessions, date, date);
-        let candles = (0..20)
-            .map(|minute| candle(minute, 150, [100, 90, 110, 120][minute as usize / 5]))
+        let bars = crate::backtests::signal_bars::schedule(timeframe, &sessions, date, date);
+        let candles = (0..4 * minutes)
+            .map(|minute| {
+                candle(
+                    minute,
+                    150,
+                    [100, 90, 110, 120][(minute / minutes) as usize],
+                )
+            })
             .collect::<Vec<_>>();
         let run = |candles: &[NativeCandle]| {
             run_inputs(
@@ -1354,6 +1414,7 @@ mod tests {
                     candles,
                     sessions: &sessions,
                     signal_bars: Some(&bars),
+                    warmup: &[],
                 }],
                 CONFIG.run(),
                 "SMA",
@@ -1373,12 +1434,13 @@ mod tests {
                 }
             )
         };
+        let signal_frame = (3 * minutes - 1) as usize;
         assert!(
-            frames[..14]
+            frames[..signal_frame]
                 .iter()
                 .all(|frame| !frame.events.iter().any(buy))
         );
-        assert!(frames[14].events.iter().any(|event| matches!(
+        assert!(frames[signal_frame].events.iter().any(|event| matches!(
             event,
             NativeEvent::Fill {
                 side: NativeSide::Buy,
@@ -1387,7 +1449,7 @@ mod tests {
             }
         )));
         let mut with_gap = candles;
-        with_gap.remove(11);
+        with_gap.remove((2 * minutes + 1) as usize);
         let frames = run(&with_gap)?;
         assert!(frames.iter().all(|frame| !frame.events.iter().any(buy)));
         Ok(())

@@ -30,11 +30,13 @@ cleanup() {
   fi
   "${compose[@]}" down --volumes || true
   rm -f "$E2E_SCENARIO/time" "$E2E_SCENARIO/time.new" "$E2E_SCENARIO/liquidity" "$E2E_SCENARIO/liquidity.new"
+  rm -f "$E2E_SCENARIO/niftybees-candles.json" "$E2E_SCENARIO/niftybees-observations.json"
   rmdir "$E2E_SCENARIO"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+python3 tools/mock-market-data/month-end.py "$E2E_SCENARIO"
 
 if [[ -z "${E2E_APP_IMAGE:-}" ]]; then
   if docker buildx version >/dev/null 2>&1; then
@@ -57,9 +59,17 @@ else
 fi
 "${compose[@]}" up -d --no-build
 address=$("${compose[@]}" port browser 8080)
+"${compose[@]}" exec -T app curl --fail --silent --show-error --retry 60 --retry-connrefused \
+  --retry-delay 1 --max-time 5 http://127.0.0.1:8080/health/ready >/dev/null
+if ! snapshot=$("${compose[@]}" exec -T app curl --fail-with-body --silent --show-error --max-time 15 \
+  --header 'Content-Type: application/json' --data-binary @/scenario/niftybees-candles.json \
+  'http://127.0.0.1:8080/api/market-data/snapshots?assignHistory=true'); then
+  printf 'Could not import synthetic NIFTYBEES candles: %s\n' "$snapshot" >&2
+  exit 1
+fi
 
 if [[ $mode == dev ]]; then
-  printf 'Simulated market session: http://%s\nPress Ctrl+C to stop. Data is disposable.\n' "$address"
+  printf 'Simulated market session: http://%s\nETF observations: %s/niftybees-observations.json\nPress Ctrl+C to stop. Data is disposable.\n' "$address" "$E2E_SCENARIO"
   "${compose[@]}" logs --follow app
 else
   export E2E_DB_CONTAINER

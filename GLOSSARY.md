@@ -34,6 +34,9 @@ One execution of a **strategy version**, with its own history and performance re
 **Backtest**:
 A simulation of one or more **strategy runs** over a selected historical period under recorded fill assumptions. It runs to completion on the server and produces a saved result.
 
+**Backtest warm-up**:
+Completed candles before the selected start that initialize a strategy's indicators without trading. The strategy's target count is optional history, not a condition for starting the backtest.
+
 **Replay**:
 The separate interactive workflow for moving through historical market time and inspecting candles and available events at the **replay cursor**.
 

@@ -17,7 +17,7 @@ Open [the dashboard](http://localhost:8766/), [the design guide](http://localhos
 | File | Purpose |
 | --- | --- |
 | [dashboard.html](dashboard.html) | Finalized dashboard |
-| [portfolio.html](portfolio.html) | The same interactive Holdings breakdown as Dashboard |
+| [portfolio.html](portfolio.html) | The shared Holdings breakdown, followed by a sortable Positions comparison with search and asset filtering |
 | [strategies.html](strategies.html) | One card per sample strategy, with versions, presets, baskets, and advanced options. **Generate strategy** previews a recommendation, direct library addition, and build states including failure, retry, and blocked requests. No AI, builds, or backtests execute. See the [Strategy library specification](../docs/SPEC.md#strategy-library) for production scope. |
 | [backtests.html](backtests.html) | Run ledger for running and saved backtests, with an interactive setup for drafts from Strategies |
 | [Backtest setup](backtests.html?strategy=SMA+crossover&version=1&build=Current+sample+build&symbols=UPL) | Final setup design with sample inputs. No backtest is submitted. |

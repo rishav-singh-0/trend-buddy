@@ -1,6 +1,6 @@
 mod provider_history;
 mod session_profiles;
-pub(crate) use provider_history::pin_history;
+pub(crate) use provider_history::{pin_history, pin_warmup};
 
 use std::collections::BTreeMap;
 use std::ops::{Bound, Range};

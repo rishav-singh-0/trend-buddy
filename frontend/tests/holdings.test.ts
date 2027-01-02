@@ -1,6 +1,6 @@
 import { deepStrictEqual, strictEqual } from 'node:assert'
 import { test } from 'node:test'
-import { holdingsView, type Filters, type PortfolioSnapshot } from '../src/holdings.ts'
+import { brokerHoldingQuantity, holdingsView, type Filters, type PortfolioSnapshot } from '../src/holdings.ts'
 
 const snapshot: PortfolioSnapshot = {
   date: '2026-12-18',
@@ -50,4 +50,14 @@ test('unclassified instruments count toward allocation without becoming stocks',
   strictEqual(view.total, 100)
   strictEqual(view.hasUnclassifiedExposure, true)
   deepStrictEqual(view.allocation.at(-1), ['Unclassified', 100])
+})
+
+test('broker quantities count pledged and financed holdings without changing old snapshots', () => {
+  const row = { isin: '', exchange: 'NSE', symbol: 'TEST', quantity: 0, t1Quantity: 0,
+    usedQuantity: 0, averagePrice: 100, lastPrice: 110 }
+  strictEqual(brokerHoldingQuantity({ ...row, collateralQuantity: 444 }), 444)
+  strictEqual(brokerHoldingQuantity({ ...row, quantity: 51, collateralQuantity: 134 }), 185)
+  strictEqual(brokerHoldingQuantity({ ...row, quantity: 3, t1Quantity: 2, usedQuantity: 1 }), 4)
+  strictEqual(brokerHoldingQuantity({ ...row, mtf: { quantity: 10, used_quantity: 2 } }), 8)
+  strictEqual(brokerHoldingQuantity({ ...row, quantity: 2.125, collateralQuantity: 0.5, coinFund: true }), 2.625)
 })

@@ -22,7 +22,7 @@ a:hover text {text-decoration:underline}
 <text x="42" y="139" class="body">Historical candles → backtests   /   Recorded quotes → paper orders   /   Zerodha → portfolio holdings</text>
 <rect x="40" y="162" width="1400" height="70" rx="18" fill="#eaddff" />
 <text x="62" y="191" class="heading">Svelte workspace</text>
-<text x="62" y="216" class="body">Dashboard · Market Data · Strategies · Backtests &amp; Trade Explorer · Deploy &amp; Orderbook · Portfolio · Settings</text>
+<text x="62" y="216" class="body">Dashboard · Strategies · Backtests &amp; Trade Explorer · Deploy &amp; Orderbook · Portfolio · Settings</text>
 <path d="M740 235V252" stroke="#625b71" stroke-width="2" stroke-linejoin="round" fill="none" marker-end="url(#arrow)"/>
 <rect x="40" y="255" width="1400" height="88" rx="24" fill="#f1ebfa" />
 <text x="62" y="287" class="heading">Axum application</text>

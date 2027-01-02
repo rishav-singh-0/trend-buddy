@@ -50,7 +50,8 @@
 
   let amount = $state<number | undefined>(query.has('amount') ? Number(query.get('amount')) : 100000)
   let charge = $state<number | undefined>(Number(query.get('charge') ?? 0))
-  let profile = $state(query.get('costProfile') ?? (Number(query.get('charge')) ? 'fixed' : 'zerodhaNseCashV1'))
+  let selectedProfile = $state(query.get('costProfile') ?? (Number(query.get('charge')) ? 'fixed' : null))
+  const profile = $derived(selectedProfile ?? (supported?.supportsBrokerTariffs === false ? 'none' : 'zerodhaNseCashV1'))
   const tariff = $derived(capabilities?.brokerTariffs?.find(item => item.id.type === profile))
   const validProfile = $derived(profile === 'none' || profile === 'fixed' || (!!tariff && supported?.supportsBrokerTariffs !== false))
   let slippage = $state<number | undefined>(Number(query.get('slippage') ?? 0))
@@ -214,7 +215,7 @@
               value={timeframe ?? runTimeframe ?? ''}
               display={!validTimeframe ? timeframe + ' (unavailable)' : undefined}
               onchange={value => { timeframe = value; launchError = '' }} />
-            {#if runTimeframe === '1w'}<small>Choose full Monday–Sunday weeks for weekly signals.</small>{/if}
+            {#if runTimeframe === '1w'}<small>Include at least one complete Monday–Sunday week. Partial weeks do not produce signals.</small>{/if}
           </div>
         {/if}
       </BacktestPeriod>
@@ -226,7 +227,7 @@
         <div class="setup-number setup-field-picker">
           <span>Broker and transaction charges</span>
           <SetupPicker label="Broker and transaction charges" options={brokerOptions} value={profile}
-            onchange={value => { profile = value; launchError = '' }} />
+            onchange={value => { selectedProfile = value; launchError = '' }} />
         </div>
         {#if profile === 'fixed'}
           <label class="setup-number">Fixed charge per fill (INR)
@@ -288,7 +289,7 @@
     </form>
     <details class="card">
       <summary>Import candle data</summary>
-      <SnapshotImport allowHistoryAssignment onSessionExpired={onSignedOut} onImported={snapshot => {
+      <SnapshotImport onSessionExpired={onSignedOut} onImported={snapshot => {
         if (!stockPool.includes(snapshot.symbol)) return
         launchError = ''
         from ||= snapshot.sessionDate

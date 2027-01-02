@@ -9,7 +9,7 @@ export type Field = {
   integer: boolean
   advanced: boolean
 }
-export const timeframes = ['1m', '5m', '1h', '1d', '1w'] as const
+export const timeframes = ['1m', '5m', '15m', '1h', '1d', '1w'] as const
 export type Timeframe = typeof timeframes[number]
 export type Metadata = {
   instruments: string[]

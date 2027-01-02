@@ -26,6 +26,22 @@ pub(super) async fn load_candles(
         )
         .await?;
     }
+    let input = load_revision(connection, from, to, stock).await?;
+    if input.candles.is_empty() {
+        return Err(invalid(format!(
+            "{}: no observed candles in the requested range",
+            stock.symbol
+        )));
+    }
+    Ok(input)
+}
+
+pub(super) async fn load_revision(
+    connection: &mut PgConnection,
+    from: NaiveDate,
+    to: NaiveDate,
+    stock: &super::Stock,
+) -> Result<CandleInput, ApiError> {
     let (snapshot, rows, sessions, calendar) =
         crate::snapshot_import::backtest_range(connection, &stock.revision, from, to)
             .await
@@ -51,12 +67,6 @@ pub(super) async fn load_candles(
         })
         .collect::<anyhow::Result<Vec<_>>>()
         .map_err(invalid)?;
-    if candles.is_empty() {
-        return Err(invalid(format!(
-            "{}: no observed candles in the requested range",
-            stock.symbol
-        )));
-    }
     let windows = sessions
         .iter()
         .flat_map(|session| session.windows())

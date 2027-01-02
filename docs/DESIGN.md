@@ -6,10 +6,9 @@ The approved screens cover the Backtesting and paper workflows in the [product s
 
 ## Navigation and workflows
 
-Open Dashboard to review portfolio totals, holdings exposure, paper activity, and recent work. In Strategies, open a strategy to see its versions, presets, and runs. Use Backtests to monitor runs and find and compare results across strategies, Paper to check the shared account or pause all runs, and Market Data to import candles and review coverage. Insights is planned. Open a run to see its orders, fills, and controls. Each strategy in a joint backtest links to the same saved result.
+Open Dashboard to review portfolio totals, holdings exposure, paper activity, and recent work. In Strategies, open a strategy to see its versions, presets, and runs. Use Backtests to monitor runs and find and compare results across strategies and Paper to check the shared account or pause all runs. Insights is planned. Open a run to see its orders, fills, and controls. Each strategy in a joint backtest links to the same saved result.
 
-- **First visit.** In the working app, open Market Data to import candles and review session coverage. The design preview omits the standalone page; the intended workflow is to import candles and check coverage in Backtest setup. The working app's route and snapshot API are unchanged.
-- **Backtest setup.** Start from a strategy or Backtests. Choose a strategy version and stock pool in Strategies, then review the run inputs. The saved historical provider determines the source; the server validates and pins candle revisions at launch. Preserve the draft while importing candles or when a start fails.
+- **Backtest setup.** Start from a strategy or Backtests. Choose a strategy version and stock pool in Strategies, then review the run inputs. The saved historical provider determines the source; the server validates and pins candle revisions at launch. Use **Import candle data** to upload candles. Preserve the draft while importing candles or when a start fails.
 - **Saved results.** Open a completed backtest’s stats from Backtests. Restore the last committed view after a disconnect. Let the trader inspect the original settings or choose **Run again with changes** to open a prefilled draft. Show changed settings beside the results. Flag differences in starting cash or date range.
 - **Paper operation.** Show the last usable market-data time and valuation time beside the account and run status. Link issues to affected runs and orders. Explain why a run cannot start and link to the active run if one already exists. For each close choice, show what happens to orders, cash, and shares. Update progress as cancellations and fills are confirmed.
 
@@ -33,7 +32,7 @@ The preview lets readers try pausing, resuming, soft-closing, and squaring off s
 | --- | --- | --- |
 | [Sign-in](../frontend/src/App.svelte) | GitHub sign-in for the private workspace. | Signed out, signing in, access denied |
 | [Dashboard](DASHBOARD-SPEC.md) | Put portfolio totals above the holdings breakdown. On desktop, align Stocks, Sectors, and the allocation and concentration panels in one row. Put the wider Order Book beside Deployed strategies. Keep paper issues and recent backtests accessible. | Loading, unavailable, empty holdings, empty stock exposure, empty orders, paper issues, light and dark appearance |
-| [Portfolio](../designs/portfolio.html) (design preview) | Start with the same Holdings breakdown as Dashboard, using the shared section. | Shared filters and holdings views, light and dark appearance |
+| [Portfolio](../designs/portfolio.html) | Start with the shared Holdings breakdown. Below it, compare each holding’s invested amount, current value, and P&L. Search and filter the table without changing the charts. Stack figures below the holding name when the table is narrow. | Shared breakdown filters, table search and asset filter, sortable values, no matching holdings, light and dark appearance |
 | [Strategies](SPEC.md#strategy-library) | Show one card per strategy, not one per preset. Open the card to choose a version and preset, configure supported settings and choose symbols. **Continue to backtest** hands off to Backtest setup; it does not start a run. Favoriting applies to the strategy. | Built-in strategies, saved presets, missing build, loading, load error |
 | [Strategy detail](../frontend/src/Strategies.svelte) | Group the compiled version, preset controls, **Continue to backtest**, and **Continue to deploy**. Keep rules, required inputs, and run history visible. | Missing version, invalid preset, preset saved, active deployment |
 | [Backtest history](../frontend/src/Backtests.svelte) | Show version, stock pool, dates, status, and net result. Opening a result is the primary action. Start and compare are secondary. | Empty, populated, loading, load error |
@@ -62,6 +61,8 @@ This document defines the shipped rules. The [visual guide](../designs/design-gu
 Use the shared sans-serif stack, responsive 28–44 px page titles, 17 px card titles, 13 px list titles, 12 px supporting copy, and 11 px status pills. Align times and monetary values with tabular figures. Use restrained tints only for selection, semantic states, and portfolio summary panels.
 
 Use 14 px grid gaps, 17 px desktop card padding, and 13 px card corners. Keep primary inputs, buttons, and clickable choice labels at least 42 px tall. Inline text links and dense list options may be more compact. Use 8 px corners on standard inputs and buttons, visible labels, a visible keyboard focus ring, and a clear selected state. Use scroll containers for wide tables and long menus, not the page itself. On phones, wrap the workspace navigation so every destination remains discoverable.
+
+In Portfolio Positions, let long holding names wrap independently of the monetary columns. When the card is too narrow for comparisons across columns, put the labeled values below each holding name. Stack the search and asset filter at phone widths. Check long fund names at desktop and tablet widths as well as the stacked layout at 320 px.
 
 ### Form layout and pickers
 

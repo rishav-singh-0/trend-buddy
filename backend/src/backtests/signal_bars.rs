@@ -1,9 +1,15 @@
 use std::{collections::BTreeMap, ops::Range};
 
-use chrono::{DateTime, Datelike, NaiveDate, Weekday};
+use chrono::{DateTime, Datelike, Days, NaiveDate, Weekday};
 use trend_buddy_strategy_core::{replay::NativeCandle, settings::Timeframe};
 
 const MINUTE: i64 = 60;
+
+pub(super) fn has_complete_week(from: NaiveDate, to: NaiveDate) -> bool {
+    let days_to_monday = (7 - from.weekday().num_days_from_monday()) % 7;
+    from.checked_add_days(Days::new(u64::from(days_to_monday + 6)))
+        .is_some_and(|sunday| sunday <= to)
+}
 
 pub(super) fn schedule(
     timeframe: Timeframe,
@@ -35,6 +41,7 @@ pub(super) fn schedule(
             let span = match timeframe {
                 Timeframe::Minute => MINUTE,
                 Timeframe::FiveMinutes => 5 * MINUTE,
+                Timeframe::FifteenMinutes => 15 * MINUTE,
                 Timeframe::Hour => 60 * MINUTE,
                 _ => unreachable!(),
             };
@@ -88,10 +95,40 @@ pub(super) fn complete_closes(
     closes
 }
 
+pub(super) fn warmup_tail(
+    bars: &[Vec<Range<i64>>],
+    candles: &[NativeCandle],
+    target: usize,
+) -> Vec<u64> {
+    let closes = complete_closes(bars, candles);
+    let mut prices = Vec::new();
+    for bar in bars.iter().rev().take(target) {
+        let close = bar.last().expect("scheduled bar has a window").end;
+        if !closes.contains_key(&close) {
+            break;
+        }
+        let minute = candles
+            .binary_search_by_key(&(close - MINUTE), |candle| candle.time)
+            .expect("complete signal bar contains its closing minute");
+        prices.push(candles[minute].close_paise);
+    }
+    prices.reverse();
+    prices
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Days;
+
+    #[test]
+    fn weekly_range_must_contain_monday_through_sunday() {
+        let monday = NaiveDate::from_ymd_opt(2025, 12, 29).unwrap();
+        let sunday = monday.checked_add_days(Days::new(6)).unwrap();
+        assert!(has_complete_week(monday, sunday));
+        assert!(has_complete_week(monday.pred_opt().unwrap(), sunday));
+        assert!(!has_complete_week(monday.succ_opt().unwrap(), sunday));
+        assert!(!has_complete_week(monday, sunday.pred_opt().unwrap()));
+    }
 
     #[test]
     fn higher_timeframes_follow_trading_windows_not_wall_clock_buckets() {
@@ -105,6 +142,12 @@ mod tests {
             friday..friday + 375 * MINUTE,
         ];
         let hourly = schedule(Timeframe::Hour, &windows, monday, sunday);
+        let quarter_hour = schedule(Timeframe::FifteenMinutes, &windows, monday, sunday);
+        assert_eq!(quarter_hour.len(), 38);
+        assert_eq!(
+            quarter_hour[8],
+            [start + 150 * MINUTE..start + 165 * MINUTE]
+        );
         assert_eq!(hourly.len(), 9);
         assert_eq!(hourly[2], [start + 150 * MINUTE..start + 210 * MINUTE]);
         let daily = schedule(Timeframe::Day, &windows, monday, sunday);

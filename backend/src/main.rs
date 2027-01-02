@@ -15,6 +15,7 @@ use tower_http::services::{ServeDir, ServeFile};
 mod auth;
 mod backtests;
 mod broker;
+mod instrument_reference;
 mod kite_cli;
 mod paper_matcher;
 mod paper_runs;
@@ -70,7 +71,6 @@ fn app(pool: PgPool, auth: auth::Auth) -> Router {
         )
         .route_service("/backtests", ServeFile::new("public/index.html"))
         .route_service("/backtests/setup", ServeFile::new("public/index.html"))
-        .route_service("/market-data", ServeFile::new("public/index.html"))
         .route_service("/paper", ServeFile::new("public/index.html"))
         .route_service("/paper/start", ServeFile::new("public/index.html"))
         .route_service("/paper/runs/{id}", ServeFile::new("public/index.html"))
@@ -99,7 +99,6 @@ async fn main() -> Result<()> {
     let bind_host = env::var("BIND_HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let auth = auth::Auth::from_env()?;
     let broker = broker::Zerodha::from_env()?;
-    let classifications = broker::InstrumentClassifications::from_env()?;
     let pool = PgPoolOptions::new()
         .acquire_timeout(Duration::from_secs(5))
         .connect(&database_url)
@@ -109,6 +108,7 @@ async fn main() -> Result<()> {
         .run(&pool)
         .await
         .context("Could not migrate the market data database")?;
+    instrument_reference::start(pool.clone());
     paper_runs::configure_recording()?;
     paper_runs::start_worker(pool.clone()).await?;
     backtests::start_worker(pool.clone()).await?;
@@ -116,7 +116,7 @@ async fn main() -> Result<()> {
     let listener = TcpListener::bind((bind_host.as_str(), port))
         .await
         .context("Could not bind the HTTP listener")?;
-    let mut router = app(pool, auth).layer(Extension(classifications));
+    let mut router = app(pool, auth);
     if let Some(broker) = broker {
         router = router.layer(Extension(broker));
     }

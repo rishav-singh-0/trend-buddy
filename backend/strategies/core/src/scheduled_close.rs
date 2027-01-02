@@ -14,6 +14,8 @@ type RestoreSignal = fn(Value) -> anyhow::Result<Box<dyn CloseSignal>>;
 
 pub struct CloseRun {
     pub lookback: usize,
+    /// Target pre-range signal candles per instrument; zero opts out.
+    pub warmup_candles: usize,
     pub restore: RestoreSignal,
     /// A fresh instance is created per symbol and after a candle gap.
     pub signal: Box<dyn Fn() -> Box<dyn CloseSignal> + Send>,

@@ -210,7 +210,10 @@ mod tests {
             .iter()
             .find(|item| item["strategy"] == super::SMA)
             .unwrap();
-        assert_eq!(sma["timeframes"], json!(["1m", "5m", "1h", "1d", "1w"]));
+        assert_eq!(
+            sma["timeframes"],
+            json!(["1m", "5m", "15m", "1h", "1d", "1w"])
+        );
         for id in ["opening_range_breakout", "turn_of_the_month"] {
             assert!(
                 versions

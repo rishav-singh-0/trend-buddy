@@ -5,7 +5,6 @@
   import BacktestSetup from './BacktestSetup.svelte'
   import Dashboard from './Dashboard.svelte'
   import Holdings from './Holdings.svelte'
-  import MarketData from './MarketData.svelte'
   import PaperPanel from './PaperPanel.svelte'
   import Strategies from './Strategies.svelte'
 
@@ -20,12 +19,11 @@
   const dashboard = path === '/'
   const portfolio = path === '/portfolio'
   const strategies = path === '/strategies' || path.startsWith('/strategies/')
-  const marketData = path === '/market-data'
   const backtests = path === '/backtests' || path === '/backtests/stats'
   const setup = path === '/backtests/setup'
   const deploy = /^\/(deploy|paper)(?:\/|$)/.test(path)
   const section = dashboard ? 'Dashboard' : portfolio ? 'Portfolio' : strategies ? 'Strategies'
-    : marketData ? 'Market Data' : backtests || setup ? 'Backtests' : deploy ? 'Deploy' : 'Page unavailable'
+    : backtests || setup ? 'Backtests' : deploy ? 'Deploy' : 'Page unavailable'
   const page = setup ? 'Backtest setup' : path === '/backtests/stats' ? 'Backtest stats' : section
   const authError = query.get('auth_error')
   const callbackMessage = authError === 'denied'
@@ -139,8 +137,6 @@
         <Holdings {providers} onSignedOut={expireSession} />
       {:else if strategies}
         <Strategies onSignedOut={expireSession} />
-      {:else if marketData}
-        <MarketData onSignedOut={expireSession} />
       {:else if setup}
         <BacktestSetup {providers} onSignedOut={expireSession} />
       {:else if backtests}

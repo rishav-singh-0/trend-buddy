@@ -6,18 +6,13 @@ const pages = [
   { name: 'Strategies', path: '/strategies', content: 'Strategies' },
   { name: 'Backtests', path: '/backtests', content: 'Run history' },
   { name: 'Deploy', path: '/deploy', content: 'Deploy' },
-  { name: 'Market Data', path: '/market-data', content: 'Import candles' },
 ]
 
 for (const { name, path, content } of pages) {
   test(`workspace: ${name} opens and survives reload`, async ({ page }) => {
     await page.goto('/')
-    if (name === 'Market Data') {
-      // This is currently a standalone destination rather than a sidebar entry.
-      await page.goto(path)
-    } else {
-      await page.getByRole('link', { name, exact: true }).click()
-    }
+    await page.getByRole('link', { name, exact: true }).click()
+    await expect(page).toHaveURL(url => url.pathname === path)
     const heading = page.getByRole('heading', { name: content, exact: true })
     await expect(heading).toBeVisible()
     await page.reload()
@@ -25,6 +20,72 @@ for (const { name, path, content } of pages) {
     await expect(page.getByRole('alert')).toHaveCount(0)
   })
 }
+
+test('workspace: Market Data is no longer a standalone page', async ({ page, request }) => {
+  await page.goto('/')
+  await expect(page.getByRole('link', { name: 'Market Data', exact: true })).toHaveCount(0)
+  expect((await request.get('/market-data')).status()).toBe(404)
+})
+
+test('workspace: Portfolio lists pledged shares and Coin fund units', async ({ page }) => {
+  const holding = { quantity: 0, t1Quantity: 0, usedQuantity: 0, averagePrice: 10, lastPrice: 100 }
+  await page.route(/\/api\/broker\/zerodha(?:-kite-cli)?\/holdings$/, route => route.fulfill({ json: {
+    broker: 'Zerodha', fetchedAt: '2026-11-30T10:00:00Z', cached: false, holdings: [
+      { ...holding, symbol: 'PLEDGED', exchange: 'NSE', isin: 'INE000000001', collateralQuantity: 5 },
+      { ...holding, symbol: 'EXAMPLEETF', exchange: 'NSE', isin: 'INF000000002', quantity: 2 },
+      { ...holding, symbol: 'INF000000001', isin: 'INF000000001', exchange: 'MF', coinFund: true,
+        fundName: 'Example Global Technology and Innovation Exchange Traded Fund of Funds — Direct Growth Plan',
+        quantity: 2.125, collateralQuantity: 0.5 },
+    ],
+  } }))
+  await page.route('**/api/broker/portfolio/classifications', route => route.fulfill({ json: {
+    instruments: { INE000000001: { asset: 'equity' }, INF000000002: { asset: 'fund' } },
+  } }))
+  await page.goto('/portfolio')
+  const positions = page.getByRole('region', { name: 'Positions' })
+  const rows = positions.getByRole('row').filter({ has: page.getByRole('rowheader') })
+  await expect(rows).toHaveCount(3)
+  await expect(rows.first()).toContainText('PLEDGED')
+  await expect(positions.getByRole('row', { name: /PLEDGED.*Stocks.*500/ })).toBeVisible()
+  await expect(positions.getByRole('row', { name: /Example Global Technology.*Mutual funds.*263/ })).toBeVisible()
+  const breakdown = page.getByRole('heading', { name: 'Holdings breakdown' })
+  expect((await positions.boundingBox())!.y).toBeGreaterThan((await breakdown.boundingBox())!.y)
+
+  await positions.getByRole('button', { name: 'Current value', exact: true }).click()
+  await expect(rows.first()).toContainText('EXAMPLEETF')
+  await expect(positions.getByRole('columnheader', { name: 'Current value' })).toHaveAttribute('aria-sort', 'ascending')
+  const filter = positions.getByRole('combobox', { name: 'Asset type' })
+  await filter.selectOption('etf')
+  await expect(rows).toHaveCount(1)
+  await expect(rows.first()).toContainText('EXAMPLEETF')
+  await expect(page.getByText('3 holdings · All terms · All asset types')).toBeVisible()
+  await filter.selectOption('all')
+  const search = positions.getByRole('searchbox', { name: 'Search holdings' })
+  await search.fill('INF000000001')
+  await expect(rows).toHaveCount(1)
+  await expect(rows.first()).toContainText('Example Global Technology')
+  await search.fill('no match')
+  await expect(positions.getByRole('status')).toHaveText('No holdings match these filters.')
+
+  await search.fill('')
+  await expect(rows).toHaveCount(3)
+  const fund = rows.filter({ hasText: 'Example Global Technology' })
+  for (const width of [1280, 1000, 820, 600, 375, 320]) {
+    await page.setViewportSize({ width, height: 800 })
+    const layout = await fund.evaluate(row => {
+      const bounds = row.closest('section')!
+      const cell = row.querySelector('th')!
+      return {
+        display: getComputedStyle(row).display,
+        noOverflow: bounds.scrollWidth <= bounds.clientWidth,
+        nameWraps: getComputedStyle(cell).whiteSpace === 'normal' && cell.scrollWidth <= cell.clientWidth,
+      }
+    })
+    expect(layout, `Positions at ${width}px`).toEqual({
+      display: width >= 1000 ? 'table-row' : 'grid', noOverflow: true, nameWraps: true,
+    })
+  }
+})
 
 test('presets: create, update, cancel deletion, and delete a preset', async ({ page }) => {
   await page.goto('/strategies')

@@ -1,8 +1,7 @@
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use axum::extract::{Query, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{Next, from_fn};
@@ -71,7 +70,15 @@ struct Holding {
     symbol: String,
     exchange: String,
     isin: String,
-    quantity: i64,
+    quantity: f64,
+    #[serde(default, alias = "collateralQuantity")]
+    collateral_quantity: f64,
+    #[serde(default)]
+    mtf: Option<MtfHolding>,
+    #[serde(default, alias = "coinFund")]
+    coin_fund: bool,
+    #[serde(default, alias = "fundName")]
+    fund_name: Option<String>,
     #[serde(alias = "t1Quantity")]
     t1_quantity: i64,
     #[serde(alias = "usedQuantity")]
@@ -82,6 +89,46 @@ struct Holding {
     last_price: f64,
 }
 
+#[derive(Deserialize, Serialize)]
+struct MtfHolding {
+    quantity: i64,
+    used_quantity: i64,
+}
+
+#[derive(Deserialize)]
+struct CoinHolding {
+    tradingsymbol: String,
+    fund: Option<String>,
+    quantity: f64,
+    #[serde(default)]
+    pledged_quantity: f64,
+    average_price: f64,
+    last_price: f64,
+}
+
+fn merge_holdings(mut holdings: Vec<Holding>, funds: Vec<CoinHolding>) -> Vec<Holding> {
+    let fund_isins: std::collections::HashSet<_> = funds
+        .iter()
+        .map(|fund| fund.tradingsymbol.as_str())
+        .collect();
+    holdings.retain(|holding| !fund_isins.contains(holding.isin.as_str()));
+    holdings.extend(funds.into_iter().map(|fund| Holding {
+        symbol: fund.tradingsymbol.clone(),
+        exchange: "MF".into(),
+        isin: fund.tradingsymbol,
+        quantity: fund.quantity,
+        collateral_quantity: fund.pledged_quantity,
+        mtf: None,
+        coin_fund: true,
+        fund_name: fund.fund,
+        t1_quantity: 0,
+        used_quantity: 0,
+        average_price: fund.average_price,
+        last_price: fund.last_price,
+    }));
+    holdings
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Holdings {
@@ -89,6 +136,7 @@ struct Holdings {
     currency: &'static str,
     fetched_at: DateTime<Utc>,
     cached: bool,
+    funds_unavailable: bool,
     holdings: Vec<Holding>,
     history: Vec<DatedHoldings>,
 }
@@ -101,54 +149,6 @@ struct DatedHoldings {
     holdings: DbJson<Vec<Holding>>,
     #[serde(skip)]
     broker: String,
-}
-
-#[derive(Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct InstrumentClassifications {
-    source_date: Option<chrono::NaiveDate>,
-    instruments: BTreeMap<String, InstrumentClassification>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-struct InstrumentClassification {
-    asset: AssetType,
-    cap: Option<MarketCap>,
-    sector: Option<String>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum AssetType {
-    Equity,
-    Debt,
-    Fund,
-    Cash,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-enum MarketCap {
-    #[serde(rename = "Large cap")]
-    Large,
-    #[serde(rename = "Mid cap")]
-    Mid,
-    #[serde(rename = "Small cap")]
-    Small,
-}
-
-impl InstrumentClassifications {
-    pub(crate) fn from_env() -> Result<Arc<Self>> {
-        let Some(path) = setting("PORTFOLIO_CLASSIFICATIONS_FILE")? else {
-            return Ok(Arc::new(Self::default()));
-        };
-        let data = std::fs::read(path).context("Could not read portfolio classifications")?;
-        let catalog: Self =
-            serde_json::from_slice(&data).context("Invalid portfolio classifications")?;
-        if catalog.source_date.is_none() {
-            bail!("Portfolio classifications require a sourceDate");
-        }
-        Ok(Arc::new(catalog))
-    }
 }
 
 #[derive(Serialize)]
@@ -206,21 +206,14 @@ pub(crate) fn routes(pool: PgPool) -> Router {
         .route("/broker/zerodha-kite-cli/holdings", get(cli_holdings))
         .route("/broker/zerodha-kite-cli/orders", get(cli_orders))
         .route("/broker/zerodha-kite-cli/trades", get(cli_trades))
-        .route("/broker/portfolio/classifications", get(classifications))
+        .route(
+            "/broker/portfolio/classifications",
+            get(crate::instrument_reference::classifications),
+        )
         .with_state(pool)
         .layer(from_fn(|request: Request, next: Next| async move {
             private(next.run(request).await)
         }))
-}
-
-async fn classifications(
-    catalog: Option<Extension<Arc<InstrumentClassifications>>>,
-) -> Json<InstrumentClassifications> {
-    Json(
-        catalog
-            .map(|Extension(catalog)| (*catalog).clone())
-            .unwrap_or_default(),
-    )
 }
 
 async fn connect(broker: Broker, lease: Lease) -> Result<Json<Connect>, StatusCode> {
@@ -359,7 +352,10 @@ async fn holdings(
         if let Some(account) = connection.token.as_ref().map(|token| token.user_id.clone()) {
             let error =
                 match read::<Vec<Holding>>(&broker, &mut connection, "portfolio/holdings").await {
-                    Ok(holdings) => return save_holdings(&pool, ZERODHA, &account, holdings).await,
+                    Ok(holdings) => {
+                        let funds = read(&broker, &mut connection, "mf/holdings").await;
+                        return finish_holdings(&pool, ZERODHA, &account, holdings, funds).await;
+                    }
                     Err(error) => error,
                 };
             return saved_holdings(&pool, Some(&account), error).await;
@@ -403,7 +399,12 @@ async fn cli_holdings(State(pool): State<PgPool>) -> Result<Json<Holdings>, Stat
         Err(error) => return saved_holdings(&pool, None, cli_status_code(error)).await,
     };
     match kite_cli::get("/portfolio/holdings", &[]).await {
-        Ok(rows) => save_holdings(&pool, KITE_CLI, &account.user_id, rows).await,
+        Ok(rows) => {
+            let funds = kite_cli::get("/mf/holdings", &[])
+                .await
+                .map_err(cli_status_code);
+            finish_holdings(&pool, KITE_CLI, &account.user_id, rows, funds).await
+        }
         Err(error) => saved_holdings(&pool, Some(&account.user_id), cli_status_code(error)).await,
     }
 }
@@ -443,6 +444,30 @@ async fn cli_trades() -> Result<Json<Vec<Trade>>, StatusCode> {
         .await
         .map(Json)
         .map_err(cli_status_code)
+}
+
+async fn finish_holdings(
+    pool: &PgPool,
+    broker: (&'static str, &'static str),
+    account: &str,
+    holdings: Vec<Holding>,
+    funds: Result<Vec<CoinHolding>, StatusCode>,
+) -> Result<Json<Holdings>, StatusCode> {
+    match funds {
+        Ok(funds) => save_holdings(pool, broker, account, merge_holdings(holdings, funds)).await,
+        Err(error) => {
+            // A partial sync must not replace a previously complete snapshot.
+            let mut response = match saved_holdings(pool, Some(account), error).await {
+                Ok(saved) => saved,
+                Err(status) if status == error => {
+                    holdings_response(broker.1, SystemTime::now().into(), false, holdings)
+                }
+                Err(status) => return Err(status),
+            };
+            response.funds_unavailable = true;
+            Ok(response)
+        }
+    }
 }
 
 async fn save_holdings(
@@ -513,6 +538,7 @@ fn holdings_response(
         currency: "INR",
         fetched_at,
         cached,
+        funds_unavailable: false,
         holdings,
         history: Vec::new(),
     })
@@ -606,6 +632,7 @@ mod tests {
     async fn broker_flow(pool: Option<PgPool>) {
         let holdings_mode = Arc::new(AtomicU8::new(0));
         let mock_mode = holdings_mode.clone();
+        let fund_mode = holdings_mode.clone();
         let kite = Router::new()
             .route(
                 "/session/token",
@@ -628,6 +655,20 @@ mod tests {
             )
             .route("/user/profile", get(|| async { Json(json!({"data": {}})) }))
             .route(
+                "/mf/holdings",
+                get(move || async move {
+                    let data = match fund_mode.load(Ordering::SeqCst) {
+                        2 => json!([]),
+                        3 => return StatusCode::BAD_GATEWAY.into_response(),
+                        _ => json!([{
+                            "tradingsymbol": "INF000000001", "quantity": 2.125,
+                            "pledged_quantity": 0.5, "average_price": 12.0, "last_price": 14.0
+                        }]),
+                    };
+                    Json(json!({"data": data})).into_response()
+                }),
+            )
+            .route(
                 "/portfolio/holdings",
                 get(move |headers: HeaderMap| async move {
                     assert_eq!(headers["authorization"], "token key:session-token");
@@ -639,7 +680,8 @@ mod tests {
                     }
                     Json(json!({"data": [{
                         "tradingsymbol": "INFY", "exchange": "NSE", "isin": "INE009A01021",
-                        "quantity": 2, "t1_quantity": 1, "used_quantity": 0,
+                        "quantity": 2, "t1_quantity": 1, "used_quantity": 0, "collateral_quantity": 5,
+                        "mtf": {"quantity": 4, "used_quantity": 1},
                         "average_price": 1600.5, "last_price": 1650.75
                     }]}))
                     .into_response()
@@ -691,6 +733,8 @@ mod tests {
         let rows = read(&broker, &mut connection, "portfolio/holdings")
             .await
             .unwrap();
+        let funds = read(&broker, &mut connection, "mf/holdings").await.unwrap();
+        let rows = merge_holdings(rows, funds);
         drop(connection);
         let body: Value = serde_json::to_value(
             holdings_response(ZERODHA.1, SystemTime::now().into(), false, rows).0,
@@ -698,6 +742,10 @@ mod tests {
         .unwrap();
         assert_eq!(body["holdings"][0]["symbol"], "INFY");
         assert_eq!(body["holdings"][0]["t1Quantity"], 1);
+        assert_eq!(body["holdings"][0]["collateralQuantity"], 5.0);
+        assert_eq!(body["holdings"][0]["mtf"]["quantity"], 4);
+        assert_eq!(body["holdings"][1]["quantity"], 2.125);
+        assert_eq!(body["holdings"][1]["coinFund"], true);
         assert!(!body.to_string().contains("session-token"));
         if let Some(pool) = &pool {
             let fetch = || holdings(State(pool.clone()), Some(Extension(broker.clone())));
@@ -707,6 +755,12 @@ mod tests {
             ));
             let live = fetch().await.unwrap().0;
             assert!(!live.cached);
+            assert_eq!(live.holdings.len(), 2);
+            holdings_mode.store(3, Ordering::SeqCst);
+            let partial = fetch().await.unwrap().0;
+            assert!(partial.cached);
+            assert!(partial.funds_unavailable);
+            assert_eq!(partial.holdings.len(), 2);
             holdings_mode.store(1, Ordering::SeqCst);
             let saved = fetch().await.unwrap().0;
             assert!(saved.cached);

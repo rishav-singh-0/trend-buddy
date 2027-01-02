@@ -10,13 +10,24 @@
   <link rel="stylesheet" href="./shell.css?v=3">
   <link rel="stylesheet" href="./dashboard.css?v=chart-focus">
   <link rel="stylesheet" href="./trend-buddy-theme.css">
+  <link rel="stylesheet" href="./portfolio-positions.css?v=comparison">
   <script type="module" src="./dashboard.js?v=shared-holdings-3"></script>
+  <script type="module" src="./portfolio-positions.js?v=comparison"></script>
 </head>
 <body>
   <trend-shell page="portfolio">
     <main class="content" id="portfolio" aria-labelledby="page-title">
       <h1 id="page-title">Portfolio</h1>
       <div id="holdings-breakdown"></div>
+      <section class="card position-preview" id="positions-preview" aria-labelledby="positions-title">
+        <div class="card-head"><div><h2 id="positions-title">Positions</h2><p>Sample holdings</p></div></div>
+        <div class="position-controls">
+          <label>Search holdings <input type="search" id="positions-search" placeholder="Name or symbol"></label>
+          <label>Asset type <select id="positions-type"></select></label>
+        </div>
+        <p class="position-status" role="status"></p>
+        <div id="positions-results"></div>
+      </section>
       <noscript>Enable JavaScript to filter the sample holdings.</noscript>
     </main>
   </trend-shell>
