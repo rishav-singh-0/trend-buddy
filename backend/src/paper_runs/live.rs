@@ -540,7 +540,8 @@ async fn tick(
         {
             continue;
         }
-        let spendable = state.spendable(run, state.balance().available_paise);
+        let available = state.balance().available_paise;
+        let spendable = state.spendable(run, available);
         let key = key.clone();
         let run = &mut state.runs[index];
         let now = Utc::now();
@@ -635,7 +636,7 @@ async fn tick(
                 cursor,
                 book,
                 remaining.entry(key).or_insert(book),
-                spendable,
+                (spendable, available),
                 &mut matcher,
             )?;
         } else {
