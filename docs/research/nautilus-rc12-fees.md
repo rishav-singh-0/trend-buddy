@@ -52,8 +52,9 @@ balances, charges and holds matched. A pre-tariff database still showed
 eight shares and unchanged orders without retroactive charges. Separate
 fixtures cover shared DP debits, waiver thresholds and buybacks.
 
-**Settlement boundary.** Paper and historical simulation make net sale
-proceeds available immediately. This is not evidence of broker buying
+**Simulation rule.** Local and Remote Paper make net sale proceeds available
+immediately, as historical simulation does. The balance is labeled simulated.
+A later charge adjustment changes cash only by the difference. This is not evidence of broker buying
 credit or a dated settlement. No verified settlement calendar or broker
 credit feed is present. Do not substitute a weekday rule or assume the
 next observed candle proves settlement.

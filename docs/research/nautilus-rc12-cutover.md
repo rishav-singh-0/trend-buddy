@@ -95,7 +95,7 @@ speed/memory tradeoff before adding cash risk.
 | Cost ledger | [Native commissions](nautilus-rc12-fees.md) | Paper allocates one versioned tariff across strategies. Net proceeds are immediate, not dated settlement. |
 | Remote runner | [Recorded recovery and mock acknowledgement](nautilus-rc12-recovery.md) | The isolated SQLite simulation reopens a pinned mock revision; actual provider rereads are unverified. Do not automatically resume from an unverified incoming window. |
 
-**Cutover remains blocked** for broker-timed settlement and autonomous remote
-recovery. Paper now [shares each SMA close](nautilus-sma-rc12.md#shared-paper-delivery)
+**Simulation cutover verified.** Paper credits net proceeds immediately by
+design. Live broker settlement and autonomous remote recovery remain unverified. Paper now [shares each SMA close](nautilus-sma-rc12.md#shared-paper-delivery)
 while retaining per-run settlement and reservation order. The local results do not certify
 real-money operation.

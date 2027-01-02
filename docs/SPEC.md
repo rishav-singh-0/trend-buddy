@@ -134,7 +134,9 @@ An open buy order blocks cash against the requesting strategy's allocation. For 
 
 The trader sets the trading account's starting cash, called its trading quota. Strategies can use only that account's funds and their own positions.
 
-Show settled cash, eligible broker buying credit, and blocked funds separately. Available buying power includes settled cash and eligible credit, less reservations. Keep pending proceeds attributable to the sale that created them. When proceeds settle, replace their credit with settled cash without counting the proceeds twice. Settled gains and losses change what each strategy and the account can spend. A strategy's buying power still depends on its own allocation.
+In Local and Remote Paper, each sale makes its net proceeds available immediately after the fill. Label this as simulated. Apply later charge adjustments once, without crediting the sale again. Strategy allocations and open reservations still limit buying power.
+
+For Live, show settled cash, eligible broker buying credit, and blocked funds separately. Available buying power includes settled cash and eligible credit, less reservations. Keep pending proceeds attributable to the sale that created them. When proceeds settle, replace their credit with settled cash without counting the proceeds twice. Settled gains and losses change what each strategy and the account can spend. A strategy's buying power still depends on its own allocation.
 
 The trader sets each strategy's starting allocation. Each strategy can reinvest its own settled profits. Trading losses, brokerage, transaction taxes, and other charges reduce that strategy's buying power. Each charge counts once. For example, A starts with ₹30,000 and B with ₹20,000. A closes a trade with ₹5,200 in gross profit and ₹200 in total charges. Once the proceeds settle, with no other positions or orders, A can use ₹35,000 and B can still use ₹20,000. An unrealized gain adds no spendable cash.
 
