@@ -274,12 +274,10 @@ fn comparison(
 ) -> anyhow::Result<(serde_json::Value, BTreeMap<i64, u64>)> {
     let frames = simulate(stock, observations, settings, costs, cash, scenario)?;
     let equity = frames.last().context("No ETF sessions")?.equity_paise;
-    let mut peak = cash;
-    let mut drawdown = 0.0_f64;
-    for frame in &frames {
-        peak = peak.max(frame.equity_paise);
-        drawdown = drawdown.max((peak - frame.equity_paise) as f64 / peak as f64 * 100.0);
-    }
+    let drawdown = report::drawdown_pct(
+        cash,
+        frames.iter().map(|frame| u128::from(frame.equity_paise)),
+    );
     let mut windows = stock.windows.iter().peekable();
     let marks = frames
         .into_iter()
