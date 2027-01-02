@@ -10,29 +10,11 @@ pub struct CloseBacktest {
     pub configure: fn(&Map<String, Value>) -> CloseRun,
 }
 
-type RestoreSignal = fn(Value) -> anyhow::Result<Box<dyn CloseSignal>>;
-
+#[derive(Debug, Clone, Copy)]
 pub struct CloseRun {
+    pub fast_period: usize,
     pub lookback: usize,
-    /// Target pre-range signal candles per instrument; zero opts out.
     pub warmup_candles: usize,
-    pub restore: RestoreSignal,
-    /// A fresh instance is created per symbol and after a candle gap.
-    pub signal: Box<dyn Fn() -> Box<dyn CloseSignal> + Send>,
-}
-
-impl std::fmt::Debug for CloseRun {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("CloseRun")
-            .field("lookback", &self.lookback)
-            .finish_non_exhaustive()
-    }
-}
-
-pub trait CloseSignal: std::fmt::Debug {
-    fn checkpoint(&self) -> anyhow::Result<Value>;
-    fn on_close(&mut self, close_paise: u64, shares: u64) -> CloseDecision;
 }
 
 #[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]

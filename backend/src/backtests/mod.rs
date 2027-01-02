@@ -737,6 +737,34 @@ mod tests {
         assert_eq!(saved["result"]["coverage"][0]["missing"], 370);
         assert_eq!(saved["result"]["strategy"]["pnlPaise"], 50);
         assert_eq!(saved["result"]["benchmark"]["pnlPaise"], 4290);
+        let (_, events) = call("GET", format!("{path}/events"), Value::Null).await?;
+        let decisions: Vec<_> = events
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| &row["event"]["decision"])
+            .collect();
+        assert_eq!(
+            decisions[0]["reason"],
+            "Warming up after backtest start or a gap"
+        );
+        assert_eq!(decisions[0]["consecutiveCandles"], 1);
+        assert_eq!(
+            decisions[1]["reason"],
+            "First complete lookback establishes the crossover baseline"
+        );
+        assert_eq!(decisions[1]["fastPaise"], 9900);
+        assert_eq!(decisions[1]["slowPaise"], 9950);
+        assert!(
+            decisions.iter().any(
+                |event| event["reason"] == "No crossover that changes this strategy's position"
+            )
+        );
+        assert!(
+            decisions
+                .iter()
+                .any(|event| event["reason"] == "One-minute candle is missing")
+        );
         let (_, fills) = call("GET", format!("{path}/events?fills=true"), Value::Null).await?;
         assert_eq!(
             fills[0]["event"]["decision"]["executionCandleTime"],

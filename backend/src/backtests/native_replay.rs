@@ -33,7 +33,8 @@ use nautilus_trading::{
     nautilus_strategy,
     strategy::{Strategy, StrategyConfig, StrategyCore},
 };
-use trend_buddy_strategy_core::scheduled_close::{CloseDecision, CloseRun, CloseSignal, Side};
+use sma_crossover::backtest::Crossover;
+use trend_buddy_strategy_core::scheduled_close::{CloseDecision, CloseRun, Side};
 
 #[path = "native_costs.rs"]
 mod native_costs;
@@ -422,7 +423,7 @@ fn run_inputs(
             index,
             quote(instrument_id, end_ns, last_candle.close_paise, costs)?,
         ));
-        let mut signal = (run.signal)();
+        let mut signal = Crossover::new(run);
         for &close in input.warmup {
             signal.on_close(close, 0);
         }
@@ -468,7 +469,7 @@ fn run_inputs(
     data.sort_by_key(|&(time, opening, index, _)| (time, opening, index));
     let expected_cutoffs = states.len();
     let trace = Rc::new(RefCell::new(Trace::new(starting_cash)));
-    engine.add_strategy(NativeStrategy {
+    engine.add_strategy(SmaStrategy {
         core: StrategyCore::new(StrategyConfig {
             strategy_id: Some(StrategyId::from(format!("INFY-{order_tag}").as_str())),
             order_id_tag: Some("001".to_owned()),
@@ -723,7 +724,7 @@ struct QuotedCharges {
 }
 
 #[derive(Debug)]
-struct NativeStrategy {
+struct SmaStrategy {
     core: StrategyCore,
     run: CloseRun,
     order_tag: &'static str,
@@ -746,13 +747,13 @@ struct StockState {
     bar_type: BarType,
     opens: BTreeSet<i64>,
     last_candle_time: i64,
-    signal: Box<dyn CloseSignal>,
+    signal: Crossover,
     last_completed: Option<i64>,
     signal_closes: Option<BTreeMap<i64, Option<i64>>>,
     pending: Option<Intent>,
 }
 
-nautilus_strategy!(NativeStrategy, {
+nautilus_strategy!(SmaStrategy, {
     fn on_order_event(&mut self, event: OrderEventAny) {
         let result = match event {
             OrderEventAny::Filled(fill) => self.record_fill(&fill),
@@ -772,7 +773,7 @@ nautilus_strategy!(NativeStrategy, {
     }
 });
 
-impl DataActor for NativeStrategy {
+impl DataActor for SmaStrategy {
     fn on_start(&mut self) -> anyhow::Result<()> {
         let bar_types: Vec<_> = self.stocks.values().map(|stock| stock.bar_type).collect();
         for bar_type in bar_types {
@@ -887,7 +888,7 @@ impl DataActor for NativeStrategy {
     }
 }
 
-impl NativeStrategy {
+impl SmaStrategy {
     fn evaluate_close(&mut self, bar: &Bar) -> anyhow::Result<()> {
         let instrument = bar.bar_type.instrument_id();
         let stock = self
@@ -911,7 +912,7 @@ impl NativeStrategy {
             )
         };
         if stock.last_completed != preceding_close {
-            stock.signal = (self.run.signal)();
+            stock.signal = Crossover::new(self.run);
         }
         stock.last_completed = Some(time);
         let close = price_paise(bar.close)?;
@@ -1300,6 +1301,30 @@ mod tests {
 
     fn crossover() -> Vec<NativeCandle> {
         vec![candle(0, 100, 100), candle(1, 100, 90), candle(2, 100, 110)]
+    }
+
+    #[test]
+    fn equality_holds_until_the_first_strict_cross_even_when_display_values_match()
+    -> anyhow::Result<()> {
+        let candles: Vec<_> = [101, 100, 100, 101]
+            .into_iter()
+            .enumerate()
+            .map(|(i, price)| candle(i as i64, price, price))
+            .collect();
+        let frames = run_backtest(
+            InstrumentId::from("INFY.NSE"),
+            &candles,
+            START,
+            START + 4 * MINUTE,
+            CONFIG,
+        )?;
+        assert!(
+            matches!(&frames[2].events[..], [NativeEvent::Hold { metrics, .. }] if metrics["fastPaise"] == 100 && metrics["slowPaise"] == 100)
+        );
+        assert!(
+            matches!(&frames[3].events[0], NativeEvent::Signal { side: NativeSide::Buy, metrics } if metrics["fastPaise"] == 101 && metrics["slowPaise"] == 101)
+        );
+        Ok(())
     }
 
     #[test]

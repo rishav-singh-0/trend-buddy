@@ -15,6 +15,7 @@ use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use sma_crossover::backtest::Crossover;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use trend_buddy_strategy_core::scheduled_close::{
     CloseBacktest, CloseDecision, Side as SignalSide,
@@ -1097,9 +1098,9 @@ impl StoredRun {
         };
         let mut signal = match self.close_state.take() {
             Some((prior, state)) if close_time - prior == chrono::TimeDelta::minutes(1) => {
-                (configured.restore)(state)?
+                Crossover::restore(configured, state)?
             }
-            _ => (configured.signal)(),
+            _ => Crossover::new(configured),
         };
         let decision = signal.on_close(close, self.view.position_shares.try_into()?);
         self.close_state = Some((close_time, signal.checkpoint()?));

@@ -1,8 +1,9 @@
 use std::{cmp::Ordering, collections::VecDeque};
 
+use nautilus_indicators::{average::sma::SimpleMovingAverage, indicator::MovingAverage};
 use trend_buddy_strategy_core::{
     intraday::REGULAR_MINUTES,
-    scheduled_close::{CloseBacktest, CloseDecision, CloseRun, CloseSignal, Side},
+    scheduled_close::{CloseBacktest, CloseDecision, CloseRun, Side},
     settings::{Definition, Field, Metadata},
 };
 
@@ -60,61 +61,112 @@ pub fn configure(fast: usize, slow: usize) -> CloseRun {
     CloseRun {
         lookback: slow,
         warmup_candles: slow,
-        restore: |state| Ok(Box::new(serde_json::from_value::<Crossover>(state)?)),
-        signal: Box::new(move || {
-            Box::new(Crossover {
-                fast,
-                slow,
-                closes: VecDeque::with_capacity(slow),
-                previous: None,
-            })
-        }),
+        fast_period: fast,
     }
 }
 
+#[derive(Debug)]
+pub struct Crossover {
+    fast: SimpleMovingAverage,
+    slow: SimpleMovingAverage,
+    state: Checkpoint,
+    wide_prices: bool,
+}
+
+// Preserve the paper runner's existing JSON, not runtime indicator internals.
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
-struct Crossover {
+struct Checkpoint {
     fast: usize,
     slow: usize,
     closes: VecDeque<u64>,
     previous: Option<i8>,
 }
 
-impl CloseSignal for Crossover {
-    fn checkpoint(&self) -> anyhow::Result<serde_json::Value> {
-        Ok(serde_json::to_value(self)?)
+impl Crossover {
+    pub fn new(run: CloseRun) -> Self {
+        Self {
+            fast: SimpleMovingAverage::new(run.fast_period, None),
+            slow: SimpleMovingAverage::new(run.lookback, None),
+            state: Checkpoint {
+                fast: run.fast_period,
+                slow: run.lookback,
+                closes: VecDeque::with_capacity(run.lookback),
+                previous: None,
+            },
+            wide_prices: false,
+        }
     }
 
-    fn on_close(&mut self, close_paise: u64, shares: u64) -> CloseDecision {
-        if self.closes.len() == self.slow {
-            self.closes.pop_front();
+    pub fn checkpoint(&self) -> anyhow::Result<serde_json::Value> {
+        Ok(serde_json::to_value(&self.state)?)
+    }
+
+    pub fn restore(run: CloseRun, value: serde_json::Value) -> anyhow::Result<Self> {
+        let state: Checkpoint = serde_json::from_value(value)?;
+        anyhow::ensure!(
+            (state.fast, state.slow) == (run.fast_period, run.lookback),
+            "SMA checkpoint periods changed"
+        );
+        let mut signal = Self::new(run);
+        for close in state.closes {
+            signal.update(close);
         }
-        self.closes.push_back(close_paise);
-        if self.closes.len() < self.slow {
+        signal.state.previous = state.previous;
+        Ok(signal)
+    }
+
+    fn update(&mut self, close: u64) {
+        if self.state.closes.len() == self.state.slow {
+            self.state.closes.pop_front();
+        }
+        self.state.closes.push_back(close);
+        // Integer paise avoid rounding drift. Below 2^35, sums are exact and
+        // one ULP is smaller than the minimum distinct gap (1 / 375²).
+        self.wide_prices |= close >= 1 << 35;
+        self.fast.update_raw(close as f64);
+        self.slow.update_raw(close as f64);
+    }
+
+    pub fn on_close(&mut self, close_paise: u64, shares: u64) -> CloseDecision {
+        self.update(close_paise);
+        if !self.slow.initialized {
             return CloseDecision::WarmingUp {
-                consecutive: self.closes.len(),
+                consecutive: self.slow.count,
             };
         }
 
-        let fast_count = self.fast as u64;
-        let slow_count = self.slow as u64;
-        let fast_sum = self.closes.iter().rev().take(self.fast).sum::<u64>();
-        let slow_sum = self.closes.iter().sum::<u64>();
-        // Compare exact averages; only the displayed values are rounded to paise.
-        let relation = (fast_sum * slow_count).cmp(&(slow_sum * fast_count));
+        let (relation, fast, slow) = if self.wide_prices {
+            // High-precision native prices can exceed the exact f64 range.
+            let fast = self.state.fast as u128;
+            let slow = self.state.slow as u128;
+            let closes = self
+                .state
+                .closes
+                .iter()
+                .rev()
+                .map(|&price| u128::from(price));
+            let a = closes.clone().take(self.state.fast).sum::<u128>();
+            let b = closes.sum::<u128>();
+            (
+                (a * slow).cmp(&(b * fast)),
+                ((a + fast / 2) / fast) as u64,
+                ((b + slow / 2) / slow) as u64,
+            )
+        } else {
+            (
+                self.fast.value.total_cmp(&self.slow.value),
+                self.fast.value.round() as u64,
+                self.slow.value.round() as u64,
+            )
+        };
         let previous = self
+            .state
             .previous
             .replace(relation as i8)
             .map(|value| value.cmp(&0));
         let metrics = [
-            (
-                "fastPaise".to_owned(),
-                (fast_sum + fast_count / 2) / fast_count,
-            ),
-            (
-                "slowPaise".to_owned(),
-                (slow_sum + slow_count / 2) / slow_count,
-            ),
+            ("fastPaise".to_owned(), fast),
+            ("slowPaise".to_owned(), slow),
         ]
         .into();
         let side = match (previous, relation, shares) {

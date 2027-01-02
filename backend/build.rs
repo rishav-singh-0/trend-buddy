@@ -39,7 +39,15 @@ fn main() {
         let src = path.join("src");
         let has_scheduled = src.join("backtest.rs").is_file();
         let has_historical = src.join("historical_backtest.rs").is_file();
-        if has_scheduled || has_historical {
+        if has_scheduled {
+            let name = path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replace('-', "_");
+            modules.push_str(&format!("use {name} as strategy_{index};\n"));
+        } else if has_historical {
             let library = src.join("lib.rs");
             modules.push_str(&format!(
                 "#[allow(dead_code)] #[path = {library:?}] mod strategy_{index};\n"
