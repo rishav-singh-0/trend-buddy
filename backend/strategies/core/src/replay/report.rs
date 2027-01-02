@@ -1,23 +1,43 @@
 use std::collections::BTreeMap;
 
+use nautilus_analysis::{
+    Returns,
+    statistic::PortfolioStatistic,
+    statistics::{max_drawdown::MaxDrawdown, win_rate::WinRate},
+};
 use serde_json::json;
 
 use super::{
     CandleInput, NativeCosts, NativeEvent, NativeFrame, NativeSide, ReportModel, Simulation,
 };
 
-struct Equity {
-    peak: u128,
-    drawdown: f64,
+/// Convert ordered candle-close marks (not closed trades or session samples)
+/// into native simple returns. Only order matters, so use ordinal keys.
+pub fn drawdown_pct(starting_cash: u64, marks: impl IntoIterator<Item = u128>) -> f64 {
+    let mut previous = u128::from(starting_cash);
+    let mut returns = Returns::new();
+    for (index, mark) in marks.into_iter().enumerate() {
+        if previous == 0 {
+            break; // The preceding mark already recorded a total loss.
+        }
+        returns.insert((index as u64).into(), mark as f64 / previous as f64 - 1.0);
+        previous = mark;
+    }
+    -100.0
+        * MaxDrawdown::new()
+            .calculate_from_returns(&returns)
+            .expect("MaxDrawdown supports returns")
 }
 
-impl Equity {
-    fn mark(&mut self, value: u128) {
-        self.peak = self.peak.max(value);
-        self.drawdown = self
-            .drawdown
-            .max((self.peak - value) as f64 / self.peak as f64);
+// The saved report displays counts, not fractional rates. Empty cohorts
+// have zero wins out of zero trades, not a 0% win rate.
+fn wins(pnls: &[f64]) -> Option<usize> {
+    if pnls.is_empty() {
+        return Some(0);
     }
+    let rate = WinRate {}.calculate_from_realized_pnls(pnls)?;
+    rate.is_finite()
+        .then(|| (rate * pnls.len() as f64).round() as usize)
 }
 
 #[derive(Default)]
@@ -30,27 +50,23 @@ struct BenchmarkPosition {
 pub fn summarize(
     stocks: &[CandleInput],
     frames: Vec<NativeFrame>,
-    starting_cash: u64,
+    cash: u64,
     costs: NativeCosts,
     model: ReportModel,
 ) -> anyhow::Result<Simulation> {
-    let starting_cash = u128::from(starting_cash);
+    let starting_cash = u128::from(cash);
     anyhow::ensure!(!frames.is_empty(), "No simulated candle closes");
     let mut benchmark_cash = starting_cash;
     let mut benchmark = BTreeMap::<String, BenchmarkPosition>::new();
-    let mut entries = BTreeMap::new();
-    let mut all_wins = 0;
-    let mut all_closed = 0;
-    let mut strategy_wins = 0;
-    let mut strategy_closed = 0;
-    let mut strategy = Equity {
-        peak: starting_cash,
-        drawdown: 0.0,
-    };
-    let mut baseline = Equity {
-        peak: starting_cash,
-        drawdown: 0.0,
-    };
+    let mut entries = BTreeMap::<String, (u64, i128)>::new();
+    let mut attributed = true;
+    let mut all_pnls = Vec::new();
+    let mut strategy_pnls = Vec::new();
+    let strategy = drawdown_pct(
+        cash,
+        frames.iter().map(|frame| u128::from(frame.equity_paise)),
+    );
+    let mut baseline = Vec::new();
     let mut events = Vec::new();
     let mut curve = Vec::new();
     let mut final_strategy = starting_cash;
@@ -115,21 +131,27 @@ pub fn summarize(
             } = &event.event
             {
                 let value = i128::from(*shares) * i128::from(*price_paise);
+                // Attribute fills from first entry to last sale; only the
+                // closing fill determines the forced-exit cohort.
+                let (held, net) = entries.entry(event.symbol.clone()).or_default();
+                *net -= i128::from(*charges_paise);
                 match side {
                     NativeSide::Buy => {
-                        entries.insert(event.symbol.clone(), value + i128::from(*charges_paise));
+                        *held += shares;
+                        *net -= value;
                     }
-                    NativeSide::Sell => {
-                        if let Some(cost) = entries.remove(&event.symbol) {
-                            let won = value - i128::from(*charges_paise) > cost;
-                            all_closed += 1;
-                            all_wins += usize::from(won);
+                    NativeSide::Sell if *shares <= *held => {
+                        *held -= shares;
+                        *net += value;
+                        if *held == 0 {
+                            let pnl = std::mem::take(net) as f64;
+                            all_pnls.push(pnl);
                             if !cutoff {
-                                strategy_closed += 1;
-                                strategy_wins += usize::from(won);
+                                strategy_pnls.push(pnl);
                             }
                         }
                     }
+                    NativeSide::Sell => attributed = false,
                 }
             }
             let event_time = match &event.event {
@@ -163,8 +185,9 @@ pub fn summarize(
                 .values()
                 .map(|position| position.shares * u128::from(position.mark))
                 .sum::<u128>();
-        strategy.mark(final_strategy);
-        baseline.mark(final_benchmark);
+        if fixed_cost {
+            baseline.push(final_benchmark);
+        }
         if stocks.iter().any(|stock| {
             stock
                 .windows
@@ -185,21 +208,28 @@ pub fn summarize(
         "sessionWindows": stock.windows,
     })}).collect();
 
-    let metrics = |value: u128, equity: Equity| {
+    let metrics = |value: u128, drawdown_pct: f64| {
         json!({
             "finalEquityPaise": value,
             "pnlPaise": value as i128 - starting_cash as i128,
             "returnPct": (value as f64 / starting_cash as f64 - 1.0) * 100.0,
-            "drawdownPct": equity.drawdown * 100.0,
+            "drawdownPct": drawdown_pct,
         })
+    };
+    let counts = if fixed_cost && attributed {
+        wins(&strategy_pnls).zip(wins(&all_pnls)).map(|(strategy, all)| json!({
+            "strategy":strategy,"strategyClosed":strategy_pnls.len(),"all":all,"allClosed":all_pnls.len()
+        }))
+    } else {
+        None
     };
     Ok(Simulation {
         result: json!({
             "model": model.name,
             "strategy": metrics(final_strategy, strategy),
-            "benchmark": fixed_cost.then(|| metrics(final_benchmark, baseline)),
-            "tradesClosed": all_closed,
-            "wins": fixed_cost.then(|| json!({"strategy":strategy_wins,"strategyClosed":strategy_closed,"all":all_wins,"allClosed":all_closed})),
+            "benchmark": fixed_cost.then(|| metrics(final_benchmark, drawdown_pct(cash, baseline))),
+            "tradesClosed": all_pnls.len(),
+            "wins": counts,
             "eventCount":events.len(),
             "equity":curve, "coverage":coverage,
         }),

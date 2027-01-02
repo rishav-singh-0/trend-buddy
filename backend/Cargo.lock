@@ -3658,6 +3658,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "nautilus-analysis",
  "serde",
  "serde_json",
 ]
