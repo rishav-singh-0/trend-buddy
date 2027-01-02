@@ -1,6 +1,7 @@
 mod candles;
 mod explorer;
 mod native_replay;
+pub(crate) use native_replay::native_costs;
 #[cfg(test)]
 pub(crate) use native_replay::{NativeConfig, run_backtest};
 mod scheduled_close;
