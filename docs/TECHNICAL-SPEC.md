@@ -10,7 +10,7 @@ This spec describes how to build and host private historical backtesting and liv
 - The private workspace supports GitHub sign-in with one configured numeric account ID. Local Compose can run on loopback without GitHub configuration for development. Session expiry or logout invalidates access to private APIs.
 - Backtest setup can register a new NSE equity during its first JSON upload and shows coverage gaps that block a run. The API retains access to immutable snapshot revisions.
 - The Strategies library configures SMA and eight cash-equity research strategies from backend definitions. It saves versioned presets and can hand an immutable selection of parameters and symbols to Backtest setup. The two futures strategies remain research-only. The repository build discovers SMA, Opening Range Breakout, and Turn of the Month from their strategy crates. The shared worker loads pinned data and persists their runs; SMA uses NautilusTrader and the two observation-backed strategies retain their documented execution models. Legacy Replay run records and worker artifacts remain untouched.
-- Recorded paper trading uses one persisted playback clock and quote budget across two compiled example strategies. The workflow covers IOC fills, fund reservations, gap and restart reconciliation, soft close and square-off. The bundled quote recording is synthetic. Its cash ledger uses gross fills and immediate simulated proceeds. Incoming feed adapters exist; production feed qualification, costed paper accounting, and real broker execution remain open.
+- Recorded paper trading uses one persisted playback clock and quote budget across two compiled example strategies. The workflow covers IOC fills, fund reservations, gap and restart reconciliation, soft close and square-off. The bundled quote recording is synthetic. The account applies one simulation tariff across strategies, with immediate net proceeds. Dated settlement, production feed qualification and real broker execution remain open.
 
 ## Implementation layers
 
@@ -221,7 +221,7 @@ All runs in the paper account share the remaining executable size on each side o
 
 On restart, restore working orders, reservations and committed fills without matching against a pre-restart quote. Only verified recovered execution evidence can establish a gap fill; a fresh quote can support a new fill after review and resume. Candles used for chart recovery or warm-up do not establish fills.
 
-Paper launch requires an explicit Zerodha, Groww, or None tariff. Persist the applied tariff version with the run and account for charges in reservations, fills, and net P&L. The recorded-feed gross-fill ledger is not a costed paper implementation.
+Require an explicit Zerodha, Groww, or None choice for the first deployment. Under the shared account lock, reject conflicting tariff versions and pin the account choice to every run. Reconcile account-day charges across all contributing fills in the same transaction. Preserve fee-free legacy history and include estimated charges in reservations and actual charges in net P&L.
 
 Zerodha is the first broker connection. Market data provider selection remains independent; connecting Zerodha does not select a paper feed. Scope broker order reads to persisted orders that Trend Buddy submitted, identified by broker connection and broker order ID. Never infer order ownership from symbol, side, quantity, or time alone. Broker holdings are a separate read and may include positions from outside Trend Buddy.
 

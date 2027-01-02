@@ -102,7 +102,7 @@ The persistent **trading account** shared by **paper runs**, with simulated cash
 The trader's link to an actual brokerage account. The same connection can serve several purposes without selecting it for any of them. It is distinct from a **paper account**.
 
 **Paper broker tariff**:
-The broker's charge rules selected for a **paper run**. **None** is an explicit choice to simulate without those charges, not a statement about the trader's **broker connection**.
+The versioned simulation charge rules selected for a shared Paper account and pinned to each **paper run** on that account. **None** is an explicit choice to simulate without those charges, not a statement about the trader's **broker connection**.
 
 **Backtest account**:
 The simulated **trading account** dedicated to one **backtest**.
