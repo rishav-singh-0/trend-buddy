@@ -1,0 +1,165 @@
+{
+  "events": [
+    {
+      "decision": {
+        "chargesPaise": 1,
+        "cutoff": false,
+        "executionCandleTime": 1738295100,
+        "orderId": "ETF-1738295100",
+        "pricePaise": 10,
+        "shares": 3,
+        "side": "buy",
+        "slippagePaise": 1,
+        "symbol": "NIFTYBEES",
+        "type": "fill"
+      },
+      "kind": "fill",
+      "time": 1738295100
+    },
+    {
+      "decision": {
+        "consecutiveCandles": 0,
+        "reason": "Exit delayed: no tradable opening",
+        "requiredCandles": 1,
+        "symbol": "NIFTYBEES",
+        "type": "skipped"
+      },
+      "kind": "skipped",
+      "time": 1738640760
+    },
+    {
+      "decision": {
+        "chargesPaise": 1,
+        "cutoff": false,
+        "executionCandleTime": 1738727100,
+        "orderId": "ETF-1738727100",
+        "pricePaise": 19,
+        "shares": 3,
+        "side": "sell",
+        "slippagePaise": 1,
+        "symbol": "NIFTYBEES",
+        "type": "fill"
+      },
+      "kind": "fill",
+      "time": 1738727100
+    },
+    {
+      "decision": {
+        "chargesPaise": 1,
+        "cutoff": false,
+        "executionCandleTime": 1740714300,
+        "orderId": "ETF-1740714300",
+        "pricePaise": 13,
+        "shares": 9,
+        "side": "buy",
+        "slippagePaise": 1,
+        "symbol": "NIFTYBEES",
+        "type": "fill"
+      },
+      "kind": "fill",
+      "time": 1740714300
+    }
+  ],
+  "result": {
+    "benchmark": {
+      "drawdownPct": 34.78260869565217,
+      "finalEquityPaise": 162,
+      "pnlPaise": 62,
+      "returnPct": 62.000000000000014
+    },
+    "calendarControl": {
+      "drawdownPct": 0.0,
+      "finalEquityPaise": 100,
+      "pnlPaise": 0,
+      "returnPct": 0.0
+    },
+    "coverage": [
+      {
+        "adjustment": "raw",
+        "calendar": "synthetic",
+        "expected": 6,
+        "gaps": [
+          {
+            "count": 1,
+            "first": 1738640700,
+            "last": 1738640700
+          }
+        ],
+        "missing": 1,
+        "observed": 5,
+        "sessionWindows": [
+          {
+            "end": 1738295160,
+            "start": 1738295100
+          },
+          {
+            "end": 1738554360,
+            "start": 1738554300
+          },
+          {
+            "end": 1738640760,
+            "start": 1738640700
+          },
+          {
+            "end": 1738727160,
+            "start": 1738727100
+          },
+          {
+            "end": 1740714360,
+            "start": 1740714300
+          },
+          {
+            "end": 1740973560,
+            "start": 1740973500
+          }
+        ],
+        "source": "frozen",
+        "symbol": "NIFTYBEES"
+      }
+    ],
+    "equity": [
+      {
+        "benchmarkPaise": 90,
+        "strategyPaise": 96,
+        "time": 1738295160
+      },
+      {
+        "benchmarkPaise": 135,
+        "strategyPaise": 111,
+        "time": 1738554360
+      },
+      {
+        "benchmarkPaise": 135,
+        "strategyPaise": 111,
+        "time": 1738640760
+      },
+      {
+        "benchmarkPaise": 207,
+        "strategyPaise": 131,
+        "time": 1738727160
+      },
+      {
+        "benchmarkPaise": 135,
+        "strategyPaise": 121,
+        "time": 1740714360
+      },
+      {
+        "benchmarkPaise": 162,
+        "strategyPaise": 148,
+        "time": 1740973560
+      }
+    ],
+    "eventCount": 4,
+    "exposureMinutes": 5,
+    "model": "etf-calendar-open-v1",
+    "openUnits": 9,
+    "strategy": {
+      "drawdownPct": 7.633587786259542,
+      "finalEquityPaise": 148,
+      "pnlPaise": 48,
+      "returnPct": 48.0
+    },
+    "tradesClosed": 1,
+    "wins": null
+  }
+}

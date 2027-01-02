@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 use super::{DEFINITION, MONTH_EXIT, Session, evaluate_open};
 use anyhow::{Context, ensure};
@@ -209,6 +212,8 @@ fn prepare(input: HistoricalInput) -> anyhow::Result<HistoryPlan> {
                 );
             }
             Ok(Box::new(move || {
+                let observations = Rc::new(observations);
+                let settings = Rc::new(settings);
                 let (benchmark, marks) = comparison(
                     &stock,
                     &observations,
@@ -261,8 +266,8 @@ fn date(time: i64) -> anyhow::Result<NaiveDate> {
 
 fn comparison(
     stock: &CandleInput,
-    observations: &Observations,
-    settings: &Settings,
+    observations: &Rc<Observations>,
+    settings: &Rc<Settings>,
     costs: NativeCosts,
     cash: u64,
     scenario: Scenario,
@@ -295,219 +300,9 @@ fn comparison(
     ))
 }
 
-fn simulate(
-    stock: &CandleInput,
-    observations: &Observations,
-    settings: &Settings,
-    costs: NativeCosts,
-    mut cash: u64,
-    scenario: Scenario,
-) -> anyhow::Result<Vec<NativeFrame>> {
-    let mut shares = 0;
-    let mut due = None;
-    let mut mark = 0;
-    let mut receivables = BTreeMap::<NaiveDate, u64>::new();
-    let mut frames = Vec::new();
-    let mut candles = stock.candles.iter().copied().peekable();
-    for window in &stock.windows {
-        let session_date = date(window.start)?;
-        let opening = observations.opening(window.start)?;
-        for distribution in observations
-            .distributions
-            .iter()
-            .filter(|d| d.ex_date == session_date)
-        {
-            let amount = distribution
-                .paise_per_unit
-                .checked_mul(shares)
-                .context("Distribution overflow")?;
-            let payment = receivables.entry(distribution.payment_date).or_default();
-            *payment = payment
-                .checked_add(amount)
-                .context("Distribution overflow")?;
-        }
-        // Cash pays at the end of the payment date; never fund that day's opening order with it.
-        while receivables
-            .first_key_value()
-            .is_some_and(|(date, _)| *date < session_date)
-        {
-            cash = cash
-                .checked_add(receivables.pop_first().unwrap().1)
-                .context("Cash overflow")?;
-        }
-        let calendar: Vec<_> = opening
-            .calendar
-            .sessions
-            .iter()
-            .enumerate()
-            .map(|(index, day)| Session {
-                date: day.date,
-                ordinal: index as u32,
-                shortened: day.shortened,
-            })
-            .collect();
-        let mut events = Vec::new();
-        if let Some(candle) = candles
-            .peek()
-            .filter(|c| c.time == window.start && c.volume > 0)
-        {
-            let (bid, ask) = costs.bid_ask(candle.open_paise)?;
-            let view = EtfOpen::new(
-                ask as f64,
-                cash as f64,
-                opening.median_turnover_paise,
-                costs.charge_paise as f64,
-                true,
-            );
-            let decision = match scenario {
-                Scenario::Strategy => {
-                    evaluate_open(opening.index as u32, &calendar, &view, due, settings)
-                }
-                Scenario::BuyAndHold if shares == 0 => trend_buddy_strategy_core::etf::buy(
-                    &EtfOpen::new(
-                        ask as f64,
-                        cash as f64,
-                        cash as f64,
-                        costs.charge_paise as f64,
-                        true,
-                    ),
-                    1.0,
-                    None,
-                    1.0,
-                ),
-                Scenario::MidMonth if due.is_some_and(|date| session_date >= date) => {
-                    trend_buddy_strategy_core::exit(
-                        vec![ETF.into()],
-                        Execution::Now,
-                        "calendar control exit",
-                    )
-                }
-                Scenario::MidMonth if due.is_none() => {
-                    let index = opening.index;
-                    let session_in_month = calendar[..=index]
-                        .iter()
-                        .rev()
-                        .take_while(|day| day.date.month() == session_date.month())
-                        .count();
-                    match calendar.get(index + settings.count(&MONTH_EXIT)) {
-                        Some(exit)
-                            if session_in_month == CONTROL_ENTRY_SESSION && !exit.shortened =>
-                        {
-                            trend_buddy_strategy_core::etf::buy(
-                                &view,
-                                1.0,
-                                Some(Execution::DateOpen(exit.date)),
-                                settings.number(&PARTICIPATION),
-                            )
-                        }
-                        _ => trend_buddy_strategy_core::hold("outside the control window"),
-                    }
-                }
-                _ => trend_buddy_strategy_core::hold("position retained"),
-            };
-            let order = match decision {
-                Decision::Enter { trades } => {
-                    let trade = &trades[0];
-                    due = match trade.exit_at {
-                        Some(Execution::DateOpen(exit)) => Some(exit),
-                        None if matches!(scenario, Scenario::BuyAndHold) => None,
-                        _ => anyhow::bail!("ETF strategy returned no dated exit"),
-                    };
-                    shares = trade.legs[0]
-                        .quantity
-                        .min(cash.saturating_sub(costs.charge_paise) / ask);
-                    ensure!(shares > 0, "ETF order cannot be funded");
-                    cash -= shares * ask + costs.charge_paise;
-                    Some((NativeSide::Buy, ask, shares))
-                }
-                Decision::Exit { .. } => {
-                    due = None;
-                    let sold = std::mem::take(&mut shares);
-                    let proceeds = sold.checked_mul(bid).context("Sale proceeds overflow")?
-                        - costs.charge_paise;
-                    cash = cash.checked_add(proceeds).context("Cash overflow")?;
-                    Some((NativeSide::Sell, bid, sold))
-                }
-                Decision::Skip { reason } => {
-                    events.push(NativeEvent::Skipped {
-                        required_candles: 0,
-                        consecutive_candles: 0,
-                        reason: reason.into(),
-                    });
-                    None
-                }
-                _ => None,
-            };
-            if let Some((side, price_paise, quantity)) = order {
-                events.push(NativeEvent::Fill {
-                    order_id: format!("ETF-{}", window.start),
-                    side,
-                    shares: quantity,
-                    price_paise,
-                    charges_paise: costs.charge_paise as i64,
-                    charge_breakdown: None,
-                    slippage_paise: costs.slippage_paise,
-                    execution_candle_time: window.start,
-                    cutoff: false,
-                });
-            }
-        } else {
-            events.push(NativeEvent::Skipped {
-                required_candles: 1,
-                consecutive_candles: 0,
-                reason: if due.is_some_and(|d| d <= session_date) {
-                    "Exit delayed: no tradable opening"
-                } else {
-                    "No tradable opening"
-                }
-                .into(),
-            });
-        }
-        for time in (window.start + 60..=window.end).step_by(60) {
-            let candle = candles.next_if(|candle| candle.time == time - 60);
-            if let Some(candle) = candle {
-                mark = candle.close_paise;
-            }
-            if time == window.end {
-                cash = cash
-                    .checked_add(receivables.remove(&session_date).unwrap_or(0))
-                    .context("Cash overflow")?;
-            }
-            let equity = receivables.values().try_fold(
-                u128::from(cash) + u128::from(shares) * u128::from(mark),
-                |total, amount| {
-                    total
-                        .checked_add(u128::from(*amount))
-                        .context("Equity overflow")
-                },
-            )?;
-            frames.push(NativeFrame {
-                time,
-                candle: None,
-                events: Vec::new(),
-                cash_paise: cash,
-                spendable_cash_paise: cash,
-                shares,
-                equity_paise: equity.try_into()?,
-                stock_pool: Some(StockPoolFrame {
-                    stocks: vec![StockFrame {
-                        symbol: ETF.into(),
-                        candle,
-                        shares,
-                    }],
-                    events: std::mem::take(&mut events)
-                        .into_iter()
-                        .map(|event| StockEvent {
-                            symbol: ETF.into(),
-                            event,
-                        })
-                        .collect(),
-                }),
-            });
-        }
-    }
-    Ok(frames)
-}
+#[path = "native.rs"]
+mod native;
+use native::simulate;
 
 #[cfg(test)]
 mod tests {
@@ -555,7 +350,7 @@ mod tests {
                 paise_per_unit: 2,
             }],
         };
-        let stock = CandleInput {
+        let mut stock = CandleInput {
             symbol: ETF.into(),
             windows: [day(1, 31), day(2, 3), day(2, 4), day(2, 5)]
                 .into_iter()
@@ -586,26 +381,71 @@ mod tests {
             slippage_paise: 1,
             broker: None,
         };
-        let frames = simulate(
-            &stock,
-            &observations,
-            &settings,
-            costs,
-            100,
-            Scenario::Strategy,
-        )?;
+        let observations = Rc::new(observations);
+        let settings = Rc::new(settings);
+        let run = |stock: &CandleInput| {
+            simulate(
+                stock,
+                &observations,
+                &settings,
+                costs,
+                100,
+                Scenario::Strategy,
+            )
+        };
+        let frames = run(&stock)?;
+        // Frozen legacy marks: 3 units at 10 plus fee; 6 unpaid on Feb 3–4;
+        // delayed sale at 19 less fee and payment at the Feb 5 close.
         assert_eq!(
-            frames.iter().map(|f| f.shares).collect::<Vec<_>>(),
-            [3, 3, 3, 0]
+            frames
+                .iter()
+                .map(|f| (
+                    f.shares,
+                    f.cash_paise,
+                    f.spendable_cash_paise,
+                    f.equity_paise
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (3, 69, 69, 96),
+                (3, 69, 69, 111),
+                (3, 69, 69, 111),
+                (0, 131, 131, 131)
+            ]
         );
-        assert_eq!(frames[0].cash_paise, 69); // 1% of ₹30 turnover buys three units at 10 paise.
-        assert_eq!(frames[1].equity_paise, 111); // Includes an unpaid six-paise distribution.
-        assert_eq!(frames[2].cash_paise, 69);
-        assert_eq!(frames[3].cash_paise, 131); // Delayed sale at 19 paise, fee and distribution.
         assert!(matches!(
             frames[2].stock_pool.as_ref().unwrap().events[0].event,
             NativeEvent::Skipped { .. }
         ));
+        // Zero volume also defers the exit. Before the payment-day close
+        // the sale is cash, but the six-paise receivable is still only equity.
+        stock.candles.insert(
+            2,
+            NativeCandle {
+                time: start(day(2, 4)),
+                volume: 0,
+                ..stock.candles[1]
+            },
+        );
+        stock.windows[3].end += 60;
+        let longer = run(&stock)?;
+        assert_eq!(
+            longer[2].stock_pool.as_ref().unwrap().events,
+            frames[2].stock_pool.as_ref().unwrap().events
+        );
+        assert_eq!(
+            (
+                longer[3].shares,
+                longer[3].cash_paise,
+                longer[3].equity_paise
+            ),
+            (0, 125, 131)
+        );
+        assert_eq!(longer[4].cash_paise, 131);
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "frozen.rs"]
+mod frozen;
