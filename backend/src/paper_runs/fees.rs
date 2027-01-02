@@ -20,6 +20,91 @@ pub(super) fn estimate(tariff: Tariff, shares: i64, price_paise: i64) -> anyhow:
     broker(tariff).map_or(Ok(0), |broker| broker.reserve_buy(value.into()))
 }
 
+// Preview only this IST day. A second delivery sale can share the first
+// debit, and a same-day sale can change charges on earlier buys.
+pub(super) fn sale_funded(
+    runs: &[StoredRun],
+    seller: &StoredRun,
+    time: chrono::DateTime<chrono::Utc>,
+    book: super::TopOfBook,
+    available: i64,
+) -> anyhow::Result<bool> {
+    let view = &seller.view;
+    let (id, requested) = if seller.pending() {
+        let order = view.orders.last().unwrap();
+        if order.side != OrderSide::Sell {
+            return Ok(true);
+        }
+        (order.id, order.requested_shares)
+    } else if view.status == super::RunStatus::Closing {
+        (view.orders.len() as i64 + 1, view.position_shares)
+    } else {
+        return Ok(true);
+    };
+    let Some(tariff) = broker(seller.tariff()?) else {
+        return Ok(true);
+    };
+    let shares = requested.min(book.bid_shares);
+    if shares == 0 {
+        return Ok(true);
+    }
+    let day = time.with_timezone(&crate::kite::ist()).date_naive();
+    let mut fills = Vec::new();
+    let mut budget = i128::from(available) + i128::from(shares) * i128::from(book.bid_paise);
+    for run in runs.iter().filter(|run| !run.legacy()) {
+        for order in &run.view.orders {
+            for fill in &order.fills {
+                if fill
+                    .quote_time
+                    .with_timezone(&crate::kite::ist())
+                    .date_naive()
+                    == day
+                {
+                    budget += i128::from(fill.charges_paise);
+                    fills.push((
+                        &run.view.instrument,
+                        (run.view.id, order.id),
+                        order.side,
+                        fill.clone(),
+                    ));
+                }
+            }
+        }
+    }
+    fills.push((
+        &view.instrument,
+        (view.id, id),
+        OrderSide::Sell,
+        Fill {
+            shares,
+            price_paise: book.bid_paise,
+            quote_time: time,
+            book,
+            available_shares_before: book.bid_shares,
+            charges_paise: 0,
+        },
+    ));
+    let mut legs: Vec<_> = fills
+        .iter_mut()
+        .map(|(stock, order, side, fill)| {
+            fill.charges_paise = 0;
+            Leg {
+                stock,
+                order: *order,
+                side: *side,
+                fill,
+                basis: Turnover::default(),
+            }
+        })
+        .collect();
+    reconcile_day(tariff, &mut legs)?;
+    Ok(legs
+        .iter()
+        .map(|leg| i128::from(leg.fill.charges_paise))
+        .sum::<i128>()
+        <= budget)
+}
+
 type OrderKey = (i64, i64);
 
 struct Leg<'a> {
@@ -34,11 +119,11 @@ pub(super) fn reconcile(runs: &mut [StoredRun]) -> anyhow::Result<()> {
     let Some(first) = runs.iter().find(|run| !run.legacy()) else {
         return Ok(());
     };
-    let tariff = first.view.tariff;
+    let tariff = first.tariff()?;
     let mut days = BTreeMap::<_, Vec<Leg>>::new();
     for run in runs.iter_mut().filter(|run| !run.legacy()) {
         let view = &mut run.view;
-        ensure!(view.tariff == tariff, "Mixed paper account tariffs");
+        ensure!(view.tariff == Some(tariff), "Mixed paper account tariffs");
         for order in &mut view.orders {
             for fill in &mut order.fills {
                 fill.charges_paise = 0;
@@ -285,7 +370,7 @@ mod tests {
     fn groww_waives_only_the_broker_dp_component_below_one_hundred_rupees() -> anyhow::Result<()> {
         for (price, total) in [(9_900, 706), (10_000, 2655)] {
             let mut runs = [sale(1, 1, price)];
-            runs[0].view.tariff = Tariff::GrowwNseCashV1;
+            runs[0].view.tariff = Some(Tariff::GrowwNseCashV1);
             reconcile(&mut runs)?;
             assert_eq!(runs[0].view.charges_paise, total);
         }
@@ -301,7 +386,7 @@ mod tests {
         reconcile(&mut runs)?;
         assert_eq!(runs[0].view.charges_paise + runs[1].view.charges_paise, 111);
         for run in runs {
-            assert!(run.view.charges_paise <= estimate(run.view.tariff, 1, 30_000)?);
+            assert!(run.view.charges_paise <= estimate(run.tariff()?, 1, 30_000)?);
         }
         Ok(())
     }
