@@ -828,6 +828,21 @@ mod tests {
                 - value(buy, "chargesPaise")
                 - value(sell, "chargesPaise");
             assert_eq!(run["result"]["strategy"]["pnlPaise"], net);
+
+            let (status, again) = call("POST", format!("{path}/rerun"), Value::Null).await?;
+            assert_eq!(status, StatusCode::ACCEPTED, "{again}");
+            assert!(process_one(&pool).await?);
+            let rerun_path = format!("/api/backtests/{}", again["id"]);
+            let (_, repeated) = call("GET", rerun_path.clone(), Value::Null).await?;
+            assert_eq!(repeated["inputs"]["costs"], run["inputs"]["costs"]);
+            assert_eq!(repeated["result"], run["result"]);
+            let (_, repeated_fills) = call(
+                "GET",
+                format!("{rerun_path}/events?fills=true&session=2025-12-31"),
+                Value::Null,
+            )
+            .await?;
+            assert_eq!(repeated_fills, fills);
         }
         Ok(())
     }
