@@ -3708,6 +3708,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "nautilus-backtest",
+ "nautilus-common",
+ "nautilus-core",
+ "nautilus-execution",
+ "nautilus-model",
+ "nautilus-trading",
  "serde",
  "serde_json",
  "trend-buddy-strategy-core",
