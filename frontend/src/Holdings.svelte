@@ -13,7 +13,8 @@
     cached: boolean
     fundsUnavailable?: boolean
     holdings: BrokerHolding[]
-    history?: { date: string; fetchedAt: string; holdings: BrokerHolding[] }[]
+    accountId?: string | null
+    savedDates?: string[]
   }
   type Classifications = {
     instruments: Record<string, { asset: Asset; cap?: string; sector?: string }>
@@ -26,6 +27,13 @@
   const dateIST = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' })
   const syncTime = new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' })
   const tones = ['large', 'mid', 'small', 'sector-4', 'sector-5', 'sector-6', 'sector-7'].map(name => `var(--chart-${name})`)
+  type SavedHoldings = { fetchedAt: string; holdings: BrokerHolding[] }
+  let savedDates = $state.raw<string[]>([])
+  let accountId: string | null | undefined
+  let catalog: Classifications = { instruments: {} }
+  let snapshotRequest: AbortController | undefined
+  let applying = $state(false)
+  let snapshotError = $state('')
   let snapshots = $state.raw<(PortfolioSnapshot & { fetchedAt: string })[]>([])
   let source = $state.raw<Pick<BrokerHoldings, 'broker' | 'fetchedAt' | 'cached' | 'fundsUnavailable'>>()
   let pending = $state(true)
@@ -57,13 +65,16 @@
     request?.abort()
     const controller = request = new AbortController()
     const { signal } = controller
+    cancelSnapshotRead()
     snapshots = []
+    savedDates = []
+    accountId = undefined
     source = undefined
     pending = true
     unavailable = ''
     try {
       const broker = choice === 'zerodhaKiteCli' ? 'zerodha-kite-cli' : 'zerodha'
-      const [response, catalog] = await Promise.all([
+      const [response, classifications] = await Promise.all([
         fetch(`/api/broker/${broker}/holdings`, { cache: 'no-store', signal }),
         fetch('/api/broker/portfolio/classifications', { cache: 'no-store', signal })
           .then(async (response): Promise<Classifications> => response.ok ? await response.json() as Classifications : { instruments: {} })
@@ -81,29 +92,79 @@
       if (signal.aborted) return
       const date = dateIST.format(new Date(result.fetchedAt))
       source = { broker: result.broker, fetchedAt: result.fetchedAt, cached: result.cached, fundsUnavailable: result.fundsUnavailable }
-      snapshots = [{ date, fetchedAt: result.fetchedAt, holdings: result.holdings }, ...(result.history ?? [])].map(item => ({
-        date: item.date,
-        fetchedAt: item.fetchedAt,
-        holdings: item.holdings.flatMap(row => {
-          const quantity = brokerHoldingQuantity(row)
-          const key = `${row.exchange}:${row.symbol}`.toUpperCase()
-          const isin = row.isin?.trim().toUpperCase() || catalog.symbols?.[key]
-          const classification = isin ? catalog.instruments[isin] : undefined
-          const asset = row.coinFund ? 'fund' : classification?.asset ?? 'unknown'
-          return quantity > 0 ? [{
-            symbol: row.symbol, name: row.fundName ?? undefined, asset, horizon: 'untagged',
-            listedFund: asset === 'fund' && !row.coinFund && /^(NSE|BSE)$/i.test(row.exchange),
-            cap: classification?.cap, sector: classification?.sector,
-            invested: quantity * row.averagePrice, current: quantity * row.lastPrice,
-          }] : []
-        }),
-      }))
+      catalog = classifications
+      accountId = result.accountId
+      savedDates = [date, ...(result.savedDates ?? [])]
+      snapshots = [normalizeSnapshot(date, result)]
       filters = { ...filters, date }
     } catch {
       if (!signal.aborted) unavailable = 'Could not load the portfolio snapshot.'
     } finally {
       if (!signal.aborted) pending = false
     }
+  }
+
+  function normalizeSnapshot(date: string, item: SavedHoldings) {
+    return {
+      date,
+      fetchedAt: item.fetchedAt,
+      holdings: item.holdings.flatMap(row => {
+        const quantity = brokerHoldingQuantity(row)
+        const key = `${row.exchange}:${row.symbol}`.toUpperCase()
+        const isin = row.isin?.trim().toUpperCase() || catalog.symbols?.[key]
+        const classification = isin ? catalog.instruments[isin] : undefined
+        const asset = row.coinFund ? 'fund' : classification?.asset ?? 'unknown'
+        return quantity > 0 ? [{
+          symbol: row.symbol, name: row.fundName ?? undefined, asset, horizon: 'untagged' as const,
+          listedFund: asset === 'fund' && !row.coinFund && /^(NSE|BSE)$/i.test(row.exchange),
+          cap: classification?.cap, sector: classification?.sector,
+          invested: quantity * row.averagePrice, current: quantity * row.lastPrice,
+        }] : []
+      }),
+    }
+  }
+
+  function cancelSnapshotRead() {
+    snapshotRequest?.abort()
+    snapshotRequest = undefined
+    applying = false
+    snapshotError = ''
+  }
+
+  async function applyFilters(event: SubmitEvent) {
+    event.preventDefault()
+    if (applying) return
+    const selection = { ...draft, assets: [...draft.assets] }
+    if (!snapshots.some(item => item.date === selection.date)) {
+      if (!accountId) {
+        snapshotError = 'Could not load this snapshot. Try again.'
+        return
+      }
+      const controller = snapshotRequest = new AbortController()
+      const { signal } = controller
+      applying = true
+      snapshotError = ''
+      try {
+        const query = new URLSearchParams({ accountId })
+        const response = await fetch(`/api/broker/portfolio/snapshots/${encodeURIComponent(selection.date)}?${query}`, { cache: 'no-store', signal })
+        if (signal.aborted) return
+        if (response.status === 401) onSignedOut()
+        if (!response.ok) throw new Error()
+        const saved: SavedHoldings = await response.json()
+        if (signal.aborted) return
+        snapshots = [...snapshots, normalizeSnapshot(selection.date, saved)]
+      } catch {
+        if (!signal.aborted) snapshotError = 'Could not load this snapshot. Try again.'
+        return
+      } finally {
+        if (snapshotRequest === controller) {
+          applying = false
+          snapshotRequest = undefined
+        }
+      }
+    }
+    filters = selection
+    dialog.close()
   }
 
   $effect(() => {
@@ -115,10 +176,14 @@
       return
     }
     untrack(() => { void load(settings.broker) })
-    return () => request?.abort()
+    return () => {
+      request?.abort()
+      cancelSnapshotRead()
+    }
   })
 
   function openFilters() {
+    snapshotError = ''
     draft = { ...filters, assets: [...filters.assets] }
     dialog.showModal()
   }
@@ -229,11 +294,11 @@
   {/if}
 </section>
 
-<dialog class="dialog" bind:this={dialog} aria-labelledby="holdings-filter-title">
+<dialog class="dialog" bind:this={dialog} oncancel={cancelSnapshotRead} aria-labelledby="holdings-filter-title">
   <header><h2 id="holdings-filter-title">Filter holdings</h2></header>
-  <form onsubmit={event => { event.preventDefault(); filters = draft; dialog.close() }}>
-    <div class="filter-fields">
-      <label>Snapshot <select bind:value={draft.date}>{#each snapshots as item (item.date)}<option value={item.date}>{marketDate(item.date)}</option>{/each}</select></label>
+  <form onsubmit={applyFilters}>
+    <div class="filter-fields" inert={applying}>
+      <label>Snapshot <select bind:value={draft.date}>{#each savedDates as date (date)}<option value={date}>{marketDate(date)}</option>{/each}</select></label>
       <fieldset><legend>Asset types</legend><div>
         {#each assetKeys as asset}<label><input type="checkbox" value={asset} bind:group={draft.assets} /> {assets[asset]}</label>{/each}
       </div></fieldset>
@@ -241,10 +306,11 @@
         {#each Object.entries(horizons) as [value, label]}<label><input type="radio" {value} bind:group={draft.horizon} /> {label}</label>{/each}
       </div></fieldset>
     </div>
+    {#if snapshotError}<p role="alert">{snapshotError}</p>{/if}
     <div class="filter-footer">
-      <button class="action" type="button" onclick={() => { draft = initialFilters(latest?.date) }}>Reset</button>
-      <button class="action" type="button" onclick={() => dialog.close()}>Cancel</button>
-      <button class="action primary" type="submit">Apply filters</button>
+      <button class="action" type="button" disabled={applying} onclick={() => { draft = initialFilters(latest?.date); snapshotError = '' }}>Reset</button>
+      <button class="action" type="button" onclick={() => { cancelSnapshotRead(); dialog.close() }}>Cancel</button>
+      <button class="action primary" type="submit" disabled={applying}>{applying ? 'Loading snapshot…' : 'Apply filters'}</button>
     </div>
   </form>
 </dialog>

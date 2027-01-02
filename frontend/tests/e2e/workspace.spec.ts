@@ -87,6 +87,42 @@ test('workspace: Portfolio lists pledged shares and Coin fund units', async ({ p
   }
 })
 
+test('workspace: Portfolio loads the selected saved date on apply and retries a failed read', async ({ page }) => {
+  const holding = { exchange: 'NSE', isin: '', quantity: 1, t1Quantity: 0, usedQuantity: 0, averagePrice: 10, lastPrice: 100 }
+  const earlier = '2026-11-27'
+  let reads = 0
+  await page.route(/\/api\/broker\/zerodha(?:-kite-cli)?\/holdings$/, route => route.fulfill({ json: {
+    broker: 'Zerodha', fetchedAt: '2026-11-30T10:00:00Z', cached: true,
+    accountId: 'account-A', savedDates: [earlier], holdings: [{ ...holding, symbol: 'CURRENT' }],
+  } }))
+  await page.route('**/api/broker/portfolio/classifications', route => route.fulfill({ json: { instruments: {} } }))
+  await page.route('**/api/broker/portfolio/snapshots/**', route => {
+    const url = new URL(route.request().url())
+    expect(url.pathname).toBe('/api/broker/portfolio/snapshots/' + earlier)
+    expect(url.searchParams.get('accountId')).toBe('account-A')
+    reads += 1
+    return reads === 1 ? route.fulfill({ status: 503 }) : route.fulfill({ json: {
+      fetchedAt: '2026-11-27T10:00:00Z', holdings: [{ ...holding, symbol: 'EARLIER' }],
+    } })
+  })
+  await page.goto('/portfolio')
+  const positions = page.getByRole('region', { name: 'Positions' })
+  await expect(positions.getByText('CURRENT', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Filter', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Filter holdings' })
+  const date = dialog.getByRole('combobox', { name: 'Snapshot' })
+  await date.selectOption(earlier)
+  expect(reads).toBe(0)
+  await dialog.getByRole('button', { name: 'Apply filters' }).click()
+  await expect(dialog.getByRole('alert')).toContainText('Could not load this snapshot')
+  await expect(date).toHaveValue(earlier)
+  await expect(positions.getByText('CURRENT', { exact: true })).toBeVisible()
+  await dialog.getByRole('button', { name: 'Apply filters' }).click()
+  await expect(dialog).not.toBeVisible()
+  await expect(positions.getByText('EARLIER', { exact: true })).toBeVisible()
+  expect(reads).toBe(2)
+})
+
 test('presets: create, update, cancel deletion, and delete a preset', async ({ page }) => {
   await page.goto('/strategies')
   const strategy = page.getByRole('button', { name: 'SMA crossover', exact: true })

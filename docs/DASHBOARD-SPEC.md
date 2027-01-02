@@ -32,6 +32,8 @@ The default view uses the latest portfolio snapshot, all asset types, all holdin
 
 Show the selected date, matching holding count, horizon, asset selection, and basis. Apply the same filtered holding set and basis to all breakdown panels. A selection with no matching holdings is valid.
 
+When **Apply filters** selects a saved date that has not loaded, keep the previous breakdown visible until the snapshot arrives, then apply the draft. If the read fails, keep the dialog and draft open so the trader can retry. Do not display the failed selection as empty holdings. Portfolio totals still reflect the latest snapshot.
+
 | Panel | Data and denominator |
 | --- | --- |
 | **Stocks** | Use the inner ring to group stock exposure into large, mid, and small cap. Use the outer ring for constituents within each cap group. The **Individual stocks** disclosure lists constituents and their shares. Both rings use total included stock exposure as the denominator. Keep the disclosure open across filter changes whenever constituents remain available. |

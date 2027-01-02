@@ -1,5 +1,9 @@
+mod portfolio;
+
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+#[cfg(test)]
+use std::time::SystemTime;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use axum::extract::{Query, Request, State};
@@ -12,11 +16,14 @@ use chrono::{DateTime, Utc};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, types::Json as DbJson};
+use sqlx::PgPool;
 use tokio::sync::Mutex;
 
 use crate::auth::{SessionLease, private, random_secret, setting};
 use crate::kite_cli;
+use portfolio::{finish_holdings, saved_holdings};
+#[cfg(test)]
+use portfolio::{holdings_response, save_holdings};
 
 const ZERODHA: (&str, &str) = ("zerodha", "Zerodha");
 const KITE_CLI: (&str, &str) = (kite_cli::ID, kite_cli::LABEL);
@@ -138,17 +145,8 @@ struct Holdings {
     cached: bool,
     funds_unavailable: bool,
     holdings: Vec<Holding>,
-    history: Vec<DatedHoldings>,
-}
-
-#[derive(Serialize, sqlx::FromRow)]
-#[serde(rename_all = "camelCase")]
-struct DatedHoldings {
-    date: chrono::NaiveDate,
-    fetched_at: DateTime<Utc>,
-    holdings: DbJson<Vec<Holding>>,
-    #[serde(skip)]
-    broker: String,
+    account_id: Option<String>,
+    saved_dates: Vec<chrono::NaiveDate>,
 }
 
 #[derive(Serialize)]
@@ -206,6 +204,10 @@ pub(crate) fn routes(pool: PgPool) -> Router {
         .route("/broker/zerodha-kite-cli/holdings", get(cli_holdings))
         .route("/broker/zerodha-kite-cli/orders", get(cli_orders))
         .route("/broker/zerodha-kite-cli/trades", get(cli_trades))
+        .route(
+            "/broker/portfolio/snapshots/{date}",
+            get(portfolio::snapshot),
+        )
         .route(
             "/broker/portfolio/classifications",
             get(crate::instrument_reference::classifications),
@@ -446,104 +448,6 @@ async fn cli_trades() -> Result<Json<Vec<Trade>>, StatusCode> {
         .map_err(cli_status_code)
 }
 
-async fn finish_holdings(
-    pool: &PgPool,
-    broker: (&'static str, &'static str),
-    account: &str,
-    holdings: Vec<Holding>,
-    funds: Result<Vec<CoinHolding>, StatusCode>,
-) -> Result<Json<Holdings>, StatusCode> {
-    match funds {
-        Ok(funds) => save_holdings(pool, broker, account, merge_holdings(holdings, funds)).await,
-        Err(error) => {
-            // A partial sync must not replace a previously complete snapshot.
-            let mut response = match saved_holdings(pool, Some(account), error).await {
-                Ok(saved) => saved,
-                Err(status) if status == error => {
-                    holdings_response(broker.1, SystemTime::now().into(), false, holdings)
-                }
-                Err(status) => return Err(status),
-            };
-            response.funds_unavailable = true;
-            Ok(response)
-        }
-    }
-}
-
-async fn save_holdings(
-    pool: &PgPool,
-    broker: (&'static str, &'static str),
-    account: &str,
-    holdings: Vec<Holding>,
-) -> Result<Json<Holdings>, StatusCode> {
-    let fetched_at: DateTime<Utc> = SystemTime::now().into();
-    sqlx::query(
-        "INSERT INTO broker_portfolio_snapshots (broker, broker_account, fetched_at, holdings)
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT (broker_account, snapshot_date) DO UPDATE SET
-             broker = EXCLUDED.broker, fetched_at = EXCLUDED.fetched_at, holdings = EXCLUDED.holdings
-         WHERE broker_portfolio_snapshots.fetched_at <= EXCLUDED.fetched_at",
-    )
-    .bind(broker.0)
-    .bind(account)
-    .bind(fetched_at)
-    .bind(DbJson(holdings))
-    .execute(pool)
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let mut response =
-        saved_holdings(pool, Some(account), StatusCode::INTERNAL_SERVER_ERROR).await?;
-    response.cached = false;
-    Ok(response)
-}
-
-async fn saved_holdings(
-    pool: &PgPool,
-    account: Option<&str>,
-    missing: StatusCode,
-) -> Result<Json<Holdings>, StatusCode> {
-    let mut snapshots = sqlx::query_as::<_, DatedHoldings>(
-        "SELECT snapshot_date AS date, fetched_at, holdings, broker
-         FROM broker_portfolio_snapshots
-         WHERE broker_account = COALESCE($1, (
-             SELECT broker_account FROM broker_portfolio_snapshots
-             ORDER BY fetched_at DESC, broker_account LIMIT 1
-         ))
-         ORDER BY snapshot_date DESC",
-    )
-    .bind(account)
-    .fetch_all(pool)
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .into_iter();
-    let latest = snapshots.next().ok_or(missing)?;
-    let broker = if latest.broker == KITE_CLI.0 {
-        KITE_CLI.1
-    } else {
-        ZERODHA.1
-    };
-    let mut response = holdings_response(broker, latest.fetched_at, true, latest.holdings.0);
-    response.history = snapshots.collect();
-    Ok(response)
-}
-
-fn holdings_response(
-    broker: &'static str,
-    fetched_at: DateTime<Utc>,
-    cached: bool,
-    holdings: Vec<Holding>,
-) -> Json<Holdings> {
-    Json(Holdings {
-        broker,
-        currency: "INR",
-        fetched_at,
-        cached,
-        funds_unavailable: false,
-        holdings,
-        history: Vec::new(),
-    })
-}
-
 async fn disconnect(broker: Broker) -> Result<StatusCode, StatusCode> {
     let Extension(broker) = broker.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let mut connection = broker.connection.lock().await;
@@ -596,6 +500,7 @@ mod tests {
             "INSERT INTO broker_portfolio_snapshots (broker, broker_account, fetched_at, holdings)
              VALUES ('zerodha', 'merged', '2026-12-01T18:29:59Z', '[]'),
                     ('zerodha-kite-cli', 'merged', '2026-12-01T18:30:00Z', '[]'),
+                    ('zerodha', 'other', '2026-12-01T12:00:00Z', '[]'),
                     ('zerodha', 'other', '2026-12-03T12:00:00Z', '[]')",
         )
         .execute(&pool)
@@ -607,14 +512,33 @@ mod tests {
             .unwrap()
             .0;
         assert_eq!(merged.broker, KITE_CLI.1);
-        assert_eq!(merged.history.len(), 1);
-        assert_eq!(merged.history[0].date.to_string(), "2026-12-01");
+        assert_eq!(merged.saved_dates.len(), 1);
+        let date = merged.saved_dates[0];
+        assert_eq!(date.to_string(), "2026-12-01");
+        assert_eq!(merged.account_id.as_deref(), Some("merged"));
+        let historical = portfolio::read_snapshot(&pool, "merged", date)
+            .await
+            .unwrap();
+        assert_eq!(
+            historical.fetched_at.to_rfc3339(),
+            "2026-12-01T18:29:59+00:00"
+        );
+        assert!(matches!(
+            portfolio::read_snapshot(
+                &pool,
+                "other",
+                chrono::NaiveDate::from_ymd_opt(2026, 12, 2).unwrap()
+            )
+            .await,
+            Err(StatusCode::NOT_FOUND)
+        ));
         let disconnected = saved_holdings(&pool, None, StatusCode::CONFLICT)
             .await
             .unwrap()
             .0;
         assert_eq!(disconnected.broker, ZERODHA.1);
-        assert!(disconnected.history.is_empty());
+        assert_eq!(disconnected.account_id.as_deref(), Some("other"));
+        assert_eq!(disconnected.saved_dates, [date]);
 
         let first = save_holdings(&pool, ZERODHA, "today", vec![])
             .await
@@ -626,7 +550,7 @@ mod tests {
             .unwrap()
             .0;
         assert_eq!(cli.broker, KITE_CLI.1);
-        assert!(cli.history.is_empty());
+        assert!(cli.saved_dates.is_empty());
     }
 
     async fn broker_flow(pool: Option<PgPool>) {

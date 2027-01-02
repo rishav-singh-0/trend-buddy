@@ -1,6 +1,7 @@
 workspace: Dashboard opens and survives reload
 workspace: Portfolio opens and survives reload
 workspace: Portfolio lists pledged shares and Coin fund units
+workspace: Portfolio loads the selected saved date on apply and retries a failed read
 workspace: Strategies opens and survives reload
 workspace: Backtests opens and survives reload
 workspace: Deploy opens and survives reload

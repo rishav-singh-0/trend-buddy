@@ -9,10 +9,8 @@ The app already has snapshot import in Backtest setup, a compiled Strategies lib
 
 ## Medium
 
-- [ ] Start the backend efficiency pass with Portfolio. Measure initial response size, snapshot query work, and broker refresh time with short and long saved histories. Keep the existing Rust app and PostgreSQL deployment; hide provider, persistence, and fallback details behind a small Portfolio interface. Review Backtest separately without changing its immutable input contract.
-- [x] Add optional pre-range SMA warm-up: fetch and pin available candles without blocking launch on a shortfall.
-- [x] Support 15-minute SMA signals using complete one-minute candles, with execution still at the next minute open.
-- [x] Require a complete exchange week for weekly SMA and verify evaluation at the last trading close, including a holiday week.
+- [ ] Measure live Portfolio broker refresh time separately. Review Backtest separately without changing its immutable input contract.
+
 - [ ] Complete backtest coverage and automatic backfill for declared intervals. Expand verified NSE calendar and auction coverage. Add daily input support when the first strategy requiring daily candles is registered.
 - [ ] Extend tariff coverage and tariff-aware reporting, add saved-run comparison, and retain verified builds so exact reruns survive upgrades.
 - [ ] Move browser-local symbol baskets into shared workspace storage for Strategies and Screener.
