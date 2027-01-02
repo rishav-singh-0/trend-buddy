@@ -1,5 +1,7 @@
 # Private production host
 
+> This guide deploys the existing full stack, not the planned [standalone live runner](adr/0011-local-workspace-remote-live-runner.md). Do not use it to size or provision the runner.
+
 Starting with a fresh Ubuntu server? Follow the [VPS deployment guide](VPS-DEPLOYMENT.md) first.
 
 Run one app replica and TimescaleDB on the same always-on host. Axum starts the paper worker in the app process. Use the standalone [production Compose file](../compose.production.yaml) for this deployment. [Hosting decision](adr/0006-single-host-production-with-off-host-backups.md)

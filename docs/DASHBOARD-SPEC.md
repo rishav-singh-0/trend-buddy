@@ -1,6 +1,6 @@
 # Dashboard frontend specification
 
-The signed-in Dashboard at `/` lets the trader review holdings in the holding account and monitor simulated activity in the paper account. The [approved dashboard preview](../designs/dashboard.html) is the visual and interaction reference for [the Svelte Dashboard](../frontend/src/Dashboard.svelte). The preview uses sample balances, dates, orders, broker status, and notifications.
+The local Dashboard at `/` lets the trader review holdings in the holding account and monitor simulated activity in the paper account. The [approved dashboard preview](../designs/dashboard.html) is the visual and interaction reference for [the Svelte Dashboard](../frontend/src/Dashboard.svelte). The preview uses sample balances, dates, orders, broker status, and notifications.
 
 ## Layout and workspace controls
 
@@ -48,6 +48,8 @@ For look-through, multiply each included fund holding's amount on the selected b
 Pointer hover and keyboard focus show the corresponding name and share. Selecting a slice or its legend button pins the selection, and activating it again or pressing Escape clears it in that chart. Use the slice highlight and the corresponding legend state. Pointer interaction leaves the ring free of rectangular focus and tap outlines. The legend exposes the names, percentages, and pressed state to assistive technology and keeps a visible keyboard focus indicator.
 
 ## Paper activity
+
+Identify Local Paper or Remote Paper on paper activity and preserve that account in links to orders and runs. Never add the two balances together.
 
 **Deployed strategies** lists paper runs with their strategy or version label, run number, status, allocation, and signed P&L. Show the running count and provide **Open paper account**. Preserve links to run details and the existing requirements for available cash, blocked cash, and P&L after charges. Label before-fee figures distinctly when the available data or preview provides only those figures.
 

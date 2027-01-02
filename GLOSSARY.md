@@ -8,10 +8,13 @@ Trend Buddy lets traders test strategies and see which run placed an order or ho
 The trader's rules for evaluating inputs and deciding when to trade.
 
 **Stock pool**:
-The stocks made available to one **backtest** or **deployment**, selected individually or from a **symbol basket**.
+The ordered set of distinct stocks available to one **strategy run**. It can combine individual stocks and multiple **symbol baskets**. Different runs can share stocks.
+
+**Watchlist**:
+A named list of stocks to monitor in Explore. Its membership is independent of any **symbol basket**.
 
 **Symbol basket**:
-A named, reusable set of symbols. A basket created through the **screener** keeps the filter criteria alongside the symbols the trader chose to include.
+A named group of symbols independent of any **strategy**. Multiple strategies can use the same basket. A basket created through the **screener** keeps the filter criteria alongside the symbols the trader chose to include.
 
 **Screener**:
 The workspace where a trader filters symbols by selected criteria and chooses which matches to save in a **symbol basket**.
@@ -22,8 +25,8 @@ A particular revision of a **strategy** that defines its rules, required inputs,
 **Strategy tag**:
 A reusable label for the trading method or signal a **strategy version** uses, such as Momentum or Breakout.
 
-**Strategy preset**:
-A named, reusable set of parameter values for one **strategy version**.
+**Strategy setup**:
+A named combination of a **strategy version** and its parameter values, reusable for a **backtest** or **deployment**. The stock pool, dates, capital, execution costs and destination belong to the run, not the setup.
 
 **Strategy proposal**:
 A draft of trading rules, required inputs, parameters, and assumptions for a new **strategy** or a new revision of an existing one. A proposal is not runnable.
@@ -36,9 +39,6 @@ A simulation of one or more **strategy runs** over a selected historical period 
 
 **Backtest warm-up**:
 Completed candles before the selected start that initialize a strategy's indicators without trading. The strategy's target count is optional history, not a condition for starting the backtest.
-
-**Replay**:
-The separate interactive workflow for moving through historical market time and inspecting candles and available events at the **replay cursor**.
 
 **Candle series**:
 The candles for one instrument from a given data source at a given interval and adjustment policy.
@@ -71,11 +71,8 @@ A candle interval the rules of a **strategy version** permit for a **strategy ru
 **Chart timeframe**:
 The candle interval displayed on the chart. It can differ from the **backtest timeframe**.
 
-**Replay cursor**:
-The point in historical market time currently shown in **Replay**.
-
 **Simulated market session**:
-A development or test session in which synthetic market ticks arrive as incoming data for a **paper run**, even when the exchange is closed. It is separate from **Replay** and never supplies a **live run**.
+A development or test session in which synthetic market ticks arrive as incoming data for a **paper run**, even when the exchange is closed. It never supplies a **live run**.
 
 **Deployment**:
 A **strategy run** that operates on incoming market data rather than replaying historical data. A **deployment** is either a **paper run** or a **live run**.
@@ -96,10 +93,13 @@ The outcome of a rule evaluation in a **strategy run**, including the reason and
 A rule evaluation that stops before a **strategy decision** because a required input is missing.
 
 **Paper account**:
-The persistent **trading account** shared by **paper runs**, with simulated cash and holdings tracked by strategy and run.
+A persistent simulated **trading account** shared by **paper runs** and manual orders at one location. Local Paper and Remote Paper have independent balances, positions and orders. Track manual activity separately from each strategy and run.
 
 **Broker connection**:
 The trader's link to an actual brokerage account. The same connection can serve several purposes without selecting it for any of them. It is distinct from a **paper account**.
+
+**Backtest cost profile**:
+Reusable assumptions for simulated charges and slippage. A **backtest** records the effective values, not just the profile name.
 
 **Paper broker tariff**:
 The versioned simulation charge rules selected for a shared Paper account and pinned to each **paper run** on that account. **None** is an explicit choice to simulate without those charges, not a statement about the trader's **broker connection**.
@@ -108,7 +108,10 @@ The versioned simulation charge rules selected for a shared Paper account and pi
 The simulated **trading account** dedicated to one **backtest**.
 
 **Holding account**:
-The account where the trader records investments held outside active strategies. Its cash and shares are unavailable to strategies.
+The real investment account shown in Portfolio. It includes holdings acquired through strategies, manual orders and trades outside Trend Buddy. Visibility does not grant a strategy control over those shares.
+
+**Manual order**:
+An order the trader places directly in Trend Buddy for paper or live execution without a **strategy run**. An order placed outside Trend Buddy is not a manual order in the app.
 
 **Portfolio snapshot**:
 A dated record of holdings in the **holding account**, with their invested amounts and values as of that date.

@@ -12,9 +12,29 @@
 
 ## Product architecture
 
-![Architecture showing the dashboard, backend, external dependencies, and database](docs/architecture.svg)
+Target: [local workspace and remote live runner](docs/adr/0011-local-workspace-remote-live-runner.md). The standalone runner is planned, not part of the current Compose deployment.
 
-Historical candle imports are pinned to immutable snapshot revisions. Private production uses a single-host design; the production paper feed still needs qualification. [Production runbook](docs/PRODUCTION.md) · [NautilusTrader integration proposal](docs/TECHNICAL-SPEC.md#nautilustrader-integration-proposal) · [Remaining work](TODO.md)
+```mermaid
+flowchart LR
+  subgraph PC["Personal computer"]
+    UI[Browser]
+    subgraph Local["Docker Compose"]
+      App[Rust backend · Svelte UI · Backtests · Local Paper]
+      App --> DB[(PostgreSQL + TimescaleDB)]
+    end
+    UI -->|localhost:8080| App
+  end
+  subgraph Remote["Remote server"]
+    Runner[Native Rust runner · systemd] --> State[(SQLite · execution state)]
+    Runner --> Strategies[Native NautilusTrader strategies]
+  end
+  App -->|HTTP over SSH| Runner
+  Runner -->|SSE over SSH| App
+  Feed[Market data] -->|Shared subscriptions| Runner
+  Runner <--> Broker[Broker]
+```
+
+Historical candle imports are pinned to immutable snapshot revisions. The existing [full-stack diagram](docs/architecture.svg) shows the earlier design. The production paper feed still needs qualification. [Production runbook](docs/PRODUCTION.md) · [NautilusTrader integration](docs/TECHNICAL-SPEC.md#nautilustrader-integration) · [Remaining work](TODO.md)
 
 ## Local app
 
@@ -40,9 +60,11 @@ docker-compose -f compose.yaml up -d --no-deps app
 
 The first BuildKit build downloads and compiles the Rust dependencies. Later source-only changes reuse downloaded crates and compiled dependencies on the same builder. Use Buildx directly if `docker-compose build` falls back to the classic builder, which does not support these cache mounts.
 
-### GitHub sign-in
+### Local workspace access
 
-For local sign-in, register a GitHub OAuth App with callback URL `http://127.0.0.1:8080/auth/github/callback`. Set these entries in the ignored `.env` file and recreate the app service. Use the numeric GitHub account ID for the allowlist. [Register a GitHub OAuth App](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/creating-an-oauth-app)
+The personal workspace opens directly on loopback without a GitHub login. The current app also supports optional GitHub OAuth.
+
+To enable that existing mode, register a GitHub OAuth App with callback URL `http://127.0.0.1:8080/auth/github/callback`. Set these entries in the ignored `.env` file and recreate the app service. Use the numeric GitHub account ID for the allowlist. [Register a GitHub OAuth App](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/creating-an-oauth-app)
 
 ```dotenv
 APP_PUBLIC_ORIGIN=http://127.0.0.1:8080

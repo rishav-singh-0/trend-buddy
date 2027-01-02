@@ -27,6 +27,7 @@ pub(crate) const LABEL: &str = "Zerodha";
 pub(crate) enum Error {
     Missing,
     Session,
+    HistoryDenied,
     Unavailable,
 }
 
@@ -37,6 +38,7 @@ impl std::fmt::Display for Error {
                 "Set ZERODHA_API_KEY and ZERODHA_API_SECRET in the backend environment."
             }
             Self::Session => "Connect Zerodha in Settings.",
+            Self::HistoryDenied => "Zerodha denied historical data access (403). Check the Kite app’s market data subscription.",
             Self::Unavailable => "Kite Connect request failed",
         })
     }
@@ -164,23 +166,50 @@ async fn candles(
     from: NaiveDateTime,
     to: NaiveDateTime,
 ) -> Result<Vec<Vec<serde_json::Value>>, Error> {
-    let rows = client
-        .historical_data(token, "minute", from, to, false, false)
+    #[derive(serde::Deserialize)]
+    struct History {
+        candles: Vec<(String, f64, f64, f64, f64, f64)>,
+    }
+
+    // Match Kite's historical command: token and interval belong only in the path.
+    let request = Request::get(format!("/instruments/historical/{token}/minute")).query([
+        ("from", from.format("%Y-%m-%d %H:%M:%S").to_string()),
+        ("to", to.format("%Y-%m-%d %H:%M:%S").to_string()),
+        ("continuous", "0".into()),
+        ("oi", "0".into()),
+    ]);
+    let data = client
+        .call(request)
+        .raw()
         .await
-        .map_err(sdk_error)?;
-    Ok(rows
+        .map_err(|error| match error {
+            kiteconnect::Error::Api(api)
+                if api.status == 403 && api.kind == kiteconnect::error::ErrorKind::Permission =>
+            {
+                Error::HistoryDenied
+            }
+            other => sdk_error(other),
+        })?;
+    let history: History = serde_json::from_value(data).map_err(|_| Error::Unavailable)?;
+    history
+        .candles
         .into_iter()
-        .map(|row| {
-            vec![
-                row.date.timestamp().into(),
-                row.open.into(),
-                row.high.into(),
-                row.low.into(),
-                row.close.into(),
-                row.volume.into(),
-            ]
+        .map(|(date, open, high, low, close, volume)| {
+            let time = chrono::DateTime::parse_from_str(&date, "%Y-%m-%dT%H:%M:%S%.f%#z")
+                .map_err(|_| Error::Unavailable)?;
+            if volume < 0.0 || volume.fract() != 0.0 || volume >= u64::MAX as f64 {
+                return Err(Error::Unavailable);
+            }
+            Ok(vec![
+                time.timestamp().into(),
+                open.into(),
+                high.into(),
+                low.into(),
+                close.into(),
+                (volume as u64).into(),
+            ])
         })
-        .collect())
+        .collect()
 }
 
 type Quotes = BTreeMap<u32, (Instant, Tick)>;
@@ -366,6 +395,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn history_permission_denial_is_not_an_expired_login() {
+        let client = fixture(Router::new().fallback(|| async {
+            (StatusCode::FORBIDDEN, axum::Json(json!({
+                "status":"error", "error_type":"PermissionException", "message":"Insufficient permission for that call."
+            })))
+        })).await;
+        let start = "2026-12-04T00:00:00".parse().unwrap();
+        assert_eq!(
+            candles(&client, 3329, start, start).await,
+            Err(Error::HistoryDenied)
+        );
+    }
+
+    #[tokio::test]
     async fn history_resolves_exact_nse_equity_and_normalizes_minute_candles() {
         let client = fixture(Router::new().fallback(|request: Request| async move {
             match request.uri().path() {
@@ -383,6 +426,9 @@ mod tests {
                     assert_eq!(request.headers()["authorization"], "token fixture:test-token");
                     let uri = reqwest::Url::parse(&format!("http://localhost{}", request.uri())).unwrap();
                     let params = uri.query_pairs().collect::<std::collections::HashMap<_, _>>();
+                    assert_eq!(params.len(), 4);
+                    assert_eq!(params["continuous"], "0");
+                    assert_eq!(params["oi"], "0");
                     assert_eq!(params["from"], "2026-12-24 09:15:00");
                     assert_eq!(params["to"], "2026-12-24 09:15:59");
                     axum::Json(json!({"status":"success","data":{"candles":[

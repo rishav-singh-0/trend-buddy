@@ -1,5 +1,7 @@
 # Deploy Trend Buddy on Ubuntu
 
+> This guide deploys the existing full stack, not the planned [standalone live runner](adr/0011-local-workspace-remote-live-runner.md). Do not use it to size or provision the runner.
+
 Use a fresh Ubuntu 24.04 LTS VPS with a public IPv4 address, SSH access with `sudo`, and a DNS name you control. Replace `trend.example.com` and other placeholders with your values. On OCI, use an x86-64 instance unless you've checked that all container images support Arm.
 
 ## 1. Connect and open the ports

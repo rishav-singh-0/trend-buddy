@@ -470,6 +470,7 @@ fn kite_status_code(error: kite::Error) -> StatusCode {
     match error {
         kite::Error::Missing => StatusCode::SERVICE_UNAVAILABLE,
         kite::Error::Session => StatusCode::CONFLICT,
+        kite::Error::HistoryDenied => StatusCode::FORBIDDEN,
         kite::Error::Unavailable => StatusCode::BAD_GATEWAY,
     }
 }
