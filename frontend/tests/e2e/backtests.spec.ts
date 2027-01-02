@@ -136,6 +136,11 @@ test('backtests: no qualifying trade keeps the starting capital intact', async (
   const report = page.getByRole('main')
   await expect(report.getByText('Completed', { exact: true })).toBeVisible({ timeout: 25_000 })
   await expect(report.getByRole('img', { name: 'Strategy equity ends at ₹1,000.00.' })).toBeVisible()
+  await report.getByRole('link', { name: 'Execution trace, coverage, and run inputs' }).click()
+  await report.getByText('Execution and benchmark totals', { exact: true }).click()
+  for (const label of ['Strategy exits won', 'Exits won including square-offs']) {
+    await expect(report.getByText(label, { exact: true }).locator('..').locator('dd')).toHaveText('—')
+  }
   await report.getByRole('link', { name: 'Trade explorer' }).click()
   await expect(report.getByText(/No fills for TCS/i)).toBeVisible()
 })
