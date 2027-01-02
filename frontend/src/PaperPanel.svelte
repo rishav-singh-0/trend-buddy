@@ -833,7 +833,7 @@
             {@render metric('Paper account tariff', tariffs[overview.account.tariff])}
           {/if}
         </dl>
-        <p class="muted">The first deployment sets the simulated tariff for all runs on this account.</p>
+        <p class="muted">The first deployment sets the tariff for all runs on this account. Paper makes net sale proceeds available immediately.</p>
       </section>
       <section class="start-group fill-rules">
         <dl class="value-list">
@@ -1195,6 +1195,7 @@
         {@render metric('Recorded feed', playbackLabels[overview.playback.status])}
         {@render metric('Last recorded quote', time(overview.playback.latestQuoteTime))}
       </dl>
+      <p class="muted">Simulated balance: net sale proceeds are available immediately. Broker settlement delays are not modeled.</p>
       <details class="feed-controls">
         <summary>Replay testing and feed controls</summary>
         {#if recoveryRun}
