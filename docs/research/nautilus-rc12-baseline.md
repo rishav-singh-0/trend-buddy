@@ -40,6 +40,17 @@ releases. These are native engine comparisons, not the production fill path.
 | Resting buy | 1795751220000000000 @ 98.00 | 1795751280000000000 @ 100.00 | 1795751280000000000 @ 100.00 |
 | Resting sell | 1795751220000000000 @ 102.00 | 1795751280000000000 @ 100.00 | 1795751280000000000 @ 100.00 |
 
+The full probe traces matched across releases. Both recorded the expected
+signal at 1795751220000000000 (1795772760000000000 for the missing open).
+
+- Market orders: signal → Initialized → Submitted → Filled, all at signal
+  time. The first case requires the next opening price, not the signal close.
+  The final candle requires a visible signal without a fill. The missing
+  open requires Expired at 1795772760000000000; neither release emitted it.
+- Resting buy and sell: signal → Initialized → Submitted → Accepted at
+  signal time, then Filled one minute later. Both require acceptance and
+  a fill at the better opening price at the same timestamp as the signal.
+
 The upgrade alone does not deliver next-open execution or resting price
 improvement. Keep the existing execution path and broker submission disabled.
 
