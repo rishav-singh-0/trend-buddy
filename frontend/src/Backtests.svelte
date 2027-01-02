@@ -154,8 +154,8 @@
             <details>
               <summary>Execution and benchmark totals</summary>
               <dl class="allocation">
-                {#if result.wins}<div><dt>Strategy exits won</dt><dd>{result.wins.strategy} of {result.wins.strategyClosed}</dd></div>
-                <div><dt>Exits won including square-offs</dt><dd>{result.wins.all} of {result.wins.allClosed}</dd></div>{/if}
+                <div><dt>Strategy exits won</dt><dd>{result.wins?.strategyClosed ? `${result.wins.strategy} of ${result.wins.strategyClosed}` : '—'}</dd></div>
+                <div><dt>Exits won including square-offs</dt><dd>{result.wins?.allClosed ? `${result.wins.all} of ${result.wins.allClosed}` : '—'}</dd></div>
                 {#if result.benchmark}<div><dt>Benchmark ending equity</dt><dd>{inr(result.benchmark.finalEquityPaise)}</dd></div>
                 <div><dt>Benchmark net P&amp;L</dt><dd>{inr(result.benchmark.pnlPaise)}</dd></div>{/if}
                 <div><dt>Strategy max drawdown at candle closes</dt><dd>{result.strategy.drawdownPct.toFixed(2)}%</dd></div>
