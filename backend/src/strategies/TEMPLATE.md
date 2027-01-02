@@ -153,33 +153,18 @@ executables from the same directory as the server. Build them together with
 The Docker image bundles the executables; the API returns HTTP 503 if a
 requested executable is missing.
 
-## Adding a scheduled-close backtest strategy
+## Scheduled-close SMA backtest
 
-Use the [SMA crate](../../strategies/sma-crossover/) as the example. In a new
-directory under [strategies](../../strategies/), add a Cargo library that
-depends on the shared strategy core and exports `src/backtest.rs` from its
-library. That file exports `BACKTEST: CloseBacktest` with the versioned
-definition, order tag, and per-run configuration. Its per-symbol
-`CloseSignal` receives completed one-minute closes and the actual share count.
-It starts fresh on a candle gap, buys one share from flat, or sells that share.
-The shared Nautilus replay owns next-open execution, costs, cutoff liquidation,
-and saved results. For higher run timeframes it delivers the last one-minute
-close of each complete signal bar to the same evaluator. Intraday bars start
-at each trading window's open; daily bars span the trading windows of a
-session. Weekly bars require a date range covering the full Monday–Sunday
-week. Missing source minutes invalidate their bar and reset warm-up at the
-next complete bar. Replay fills and coverage still use one-minute candles.
-Paper deployment retains its existing one-minute clock.
+The [SMA strategy](../backtests/native_replay.rs) subscribes to bars and
+quotes through Nautilus. Each stock has its own [native moving averages](../../strategies/sma-crossover/src/backtest.rs).
+Completed signal bars advance the indicators in integer paise. Missing
+source minutes invalidate their bar and reset warm-up at the next complete
+bar. Orders wait for the next eligible opening quote. Replay fills and
+coverage still use one-minute candles, including on higher signal timeframes.
 
-The backend build includes the opted-in source module and publishes its
-catalog entry and backtest capability. Keep its imports to the standard
-library and the shared strategy core; this path composes source modules,
-not arbitrary crate dependencies. Run Cargo once without `--locked` to
-refresh the workspace lockfile when adding a package. No handwritten server,
-catalog, or browser registrations are needed.
-
-This seam is for the scheduled-close, one-share model. It does not implement
-other decision clocks, dated auxiliary observations, or new execution models.
+The backend imports the scheduled crate as a Cargo dependency. Build discovery
+fingerprints it for the catalog. New strategies should implement native
+callbacks rather than extending the SMA settings or adding a signal trait.
 
 ## Adding a historical strategy with auxiliary observations
 

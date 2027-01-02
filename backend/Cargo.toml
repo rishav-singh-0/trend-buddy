@@ -10,6 +10,7 @@ name = "trend-buddy"
 path = "src/main.rs"
 
 [dependencies]
+sma-crossover = { path = "strategies/sma-crossover" }
 nautilus-trading = "=0.71.0"
 nautilus-backtest = "=0.71.0"
 trend-buddy-strategy-core = { path = "strategies/core" }

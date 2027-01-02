@@ -83,6 +83,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arraydeque"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
+
+[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1822,6 +1828,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nautilus-indicators"
+version = "0.71.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57648d27cd98ceea8b37290da9c561edfdb0925c5aef6c413ffb131a9b1d2055"
+dependencies = [
+ "anyhow",
+ "arraydeque",
+ "nautilus-core",
+ "nautilus-model",
+ "strum",
+]
+
+[[package]]
 name = "nautilus-macros"
 version = "0.71.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2983,6 +3002,7 @@ name = "sma-crossover"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "nautilus-indicators",
  "serde",
  "serde_json",
  "trend-buddy-strategy-core",
@@ -3645,6 +3665,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sma-crossover",
  "sqlx",
  "tokio",
  "tower",

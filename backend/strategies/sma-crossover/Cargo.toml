@@ -10,3 +10,4 @@ anyhow = "1"
 trend-buddy-strategy-core = { path = "../core" }
 serde.workspace = true
 serde_json.workspace = true
+nautilus-indicators = "=0.71.0"
