@@ -89,11 +89,19 @@ fn payment_day_entry_and_missing_exit() -> anyhow::Result<()> {
     let (input, stock) = fixture()?;
     let plan = (BACKTEST.prepare)(input)?;
     let output = (plan.bind)(vec![stock])?()?;
-    let actual = json!({"result":output.result,"events":output.events});
+    let mut actual = json!({"result":output.result,"events":output.events});
+    let expected: serde_json::Value = serde_json::from_str(include_str!("payment-day.json"))?;
+    // Native drawdown compounds simple returns. Allow roundoff only in that ratio.
+    for series in ["strategy", "benchmark", "calendarControl"] {
+        let ratio = &mut actual["result"][series]["drawdownPct"];
+        let original = &expected["result"][series]["drawdownPct"];
+        assert!(
+            (ratio.as_f64().unwrap() - original.as_f64().unwrap()).abs() < 1e-10,
+            "{series}"
+        );
+        *ratio = original.clone();
+    }
     // 125 paise before the open funds nine units at 13 plus fee, not ten.
-    assert_eq!(
-        actual,
-        serde_json::from_str::<serde_json::Value>(include_str!("payment-day.json"))?
-    );
+    assert_eq!(actual, expected);
     Ok(())
 }
