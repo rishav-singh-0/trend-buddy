@@ -13,6 +13,7 @@ use nautilus_execution::models::{
 };
 use nautilus_model::data::HasTsInit;
 use nautilus_model::{
+    accounts::Account,
     data::{Bar, BarSpecification, BarType, BookOrder, Data, QuoteTick},
     enums::{
         AccountType, AggregationSource, BarAggregation, BookType, OmsType, OrderSide, PriceType,
@@ -58,7 +59,7 @@ impl Candle {
     }
 
     fn bar(self, bar_type: BarType) -> Data {
-        let close_ns = (self.start_ns + MINUTE_NS).into();
+        let close_ns = (self.start_ns + MINUTE_NS * bar_type.spec().step.get() as u64).into();
         Data::Bar(Bar::new(
             bar_type,
             price(self.open_paise),
@@ -100,6 +101,7 @@ pub enum OrderRequest {
     MarketOnCloseCross,
     MarketAt { close_ns: u64 },
     RestingLimit { side: OrderSide },
+    Breakout { adaptive: bool },
     MovingAverageHold,
     FiveConsecutiveCandles,
 }
@@ -107,6 +109,8 @@ pub enum OrderRequest {
 #[derive(Debug)]
 pub struct Trace {
     pub records: Vec<Record>,
+    pub cash: Option<Money>,
+    pub open_units: Vec<Quantity>,
 }
 
 #[derive(Debug)]
@@ -314,6 +318,7 @@ struct MarketSchedule {
 struct QuoteFillModel {
     clock: Rc<RefCell<dyn Clock>>,
     present_opens: BTreeSet<u64>,
+    breakout_bars: Vec<Candle>,
 }
 
 impl FillModel for QuoteFillModel {
@@ -332,10 +337,33 @@ impl FillModel for QuoteFillModel {
         best_bid: Option<Price>,
         best_ask: Option<Price>,
     ) -> anyhow::Result<Option<OrderBook>> {
+        let ts = self.clock.borrow().timestamp_ns();
+        if !self.breakout_bars.is_empty() && order.order_side() == OrderSide::Sell {
+            // A gap quote cannot settle a five-minute exit before its bar completes.
+            let mut book = OrderBook::new(instrument.id(), BookType::L2_MBP);
+            let completed = self.breakout_bars.iter().find(|bar| {
+                bar.start_ns + 5 * MINUTE_NS == ts.as_u64()
+                    && best_bid.is_some_and(|bid| {
+                        (price(bar.low_paise)..=price(bar.high_paise)).contains(&bid)
+                    })
+            });
+            let Some(bar) = completed else {
+                return Ok(Some(book));
+            };
+            if let Some(stop) = order.trigger_price() {
+                let bid = stop.min(price(bar.open_paise));
+                book.add(
+                    BookOrder::new(OrderSide::Buy, bid, order.leaves_qty(), 1),
+                    0,
+                    0,
+                    ts,
+                );
+                return Ok(Some(book));
+            }
+        }
         let Some(limit) = order.price() else {
             return Ok(None);
         };
-        let ts = self.clock.borrow().timestamp_ns();
         let (liquidity_side, crossed_price) = match order.order_side() {
             OrderSide::Buy => (OrderSide::Sell, best_ask.filter(|ask| *ask < limit)),
             OrderSide::Sell => (OrderSide::Buy, best_bid.filter(|bid| *bid > limit)),
@@ -367,6 +395,9 @@ nautilus_strategy!(FixtureStrategy, {
 impl DataActor for FixtureStrategy {
     fn on_start(&mut self) -> anyhow::Result<()> {
         self.subscribe_bars(self.bar_type, None, None);
+        if self.schedule.is_some() || matches!(self.request, OrderRequest::Breakout { .. }) {
+            self.subscribe_quotes(self.bar_type.instrument_id(), None, None);
+        }
         if let Some(schedule) = &self.schedule {
             if matches!(self.request, OrderRequest::FiveConsecutiveCandles) {
                 for open_ns in
@@ -382,7 +413,6 @@ impl DataActor for FixtureStrategy {
                     }
                 }
             }
-            self.subscribe_quotes(self.bar_type.instrument_id(), None, None);
         }
         Ok(())
     }
@@ -394,6 +424,20 @@ impl DataActor for FixtureStrategy {
     }
 
     fn on_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
+        if matches!(self.request, OrderRequest::Breakout { .. })
+            && quote.ts_event.as_u64() == minute_start(10)
+        {
+            let orders = self
+                .order()
+                .bracket()
+                .instrument_id(quote.instrument_id)
+                .order_side(OrderSide::Buy)
+                .quantity(Quantity::from(19))
+                .tp_price(price(50_900))
+                .sl_trigger_price(price(50_000))
+                .call();
+            return self.submit_order_list(orders, None, None, None);
+        }
         let Some(schedule) = &mut self.schedule else {
             return Ok(());
         };
@@ -420,6 +464,7 @@ impl DataActor for FixtureStrategy {
             }
             OrderRequest::MarketAt { close_ns: target } => close_ns == target,
             OrderRequest::RestingLimit { .. } => close_ns == minute_start(2),
+            OrderRequest::Breakout { .. } => return Ok(()),
             OrderRequest::MovingAverageHold => {
                 let Some(previous) = previous_close else {
                     return Ok(());
@@ -551,9 +596,11 @@ fn run_probe(
     step: bool,
 ) -> anyhow::Result<Trace> {
     let instrument_id = InstrumentId::from("INFY.NSE");
+    let breakout = matches!(request, OrderRequest::Breakout { .. });
+    let minutes = if breakout { 5 } else { 1 };
     let bar_type = BarType::new(
         instrument_id,
-        BarSpecification::new(1, BarAggregation::Minute, PriceType::Last),
+        BarSpecification::new(minutes, BarAggregation::Minute, PriceType::Last),
         AggregationSource::External,
     );
     let instrument = Equity::builder()
@@ -579,6 +626,7 @@ fn run_probe(
         FillModelHandle::new(QuoteFillModel {
             clock: Rc::clone(&engine.kernel().clock),
             present_opens: present_opens.clone(),
+            breakout_bars: if breakout { candles.to_vec() } else { vec![] },
         })
     } else {
         FillModelHandle::new(DefaultFillModel::new(0.0, 0.0, Some(0))?)
@@ -590,7 +638,15 @@ fn run_probe(
             .account_type(AccountType::Cash)
             .book_type(BookType::L1_MBP)
             .bar_execution(cutoff_ns.is_none())
-            .starting_balances(vec![Money::from("2000 INR")])
+            .bar_adaptive_high_low_ordering(matches!(
+                request,
+                OrderRequest::Breakout { adaptive: true }
+            ))
+            .starting_balances(vec![Money::from(if breakout {
+                "100000 INR"
+            } else {
+                "2000 INR"
+            })])
             .fill_model(fill_model)
             .fee_model(FeeModelHandle::new(MakerTakerFeeModel::zero()))
             .build()?,
@@ -616,12 +672,23 @@ fn run_probe(
         consecutive_candles: 0,
     })?;
     let mut data = Vec::new();
+    if breakout && cutoff_ns.is_none() {
+        data.push(candles[0].quote(bar_type, first_open_ns, candles[0].open_paise));
+    }
     for candle in candles {
         if cutoff_ns.is_some() {
-            let close_ns = candle.start_ns + MINUTE_NS;
+            let close_ns = candle.start_ns + minutes as u64 * MINUTE_NS;
             data.push(candle.quote(bar_type, candle.start_ns, candle.open_paise));
-            data.push(candle.quote(bar_type, close_ns - 2, candle.low_paise));
-            data.push(candle.quote(bar_type, close_ns - 1, candle.high_paise));
+            data.push(candle.quote(
+                bar_type,
+                if breakout { close_ns } else { close_ns - 2 },
+                candle.low_paise,
+            ));
+            data.push(candle.quote(
+                bar_type,
+                if breakout { close_ns } else { close_ns - 1 },
+                candle.high_paise,
+            ));
             data.push(candle.quote(bar_type, close_ns, candle.close_paise));
         }
         data.push(candle.bar(bar_type));
@@ -631,7 +698,7 @@ fn run_probe(
         // Submit them together so the engine can finalize that timestamp once.
         let mut remaining = data.as_slice();
         for candle in candles {
-            let close_ns = candle.start_ns + MINUTE_NS;
+            let close_ns = candle.start_ns + minutes as u64 * MINUTE_NS;
             let boundary = remaining.partition_point(|row| row.ts_init().as_u64() <= close_ns);
             let (batch, rest) = remaining.split_at(boundary);
             engine.add_data(batch.to_vec(), None, true, true)?;
@@ -646,7 +713,20 @@ fn run_probe(
     }
 
     let records = events.take();
-    Ok(Trace { records })
+    let cache = engine.kernel().cache.borrow();
+    let cash = cache
+        .account_for_venue(&instrument_id.venue)
+        .and_then(|account| account.balance_total(Some(Currency::INR())));
+    let open_units = cache
+        .positions_open(None, None, None, None, None)
+        .iter()
+        .map(|p| p.quantity)
+        .collect();
+    Ok(Trace {
+        records,
+        cash,
+        open_units,
+    })
 }
 
 pub fn run_with_execution_quotes(
