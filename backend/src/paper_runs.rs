@@ -3646,7 +3646,14 @@ mod tests {
         assert!(action(run, Action::SoftClose));
         assert!(action(run, Action::SquareOff));
         state.advance()?;
-        let view = serde_json::to_value(&state.list().runs[0])?;
+        let result = state.list();
+        // The three-share sale immediately credits net proceeds, including
+        // repricing of the earlier buy, with no second settlement credit.
+        assert_eq!(
+            result.account.available_paise,
+            10_000_000 - 8 * 150_050 + 3 * 149_450 - result.runs[0].charges_paise
+        );
+        let view = serde_json::to_value(&result.runs[0])?;
         let frozen = &view["softCloseSnapshot"];
         assert_eq!(frozen["chargesPaise"], original);
         assert_eq!(frozen["orderCount"], 1);
