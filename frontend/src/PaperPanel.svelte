@@ -66,7 +66,7 @@
 
   interface Run {
     chargesPaise: number
-    tariff: Tariff
+    tariff: Tariff | null
     id: number
     strategy: Strategy
     poolRunId?: number
@@ -88,7 +88,9 @@
     valuationPricePaise: number | null
     feedRevision: string
     instrument: string
+    priorChargeAdjustmentPaise?: number
     softCloseSnapshot?: {
+      chargesPaise?: number
       recordedAt: string
       valuationPricePaise: number | null
       positionShares: number
@@ -668,6 +670,24 @@
   <div><dt>{label}</dt><dd>{value}</dd></div>
 {/snippet}
 
+{#snippet softCloseResult(run: Run)}
+  {#if run.softCloseSnapshot}
+    {@const frozen = run.softCloseSnapshot}
+    <dl class="body value-list soft-snapshot">
+      {@render metric('Soft close', time(frozen.recordedAt))}
+      {@render metric('Shares retained at close', frozen.positionShares)}
+      {@render metric('Value at soft close', frozen.valuationPricePaise === null ? 'Unavailable' : cash(frozen.positionShares * frozen.valuationPricePaise))}
+      {@render metric('Realized P&L at close', cash(frozen.realizedPnlPaise))}
+      {@render metric('Unrealized P&L at close', cash(frozen.unrealizedPnlPaise))}
+      {#if frozen.chargesPaise !== undefined}
+        {@render metric('Charges at close', cash(frozen.chargesPaise))}
+        {@render metric('Adjustment to pre-close charges', cash(run.priorChargeAdjustmentPaise ?? 0))}
+      {/if}
+      {@render metric('Net P&L since soft close', frozen.valuationPricePaise === null ? 'Unavailable' : cash(run.realizedPnlPaise + run.unrealizedPnlPaise - frozen.realizedPnlPaise - frozen.unrealizedPnlPaise + (run.priorChargeAdjustmentPaise ?? 0)))}
+    </dl>
+  {/if}
+{/snippet}
+
 {#snippet issues(run: Run)}
   {#if isActive(run) && run.buildAvailable === false}
     <p class="warning">The pinned strategy build is unavailable. You can still cancel orders or close the run.</p>
@@ -986,9 +1006,10 @@
         {@render metric('Realized P&L after charges', cash(run.realizedPnlPaise))}
         {@render metric('Filled orders', run.orders.filter(order => order.status === 'filled').length)}
       </dl>
+      {@render softCloseResult(run)}
       <p class="card">Equity history is unavailable for this paper run.</p>
       <section class="card stats-card"><h2>Run metrics</h2><dl class="deploy-facts">
-        {@render metric('Tariff', tariffs[run.tariff])}
+        {@render metric('Tariff', run.tariff ? tariffs[run.tariff] : 'Unavailable')}
         {@render metric('Current allocation', cash(run.allocationPaise))}
         {@render metric('Valuation as of', time(run.valuationTime))}
         {@render metric('Unrealized P&L', cash(run.unrealizedPnlPaise))}
@@ -1010,7 +1031,7 @@
           {@render metric('Allocation', cash(run.allocationPaise))}
           {@render metric('Valuation as of', time(run.valuationTime))}
           {@render metric('Feed', feedLabels[run.feedStatus])}
-          {@render metric('Tariff', tariffs[run.tariff])}
+          {@render metric('Tariff', run.tariff ? tariffs[run.tariff] : 'Unavailable')}
           {@render metric('Charges', cash(run.chargesPaise))}
           {@render metric('Net P&L', cash(run.realizedPnlPaise + run.unrealizedPnlPaise))}
           {@render metric('Position', `${run.positionShares} ${run.instrument} shares`)}
@@ -1109,15 +1130,7 @@
               {#if run.positionShares}
                 <div class="body"><h3>{run.instrument} · {run.positionShares} shares</h3><p class="muted">Marked value {run.valuationPricePaise === null ? 'Unavailable' : cash(run.positionShares * run.valuationPricePaise)} · Last usable bid {run.valuationPricePaise === null ? 'Unavailable' : cash(run.valuationPricePaise)}</p></div>
               {:else}<p class="body muted">No shares held.</p>{/if}
-              {#if run.softCloseSnapshot}
-                {@const frozen = run.softCloseSnapshot}
-                <dl class="body value-list soft-snapshot">
-                  {@render metric('Soft close', time(frozen.recordedAt))}
-                  {@render metric('Shares retained at close', frozen.positionShares)}
-                  {@render metric('Value at soft close', frozen.valuationPricePaise === null ? 'Unavailable' : cash(frozen.positionShares * frozen.valuationPricePaise))}
-                  {@render metric('Net P&L since soft close', frozen.valuationPricePaise === null ? 'Unavailable' : cash(run.realizedPnlPaise + run.unrealizedPnlPaise - frozen.realizedPnlPaise - frozen.unrealizedPnlPaise))}
-                </dl>
-              {/if}
+              {@render softCloseResult(run)}
             </section>
             <section class="panel">
               <header class="panel-heading"><h2>Effective settings</h2></header>

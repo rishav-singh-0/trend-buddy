@@ -553,8 +553,6 @@ async fn tick(
         {
             continue;
         }
-        let available = state.balance().available_paise;
-        let spendable = state.spendable(run, available);
         let key = key.clone();
         let run = &mut state.runs[index];
         let now = Utc::now();
@@ -642,10 +640,10 @@ async fn tick(
             close_only: false,
             close_paise: close,
         };
-        let prior_position = run.view.position_shares;
         let cursor = run.cursor;
         if run.view.status != RunStatus::Paused || run.pending() {
-            run.apply_frame(
+            for changed in state.process_frame(
+                index,
                 &frame,
                 cursor,
                 book,
@@ -653,18 +651,14 @@ async fn tick(
                     .get_mut(key.as_str())
                     .context("Missing snapshot depth")?
                     .1,
-                (spendable, available),
                 &mut matcher,
-            )?;
-        } else {
-            run.mark(book.bid_paise, frame.time);
-        }
-        if run.view.position_shares != prior_position {
-            for changed in state.reconcile_charges()? {
+            )? {
                 if changed != index {
                     save(&mut tx, &state.runs[changed]).await?;
                 }
             }
+        } else {
+            run.mark(book.bid_paise, frame.time);
         }
         save(&mut tx, &state.runs[index]).await?;
     }

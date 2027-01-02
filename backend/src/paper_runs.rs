@@ -479,7 +479,7 @@ fn parse_recording(bytes: &[u8]) -> anyhow::Result<Recording> {
     Ok(tape)
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Fill {
     #[serde(default)]
@@ -519,8 +519,7 @@ struct Event {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Run {
-    #[serde(default)]
-    tariff: Tariff,
+    tariff: Option<Tariff>,
     #[serde(default)]
     charges_paise: i64,
     id: i64,
@@ -553,6 +552,8 @@ struct Run {
     valuation_price_paise: Option<i64>,
     #[serde(default)]
     soft_close_snapshot: Option<SoftCloseSnapshot>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    prior_charge_adjustment_paise: Option<i64>,
     orders: Vec<Order>,
     events: Vec<Event>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -568,6 +569,10 @@ struct PoolMember {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SoftCloseSnapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    charges_paise: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    order_count: Option<usize>,
     recorded_at: DateTime<Utc>,
     valuation_time: Option<DateTime<Utc>>,
     valuation_price_paise: Option<i64>,
@@ -695,6 +700,35 @@ struct AccountState {
 }
 
 impl AccountState {
+    fn process_frame(
+        &mut self,
+        index: usize,
+        frame: &Frame,
+        cursor: usize,
+        quote: TopOfBook,
+        remaining: &mut TopOfBook,
+        runtime: &mut Runtime,
+    ) -> anyhow::Result<Vec<usize>> {
+        let run = &self.runs[index];
+        let available = self.balance().available_paise;
+        let spendable = self.spendable(run, available);
+        let prior_position = run.view.position_shares;
+        let sell_cash = fees::sale_funded(&self.runs, run, frame.time, *remaining, available)?
+            .then_some(available);
+        self.runs[index].apply_frame(
+            frame,
+            cursor,
+            quote,
+            remaining,
+            (spendable, sell_cash),
+            runtime,
+        )?;
+        if self.runs[index].view.position_shares != prior_position {
+            return self.reconcile_charges();
+        }
+        Ok(Vec::new())
+    }
+
     // Reclassification and rounding can change an earlier run, even after it closed.
     fn reconcile_charges(&mut self) -> anyhow::Result<Vec<usize>> {
         let snapshot = |run: &StoredRun| {
@@ -799,6 +833,20 @@ impl AccountState {
             })
             .unwrap_or_default();
         let run = &mut self.runs[index];
+        run.view.tariff = run.tariff().ok();
+        if let Some(snapshot) = &run.view.soft_close_snapshot
+            && let (Some(count), Some(charges)) = (snapshot.order_count, snapshot.charges_paise)
+        {
+            let revised: i64 = run
+                .view
+                .orders
+                .iter()
+                .take(count)
+                .flat_map(|order| &order.fills)
+                .map(|fill| fill.charges_paise)
+                .sum();
+            run.view.prior_charge_adjustment_paise = Some(revised - charges);
+        }
         run.view.pool_members = members;
         run.view.strategy_active = run.strategy_active();
         run.view.build_available = run.has_build();
@@ -874,7 +922,7 @@ impl StoredRun {
             cost_paise: 0,
             cash_delta_paise: 0,
             view: Run {
-                tariff: input.tariff,
+                tariff: Some(input.tariff),
                 charges_paise: 0,
                 id: 0,
                 incoming: false,
@@ -903,6 +951,7 @@ impl StoredRun {
                 valuation_time: None,
                 valuation_price_paise: None,
                 soft_close_snapshot: None,
+                prior_charge_adjustment_paise: None,
                 orders: Vec::new(),
                 events: Vec::new(),
                 deployment: None,
@@ -940,9 +989,9 @@ impl StoredRun {
     }
 
     fn verified_orders(&self) -> bool {
-        if self.legacy() && self.view.tariff != Tariff::None {
+        let Ok(tariff) = self.tariff() else {
             return false;
-        }
+        };
         let mut position = 0_i128;
         let mut cash = 0_i128;
         let mut charges = 0_i128;
@@ -957,7 +1006,7 @@ impl StoredRun {
                 if fill.shares <= 0 || fill.price_paise <= 0 {
                     return false;
                 }
-                if self.view.tariff == Tariff::None && fill.charges_paise != 0 {
+                if tariff == Tariff::None && fill.charges_paise != 0 {
                     return false;
                 }
                 charges += i128::from(fill.charges_paise);
@@ -984,10 +1033,7 @@ impl StoredRun {
                                     .reservation_price(order.execution, self.reservation_ask)
                                     .filter(|price| *price > 0)
                                     .and_then(|price| {
-                                        self.view
-                                            .tariff
-                                            .buy_hold(order.requested_shares, price)
-                                            .ok()
+                                        tariff.buy_hold(order.requested_shares, price).ok()
                                     })
                                     != Some(order.reserved_paise)
                         }
@@ -1095,6 +1141,17 @@ impl StoredRun {
         !self.tariff_pinned
     }
 
+    fn tariff(&self) -> anyhow::Result<Tariff> {
+        if self.legacy() {
+            ensure!(
+                self.view.tariff.unwrap_or_default() == Tariff::None,
+                "Unpinned broker tariff"
+            );
+            return Ok(Tariff::None);
+        }
+        self.view.tariff.context("Missing pinned paper tariff")
+    }
+
     fn account_tariff(&self) -> Option<Tariff> {
         // A closed pre-tariff run with no exposure is history, not a tariff selection.
         (self.tariff_pinned
@@ -1102,7 +1159,8 @@ impl StoredRun {
             || self.view.position_shares != 0
             || self.view.blocked_paise != 0
             || self.pending())
-        .then_some(self.view.tariff)
+        .then(|| self.tariff().ok())
+        .flatten()
     }
 
     fn active(&self) -> bool {
@@ -1184,9 +1242,10 @@ impl StoredRun {
         quote: TopOfBook,
         remaining: &mut TopOfBook,
         time: DateTime<Utc>,
-        available: i64,
+        available: Option<i64>,
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
+        let tariff = self.tariff()?;
         let cap = self
             .view
             .orders
@@ -1209,6 +1268,15 @@ impl StoredRun {
             );
             return Ok(());
         }
+        let Some(available) = available else {
+            order.status = OrderStatus::Rejected;
+            self.event(
+                "orderRejected",
+                "Sale proceeds and free cash do not cover account charges.",
+                Some(time),
+            );
+            return Ok(());
+        };
         let side = match order.side {
             OrderSide::Buy => Side::Buy,
             OrderSide::Sell => Side::Sell,
@@ -1220,9 +1288,7 @@ impl StoredRun {
         // Native risk checks gross notional. Keep the fee estimate unavailable
         // even after releasing this order's hold for the dispatch check.
         let fee = match order.side {
-            OrderSide::Buy => {
-                fees::estimate(self.view.tariff, order.requested_shares, quote.ask_paise)?
-            }
+            OrderSide::Buy => fees::estimate(tariff, order.requested_shares, quote.ask_paise)?,
             OrderSide::Sell => 0,
         };
         let matched = match runtime.matcher.match_ioc(
@@ -1324,9 +1390,10 @@ impl StoredRun {
         index: usize,
         quote: TopOfBook,
         remaining: &mut TopOfBook,
-        (spendable, available): (i64, i64),
+        (spendable, sell_cash): (i64, Option<i64>),
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
+        self.tariff()?;
         if self.live_key.is_none()
             && self.view.status == RunStatus::Running
             && self.view.strategy.fixture().is_none()
@@ -1349,9 +1416,9 @@ impl StoredRun {
         }
         if self.pending() {
             let funds = if self.view.blocked_paise > 0 {
-                spendable
+                Some(spendable)
             } else {
-                available
+                sell_cash
             };
             self.execute(quote, remaining, frame.time, funds, runtime)?;
         } else if self.view.status == RunStatus::Closing && self.view.position_shares > 0 {
@@ -1361,7 +1428,7 @@ impl StoredRun {
                 0,
                 Some(frame.time),
             );
-            self.execute(quote, remaining, frame.time, available, runtime)?;
+            self.execute(quote, remaining, frame.time, sell_cash, runtime)?;
         }
         if !frame.close_only && self.view.status == RunStatus::Running && self.has_build() {
             let decision = match self.decision(frame, quote, runtime) {
@@ -1479,7 +1546,7 @@ impl StoredRun {
     }
 
     fn minimum_buy_price(&self) -> anyhow::Result<i64> {
-        self.view.tariff.buy_hold(
+        self.tariff()?.buy_hold(
             1,
             if self.view.strategy.fixture().is_some() {
                 BUY_PRICE_CAP_PAISE
@@ -1512,8 +1579,7 @@ impl StoredRun {
             .reservation_price(execution, Some(ask))
             .expect("current ask supplied");
         let (shares, hold) =
-            self.view
-                .tariff
+            self.tariff()?
                 .funded_buy(self.view.requested_shares, price, spendable)?;
         if shares > 0 {
             self.reservation_ask = Some(ask);
@@ -2342,6 +2408,8 @@ fn apply_change(
             run.view.status = RunStatus::SoftClosed;
             if run.view.soft_close_snapshot.is_none() {
                 run.view.soft_close_snapshot = Some(SoftCloseSnapshot {
+                    charges_paise: Some(run.view.charges_paise),
+                    order_count: Some(run.view.orders.len()),
                     recorded_at: SystemTime::now().into(),
                     valuation_time: run.view.valuation_time,
                     valuation_price_paise: run.view.valuation_price_paise,
@@ -2395,8 +2463,7 @@ fn apply_change(
                     .reservation_price(order.execution, run.reservation_ask)
                     .context("Missing reserved price")?;
                 let (new_shares, hold) =
-                    run.view
-                        .tariff
+                    run.tariff()?
                         .funded_buy(order.requested_shares, price, remaining)?;
                 if new_shares == 0 {
                     run.cancel_pending("Allocation reduction canceled the undispatched buy.");
@@ -2618,20 +2685,14 @@ impl AccountState {
                 }
                 self.playback.latest_quote_time = Some(frame.time);
                 let remaining = books.entry(run.view.instrument.clone()).or_insert(quote);
-                let available = self.balance().available_paise;
-                let spendable = self.spendable(run, available);
-                let prior_position = run.view.position_shares;
-                self.runs[run_index].apply_frame(
+                changed.extend(self.process_frame(
+                    run_index,
                     observation,
                     index,
                     quote,
                     remaining,
-                    (spendable, available),
                     runtime,
-                )?;
-                if self.runs[run_index].view.position_shares != prior_position {
-                    changed.extend(self.reconcile_charges()?);
-                }
+                )?);
             } else if run.has_source(set) && run.view.position_shares > 0 {
                 self.runs[run_index].mark(quote.bid_paise, frame.time);
             } else {
@@ -2832,7 +2893,7 @@ mod tests {
                 minute as usize,
                 quote,
                 &mut quote.clone(),
-                (1000, 1000),
+                (1000, Some(1000)),
                 &mut runtime,
             )?;
             assert_eq!(run.pending(), minute == 5);
@@ -2916,7 +2977,7 @@ mod tests {
                     i,
                     quote,
                     &mut remaining,
-                    (100_000, 100_000),
+                    (100_000, Some(100_000)),
                     &mut runtime,
                 )?;
                 assert!(broken.view.status == RunStatus::Paused);
@@ -2937,7 +2998,7 @@ mod tests {
                 i,
                 quote,
                 &mut remaining,
-                (100_000, 100_000),
+                (100_000, Some(100_000)),
                 &mut runtime,
             )?;
             run.apply_frame(
@@ -2945,7 +3006,7 @@ mod tests {
                 i,
                 quote,
                 &mut remaining,
-                (100_000, 100_000),
+                (100_000, Some(100_000)),
                 &mut runtime,
             )?;
             match i {
@@ -3550,6 +3611,16 @@ mod tests {
     }
 
     #[test]
+    fn pinned_run_requires_explicit_tariff_after_reload() -> anyhow::Result<()> {
+        let mut stored = serde_json::to_value(test_run(Strategy::EntryOne))?;
+        stored["view"].as_object_mut().unwrap().remove("tariff");
+        let mut state = account(vec![serde_json::from_value(stored)?]);
+        assert!(state.verify_account().is_err());
+        assert!(state.advance().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn only_open_legacy_exposure_pins_the_account_to_none() -> anyhow::Result<()> {
         let mut stored = serde_json::to_value(test_run(Strategy::EntryOne))?;
         stored.as_object_mut().unwrap().remove("tariff_pinned");
@@ -3559,14 +3630,76 @@ mod tests {
         assert!(action(&mut state.runs[0], Action::SoftClose));
         let result = state.list();
         assert_eq!(result.account.tariff, None);
-        assert_eq!(result.runs[0].tariff, Tariff::None);
+        assert_eq!(result.runs[0].tariff, Some(Tariff::None));
+        Ok(())
+    }
+
+    #[test]
+    fn soft_close_freezes_fees_before_same_day_sale_reprices_the_buy() -> anyhow::Result<()> {
+        let mut run = test_run(Strategy::EntryOne);
+        run.view.tariff = Some(Tariff::ZerodhaNseCashV1);
+        let mut state = account(vec![run]);
+        state.advance()?;
+        state.advance()?;
+        let run = &mut state.runs[0];
+        let original = run.view.charges_paise;
+        assert!(action(run, Action::SoftClose));
+        assert!(action(run, Action::SquareOff));
+        state.advance()?;
+        let view = serde_json::to_value(&state.list().runs[0])?;
+        let frozen = &view["softCloseSnapshot"];
+        assert_eq!(frozen["chargesPaise"], original);
+        assert_eq!(frozen["orderCount"], 1);
+        let revised = view["orders"][0]["fills"][0]["chargesPaise"]
+            .as_i64()
+            .unwrap();
+        assert_ne!(original, revised);
+        assert_eq!(view["priorChargeAdjustmentPaise"], revised - original);
+        Ok(())
+    }
+
+    #[test]
+    fn insufficient_delivery_sale_proceeds_leave_holdings_and_cash_intact() -> anyhow::Result<()> {
+        let mut run = test_run(Strategy::EntryOne);
+        run.view.tariff = Some(Tariff::ZerodhaNseCashV1);
+        run.view.requested_shares = 1;
+        let mut state = account(vec![run]);
+        state.advance()?;
+        state.advance()?;
+        state.initial_cash = -state.runs[0].cash_delta_paise;
+        assert!(action(&mut state.runs[0], Action::SquareOff));
+        let mut tape = parse_recording(include_bytes!("paper_recording.json"))?;
+        tape.frames.truncate(3);
+        tape.frames[2].time += chrono::TimeDelta::days(1);
+        tape.frames[2].quote.as_mut().unwrap().bid_paise = 1000;
+        let set = RecordingSet::new(vec![tape])?;
+        state.advance_recordings(&set, &mut Runtime::default())?;
+        assert_eq!(state.balance().available_paise, 0);
+        assert_eq!(state.runs[0].view.position_shares, 1);
+        assert!(state.runs[0].view.orders[1].status == OrderStatus::Rejected);
+        assert!(state.verify_account().is_ok());
+        // The exact shortfall is enough to cover the debit on the next quote.
+        state.initial_cash += 534;
+        let mut quote = set.sources["INFY.NSE"].frames[2].quote.unwrap();
+        let next = Frame {
+            time: set.frames[2].time + chrono::TimeDelta::seconds(1),
+            quote: Some(quote),
+            entry_one: false,
+            entry_two: false,
+            close_only: true,
+            close_paise: None,
+        };
+        state.process_frame(0, &next, 3, quote, &mut quote, &mut Runtime::default())?;
+        assert_eq!(state.balance().available_paise, 0);
+        assert_eq!(state.runs[0].view.position_shares, 0);
+        assert!(state.verify_account().is_ok());
         Ok(())
     }
 
     #[test]
     fn due_buy_needs_funding_for_fees_before_consuming_the_quote() -> anyhow::Result<()> {
         let mut run = test_run(Strategy::EntryOne);
-        run.view.tariff = Tariff::GrowwNseCashV1;
+        run.view.tariff = Some(Tariff::GrowwNseCashV1);
         let mut state = account(vec![run]);
         state.advance()?;
         // Only gross turnover remains available at dispatch.
@@ -3582,7 +3715,7 @@ mod tests {
     #[test]
     fn costed_partial_ioc_releases_the_hold_and_debits_only_the_fill() -> anyhow::Result<()> {
         let mut run = test_run(Strategy::EntryOne);
-        run.view.tariff = Tariff::ZerodhaNseCashV1;
+        run.view.tariff = Some(Tariff::ZerodhaNseCashV1);
         run.view.allocation_paise = 3_040_000;
         let mut state = account(vec![run]);
         state.advance()?;
@@ -3693,7 +3826,7 @@ mod tests {
                 4,
                 book,
                 &mut remaining,
-                (0, 10_000_000),
+                (0, Some(10_000_000)),
                 &mut Runtime::default(),
             )?;
             *run = serde_json::from_str(&serde_json::to_string(run)?)?;
