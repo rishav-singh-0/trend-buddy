@@ -643,6 +643,15 @@ struct AccountState {
 }
 
 impl AccountState {
+    fn verify_account(&self) -> Result<(), ApiError> {
+        if !self.runs.iter().all(StoredRun::verified_orders) || self.balance().available_paise < 0 {
+            return Err(ApiError::conflict(
+                "Cannot reconcile paper cash, reservations and owned shares with committed orders.",
+            ));
+        }
+        Ok(())
+    }
+
     fn balance(&self) -> Account {
         let cash_paise = self.initial_cash
             + self
@@ -826,6 +835,65 @@ impl StoredRun {
             .is_none_or(|plan| self.view.strategy.build() == Some(plan.build.as_str()))
     }
 
+    fn verified_orders(&self) -> bool {
+        let mut position = 0_i128;
+        let mut cash = 0_i128;
+        let mut blocked = 0;
+        for (index, order) in self.view.orders.iter().enumerate() {
+            if order.id != index as i64 + 1 || order.requested_shares <= 0 {
+                return false;
+            }
+            let mut filled = 0_i128;
+            let sign = if order.side == OrderSide::Buy { 1 } else { -1 };
+            for fill in &order.fills {
+                if fill.shares <= 0 || fill.price_paise <= 0 {
+                    return false;
+                }
+                filled += i128::from(fill.shares);
+                cash -= sign * i128::from(fill.shares) * i128::from(fill.price_paise);
+            }
+            position += sign * filled;
+            if position < 0 || filled != i128::from(order.filled_shares) {
+                return false;
+            }
+            if order.status == OrderStatus::Pending {
+                if index + 1 != self.view.orders.len()
+                    || filled != 0
+                    || order.canceled_shares != 0
+                    || match order.side {
+                        OrderSide::Buy => order.reserved_paise < order.requested_shares,
+                        OrderSide::Sell => {
+                            order.reserved_paise != 0
+                                || i128::from(order.requested_shares) > position
+                        }
+                    }
+                {
+                    return false;
+                }
+                blocked = order.reserved_paise;
+                continue;
+            }
+            let canceled = i128::from(order.canceled_shares);
+            let requested = i128::from(order.requested_shares);
+            let consistent = match order.status {
+                OrderStatus::Rejected => filled == 0 && canceled == 0,
+                OrderStatus::Canceled => filled == 0 && canceled == requested,
+                OrderStatus::Filled => filled == requested && canceled == 0,
+                OrderStatus::Partial => {
+                    filled > 0 && canceled > 0 && filled + canceled == requested
+                }
+                OrderStatus::Pending => unreachable!(),
+            };
+            if !consistent || order.reserved_paise != 0 {
+                return false;
+            }
+        }
+        position == i128::from(self.view.position_shares)
+            && cash == i128::from(self.cash_delta_paise)
+            && cash + i128::from(self.cost_paise) == i128::from(self.view.realized_pnl_paise)
+            && blocked == self.view.blocked_paise
+    }
+
     fn verified_history(&self, set: &RecordingSet) -> bool {
         if self.view.strategy.fixture().is_some() {
             return true;
@@ -845,28 +913,6 @@ impl StoredRun {
                 .as_ref()
                 != Ok(&plan.parameters)
         {
-            return false;
-        }
-        let mut position = 0_i128;
-        for order in &self.view.orders {
-            let filled = order
-                .fills
-                .iter()
-                .map(|f| i128::from(f.shares))
-                .sum::<i128>();
-            if filled != i128::from(order.filled_shares) {
-                return false;
-            }
-            position += if order.side == OrderSide::Buy {
-                filled
-            } else {
-                -filled
-            };
-            if position < 0 {
-                return false;
-            }
-        }
-        if position != i128::from(self.view.position_shares) {
             return false;
         }
         // Incoming feeds start a fresh lookback after explicit reconciliation;
@@ -1141,7 +1187,14 @@ impl StoredRun {
             self.execute(quote, remaining, frame.time, available, runtime)?;
         }
         if !frame.close_only && self.view.status == RunStatus::Running && self.has_build() {
-            let decision = self.decision(frame, quote, runtime)?;
+            let decision = match self.decision(frame, quote, runtime) {
+                Ok(decision) => decision,
+                Err(error) => {
+                    self.gap_unresolved |= self.pending();
+                    self.interrupt(&format!("Paper strategy paused: {error}"), Some(frame.time));
+                    None
+                }
+            };
             if !self.pending() && (!had_pending || self.view.strategy.fixture().is_none()) {
                 match decision {
                     Some(OrderSide::Buy) => {
@@ -1780,6 +1833,7 @@ async fn create(
     incoming: Option<(&BTreeMap<String, String>, bool)>,
 ) -> Result<(StatusCode, Json<RunResponse>), ApiError> {
     let (mut tx, mut state) = load(pool).await?;
+    state.verify_account()?;
     validate_allocation(input.allocation_paise, state.initial_cash)?;
     let maximum = if input.strategy.fixture().is_some() {
         MAX_SHARES
@@ -1920,6 +1974,12 @@ async fn change(
         .position(|run| run.view.id == id)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Paper run was not found"))?;
     let run = &state.runs[index];
+    if matches!(
+        change.action,
+        Action::Resume | Action::Reconcile | Action::SquareOff
+    ) {
+        state.verify_account()?;
+    }
     let exposure_before_order =
         state.strategy_exposure(&run.view.strategy, &run.view.instrument) - run.view.blocked_paise;
     if let Some(amount) = change.allocation_paise {
@@ -2157,8 +2217,8 @@ fn apply_change(
     Ok(())
 }
 
-pub(crate) async fn start_worker(pool: PgPool, broker: Option<Arc<Zerodha>>) -> anyhow::Result<()> {
-    let (mut tx, mut state) = load(&pool).await?;
+async fn recover_runs(pool: &PgPool) -> anyhow::Result<()> {
+    let (mut tx, mut state) = load(pool).await?;
     for run in &mut state.runs {
         let mut changed = false;
         if run.view.status == RunStatus::Running && !run.has_build() {
@@ -2176,7 +2236,12 @@ pub(crate) async fn start_worker(pool: PgPool, broker: Option<Arc<Zerodha>>) -> 
         {
             run.interrupt("The pinned quote recording is unavailable. Soft close to keep the existing evidence and positions.", None);
             changed = true;
-        } else if run.active() && run.view.feed_status == FeedStatus::Available {
+        } else if run.active()
+            && matches!(
+                run.view.feed_status,
+                FeedStatus::Available | FeedStatus::WaitingForMarket | FeedStatus::WaitingForData
+            )
+        {
             run.gap_unresolved |= run.pending();
             run.interrupt("Paper worker restarted. Review the committed cursor, orders, and reservations before resuming.", None);
             changed = true;
@@ -2192,6 +2257,11 @@ pub(crate) async fn start_worker(pool: PgPool, broker: Option<Arc<Zerodha>>) -> 
         save_playback(&mut tx, &state.playback).await?;
     }
     tx.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn start_worker(pool: PgPool, broker: Option<Arc<Zerodha>>) -> anyhow::Result<()> {
+    recover_runs(&pool).await?;
     tokio::spawn(live::worker(pool.clone(), broker));
     tokio::spawn(async move {
         let mut runtime = Runtime::default();
@@ -2615,6 +2685,31 @@ mod tests {
             runtime.matcher.next_frame();
             let quote = frame.quote.unwrap();
             let mut remaining = quote;
+            if i == 3 {
+                // A neighboring deployment has lost its pinned plan.
+                let mut broken: StoredRun = serde_json::from_value(serde_json::to_value(&run)?)?;
+                broken.view.id = 3;
+                broken.view.deployment = None;
+                broken.apply_frame(
+                    frame,
+                    i,
+                    quote,
+                    &mut remaining,
+                    (100_000, 100_000),
+                    &mut runtime,
+                )?;
+                assert!(broken.view.status == RunStatus::Paused);
+                assert!(broken.view.feed_status == FeedStatus::Interrupted);
+                assert!(
+                    broken
+                        .view
+                        .events
+                        .last()
+                        .unwrap()
+                        .message
+                        .contains("Missing deployment plan")
+                );
+            }
             short.apply_frame(
                 frame,
                 i,
@@ -2654,6 +2749,9 @@ mod tests {
                 let mut missing: StoredRun = serde_json::from_value(serde_json::to_value(&run)?)?;
                 missing.view.events.pop();
                 assert!(!missing.verified_history(&set));
+                let mut revised: StoredRun = serde_json::from_value(serde_json::to_value(&run)?)?;
+                revised.view.deployment.as_mut().unwrap().feed_hash = "changed".into();
+                assert!(!revised.verified_history(&set));
                 assert!(run.verified_history(&set));
                 run.interrupt("Restart", None);
                 assert!(action(&mut run, Action::Reconcile));
@@ -3007,6 +3105,21 @@ mod tests {
         assert_eq!(fetched["run"]["orders"][0]["canceledShares"], 12);
         assert_eq!(fetched["run"]["orders"][1]["status"], "pending");
         let actions = format!("{detail}/actions");
+        // Simulate a run last seen waiting for data rather than actively polling.
+        sqlx::query("UPDATE paper_runs SET state = jsonb_set(state, '{view,feedStatus}', '\"waitingForData\"')")
+            .execute(&pool).await?;
+        // Restart after a committed partial fill. Neither a second restart nor
+        // manual review may place it again or validate a changed ownership record.
+        recover_runs(&pool).await?;
+        recover_runs(&pool).await?;
+        tick(&pool, &mut Runtime::default()).await?;
+        let (_, stopped) = request("GET", &detail, Value::Null).await?;
+        assert_eq!(stopped["run"]["blockedPaise"], 3_040_000);
+        assert_eq!(stopped["run"]["positionShares"], 8);
+        assert_eq!(stopped["run"]["feedStatus"], "interrupted");
+        assert_eq!(stopped["run"]["orders"], fetched["run"]["orders"]);
+        let (status, _) = request("POST", &actions, json!({"action":"resume"})).await?;
+        assert_eq!(status, StatusCode::CONFLICT);
         let (status, _) = request(
             "POST",
             actions.as_str(),
@@ -3028,6 +3141,33 @@ mod tests {
         assert_eq!(canceled["run"]["positionShares"], 8);
         assert_eq!(canceled["run"]["blockedPaise"], 0);
         assert_eq!(canceled["run"]["orders"][1]["status"], "canceled");
+
+        let (status, _) = request("POST", &actions, json!({"action":"reconcile"})).await?;
+        assert_eq!(status, StatusCode::OK);
+        sqlx::query("UPDATE paper_runs SET state = jsonb_set(state, '{view,positionShares}', '9')")
+            .execute(&pool)
+            .await?;
+        let (status, _) = request("POST", &actions, json!({"action":"resume"})).await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        sqlx::query("UPDATE paper_runs SET state = jsonb_set(state, '{view,positionShares}', '8')")
+            .execute(&pool)
+            .await?;
+        let (_, reviewed) = request("GET", &detail, Value::Null).await?;
+        let (status, closed) = request(
+            "POST",
+            &actions,
+            json!({
+                "action":"softClose", "expectedPositionShares":8, "expectedBlockedPaise":0,
+                "expectedEventCount":reviewed["run"]["events"].as_array().unwrap().len()
+            }),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{closed}");
+        recover_runs(&pool).await?;
+        let (_, retained) = request("GET", &detail, Value::Null).await?;
+        assert_eq!(retained["run"]["status"], "softClosed");
+        assert_eq!(retained["run"]["positionShares"], 8);
+        assert_eq!(retained["run"]["orders"], canceled["run"]["orders"]);
         Ok(())
     }
 
