@@ -281,6 +281,7 @@ fn shared_close_rejects_conflicting_prices_and_uses_settled_positions() -> Resul
     use trend_buddy_strategy_core::scheduled_close::Side;
     let mut runs = [1, 2].map(|id| {
         let mut run = StoredRun::new(Start {
+            tariff: super::Tariff::None,
             strategy: Strategy::Compiled("infosys-sma-cross-v1@1".into()),
             allocation_paise: 1000,
             shares: 1,
