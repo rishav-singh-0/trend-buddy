@@ -69,13 +69,12 @@ pub fn configure(fast: usize, slow: usize) -> CloseRun {
 pub struct Crossover {
     fast: SimpleMovingAverage,
     slow: SimpleMovingAverage,
-    state: Checkpoint,
+    state: Window,
     wide_prices: bool,
 }
 
-// Preserve the paper runner's existing JSON, not runtime indicator internals.
-#[derive(Debug, serde::Deserialize, serde::Serialize)]
-struct Checkpoint {
+#[derive(Debug)]
+struct Window {
     fast: usize,
     slow: usize,
     closes: VecDeque<u64>,
@@ -87,7 +86,7 @@ impl Crossover {
         Self {
             fast: SimpleMovingAverage::new(run.fast_period, None),
             slow: SimpleMovingAverage::new(run.lookback, None),
-            state: Checkpoint {
+            state: Window {
                 fast: run.fast_period,
                 slow: run.lookback,
                 closes: VecDeque::with_capacity(run.lookback),
@@ -95,24 +94,6 @@ impl Crossover {
             },
             wide_prices: false,
         }
-    }
-
-    pub fn checkpoint(&self) -> anyhow::Result<serde_json::Value> {
-        Ok(serde_json::to_value(&self.state)?)
-    }
-
-    pub fn restore(run: CloseRun, value: serde_json::Value) -> anyhow::Result<Self> {
-        let state: Checkpoint = serde_json::from_value(value)?;
-        anyhow::ensure!(
-            (state.fast, state.slow) == (run.fast_period, run.lookback),
-            "SMA checkpoint periods changed"
-        );
-        let mut signal = Self::new(run);
-        for close in state.closes {
-            signal.update(close);
-        }
-        signal.state.previous = state.previous;
-        Ok(signal)
     }
 
     fn update(&mut self, close: u64) {

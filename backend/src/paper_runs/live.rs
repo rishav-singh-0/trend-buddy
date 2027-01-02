@@ -419,6 +419,7 @@ async fn feed_worker(pool: &PgPool, feed: Feed, broker: Option<Arc<Zerodha>>) {
     let mut schedule = None;
     let mut kite_bars = KiteBars::default();
     let mut kite_stream = None;
+    let mut runtime = Runtime::default();
     loop {
         if let Err(error) = tick(
             pool,
@@ -427,6 +428,7 @@ async fn feed_worker(pool: &PgPool, feed: Feed, broker: Option<Arc<Zerodha>>) {
             &mut schedule,
             &mut kite_bars,
             &mut kite_stream,
+            &mut runtime,
         )
         .await
         {
@@ -443,6 +445,7 @@ async fn tick(
     schedule: &mut Option<(NaiveDate, Vec<Window>)>,
     kite_bars: &mut KiteBars,
     kite_stream: &mut Option<kite::QuoteStream>,
+    runtime: &mut Runtime,
 ) -> anyhow::Result<()> {
     let keys: BTreeSet<String> = sqlx::query_scalar::<_, String>(
         "SELECT state->>'live_key' FROM paper_runs WHERE state->>'live_key' IS NOT NULL
@@ -526,7 +529,8 @@ async fn tick(
 
     let (mut tx, mut state) = load(pool).await?;
     let mut remaining = BTreeMap::new();
-    let mut matcher = Matcher::default();
+    let mut matcher = std::mem::take(runtime);
+    matcher.matcher.next_frame();
     for index in 0..state.runs.len() {
         let run = &state.runs[index];
         let Some(key) = run.live_key.as_ref().filter(|key| keys.contains(*key)) else {
@@ -557,7 +561,7 @@ async fn tick(
             if run.view.feed_status != FeedStatus::WaitingForMarket {
                 run.cancel_pending("Paper IOC expired when the market closed.");
                 run.view.feed_status = FeedStatus::WaitingForMarket;
-                run.close_state = None;
+                run.closes.clear();
                 save(&mut tx, run).await?;
             }
             continue;
@@ -603,8 +607,8 @@ async fn tick(
                     && DateTime::from_timestamp(minute - 60, 0)
                         .is_some_and(|start| is_open(windows, start))
                     && run
-                        .close_state
-                        .as_ref()
+                        .closes
+                        .last()
                         .is_none_or(|(prior, _)| prior.timestamp() < minute)
             })
             .and_then(|bar| price_paise(bar.close))
@@ -644,6 +648,7 @@ async fn tick(
         save(&mut tx, run).await?;
     }
     tx.commit().await?;
+    *runtime = matcher;
     Ok(())
 }
 

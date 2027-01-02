@@ -167,7 +167,7 @@ pub fn validate_schedule(
 }
 
 #[cfg(test)]
-fn run_backtest(
+pub(crate) fn run_backtest(
     instrument_id: InstrumentId,
     candles: &[NativeCandle],
     start_time: i64,

@@ -1,6 +1,7 @@
 use crate::broker::Zerodha;
 use std::sync::Arc;
 mod live;
+mod sma;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
@@ -15,13 +16,13 @@ use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sma_crossover::backtest::Crossover;
+use sma::Runtime;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use trend_buddy_strategy_core::scheduled_close::{
     CloseBacktest, CloseDecision, Side as SignalSide,
 };
 
-use crate::paper_matcher::{Matcher, Quote, Side};
+use crate::paper_matcher::{ Quote, Side};
 use crate::strategies::{self, recorded_entry};
 
 const MAX_SHARES: i64 = 100;
@@ -540,7 +541,7 @@ struct StoredRun {
     #[serde(default)]
     closing_retained: bool,
     #[serde(default)]
-    close_state: Option<(DateTime<Utc>, serde_json::Value)>,
+    closes: Vec<sma::Close>,
     cost_paise: i64,
     cash_delta_paise: i64,
     view: Run,
@@ -758,7 +759,7 @@ impl StoredRun {
             cursor: 0,
             gap_unresolved: false,
             closing_retained: false,
-            close_state: None,
+            closes: Vec::new(),
             cost_paise: 0,
             cash_delta_paise: 0,
             view: Run {
@@ -823,6 +824,40 @@ impl StoredRun {
             .deployment
             .as_ref()
             .is_none_or(|plan| self.view.strategy.build() == Some(plan.build.as_str()))
+    }
+
+    fn verified_history(&self, set: &RecordingSet) -> bool {
+        if self.view.strategy.fixture().is_some() || self.live_key.is_some() {
+            return true;
+        }
+        let Some((_, strategy)) = self.view.strategy.compiled() else {return false};
+        let Some(plan) = &self.view.deployment else {return false};
+        if !self.has_build() || !self.has_source(set) || self.cursor > set.frames.len()
+            || strategy.definition.resolve(plan.parameters.clone()).as_ref() != Ok(&plan.parameters) {
+            return false;
+        }
+        let mut position = 0_i128;
+        for order in &self.view.orders {
+            let filled = order.fills.iter().map(|f| i128::from(f.shares)).sum::<i128>();
+            if filled != i128::from(order.filled_shares) {return false}
+            position += if order.side == OrderSide::Buy { filled } else { -filled };
+            if position < 0 { return false }
+        }
+        if position != i128::from(self.view.position_shares) {return false}
+        let tape = &set.sources[&self.view.instrument];
+        let mut expected = Vec::new();
+        for event in self.view.events.iter().rev().filter(|e| e.kind == "strategyDecision").take((strategy.configure)(&plan.parameters).lookback) {
+            let Some(time) = event.quote_time else {return false};
+            if let Some(&(later, _)) = expected.last() {
+                if later - time != chrono::TimeDelta::minutes(1) {break}
+            }
+            let Ok(index) = tape.frames.binary_search_by_key(&time, |f| f.time) else {return false};
+            let frame = &tape.frames[index];
+            let Some(price) = frame.close_paise else {return false};
+            if frame.quote.is_none() || frame.close_only || set.frames[..self.cursor].last().is_none_or(|f| f.time < time) { return false }
+            expected.push((time, price));
+        }
+        self.closes.iter().rev().copied().eq(expected)
     }
 
     fn active(&self) -> bool {
@@ -904,7 +939,7 @@ impl StoredRun {
         quote: TopOfBook,
         remaining: &mut TopOfBook,
         time: DateTime<Utc>,
-        matcher: &mut Matcher,
+        matcher: &mut Runtime,
     ) -> anyhow::Result<()> {
         let order = self.view.orders.last_mut().context("No pending IOC")?;
         ensure!(order.status == OrderStatus::Pending, "IOC already settled");
@@ -931,7 +966,7 @@ impl StoredRun {
             OrderSide::Buy => remaining.ask_shares,
             OrderSide::Sell => remaining.bid_shares,
         };
-        let matched = matcher.match_ioc(
+        let matched = matcher.matcher.match_ioc(
             &self.view.instrument,
             side,
             order.requested_shares as u64,
@@ -1013,7 +1048,7 @@ impl StoredRun {
         quote: TopOfBook,
         remaining: &mut TopOfBook,
         spendable: i64,
-        matcher: &mut Matcher,
+        matcher: &mut Runtime,
     ) -> anyhow::Result<()> {
         self.cursor = index + 1;
         let had_pending = self.pending();
@@ -1038,7 +1073,7 @@ impl StoredRun {
             self.execute(quote, remaining, frame.time, matcher)?;
         }
         if !frame.close_only && self.view.status == RunStatus::Running && self.has_build() {
-            let decision = self.decision(frame, quote)?;
+            let decision = self.decision(frame, quote, matcher)?;
             if !self.pending() && (!had_pending || self.view.strategy.fixture().is_none()) {
                 match decision {
                     Some(OrderSide::Buy) => {
@@ -1068,7 +1103,7 @@ impl StoredRun {
         Ok(())
     }
 
-    fn decision(&mut self, frame: &Frame, quote: TopOfBook) -> anyhow::Result<Option<OrderSide>> {
+    fn decision(&mut self, frame: &Frame, quote: TopOfBook, runtime: &mut Runtime) -> anyhow::Result<Option<OrderSide>> {
         if let Some((version, threshold)) = self.view.strategy.fixture() {
             let ceiling = self
                 .view
@@ -1104,14 +1139,14 @@ impl StoredRun {
         } else {
             frame.time
         };
-        let mut signal = match self.close_state.take() {
-            Some((prior, state)) if close_time - prior == chrono::TimeDelta::minutes(1) => {
-                Crossover::restore(configured, state)?
-            }
-            _ => Crossover::new(configured),
-        };
-        let decision = signal.on_close(close, self.view.position_shares.try_into()?);
-        self.close_state = Some((close_time, signal.checkpoint()?));
+        if self.closes.last().is_some_and(|(prior, _)| close_time - *prior != chrono::TimeDelta::minutes(1)) {
+            self.closes.clear();
+        }
+        let decision = runtime.evaluate(self, configured, (close_time, close), frame.time)?;
+        if self.closes.len() == configured.lookback {
+            self.closes.remove(0);
+        }
+        self.closes.push((close_time, close));
         let (side, message) = match decision {
             CloseDecision::WarmingUp { consecutive } => (
                 None,
@@ -1190,7 +1225,7 @@ impl StoredRun {
     }
 
     fn interrupt(&mut self, reason: &str, time: Option<DateTime<Utc>>) {
-        self.close_state = None;
+        if self.live_key.is_some() {self.closes.clear();}
         if self.view.status == RunStatus::Running {
             self.view.status = RunStatus::Paused;
         }
@@ -1816,6 +1851,9 @@ async fn change(
         ));
     }
     let incoming = run.live_key.is_some();
+    if matches!(action, Action::Resume) && run.view.status == RunStatus::Paused && !run.verified_history(recording()) {
+        return Err(ApiError::conflict("Cannot verify paper closes and execution history. The strategy must stay paused."));
+    }
     if !incoming
         && matches!(action, Action::Resume | Action::SquareOff)
         && (!state.playback.matches_current() || !run.has_recording())
@@ -1833,7 +1871,7 @@ async fn change(
     }
     apply_change(run, change, exposure_before_order)?;
     if incoming && matches!(action, Action::Resume) {
-        run.close_state = None;
+        run.closes.clear();
         run.view.feed_status = FeedStatus::WaitingForData;
     } else if matches!(action, Action::Resume) {
         if run.gap_unresolved {
@@ -1841,9 +1879,6 @@ async fn change(
                 "Canceled the undispatched IOC after its scheduled quote passed during the pause.",
             );
             run.gap_unresolved = false;
-        }
-        if run.cursor != state.playback.cursor {
-            run.close_state = None;
         }
         run.cursor = state.playback.cursor;
         state.playback.interrupted = false;
@@ -2072,7 +2107,7 @@ pub(crate) async fn start_worker(pool: PgPool, broker: Option<Arc<Zerodha>>) -> 
     tx.commit().await?;
     tokio::spawn(live::worker(pool.clone(), broker));
     tokio::spawn(async move {
-        let mut matcher = Matcher::default();
+        let mut matcher = Runtime::default();
         let mut interval = tokio::time::interval(PAUSE_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -2085,7 +2120,7 @@ pub(crate) async fn start_worker(pool: PgPool, broker: Option<Arc<Zerodha>>) -> 
     Ok(())
 }
 
-async fn tick(pool: &PgPool, matcher: &mut Matcher) -> anyhow::Result<()> {
+async fn tick(pool: &PgPool, matcher: &mut Runtime) -> anyhow::Result<()> {
     let mut tx = pool.begin().await?;
     let (initial_cash, playback) = lock_account(&mut tx).await?;
     if !playback.started || playback.interrupted || !playback.matches_current() {
@@ -2128,13 +2163,13 @@ async fn tick(pool: &PgPool, matcher: &mut Matcher) -> anyhow::Result<()> {
 impl AccountState {
     #[cfg(test)]
     fn advance(&mut self) -> anyhow::Result<Vec<usize>> {
-        self.advance_recordings(recording(), &mut Matcher::default())
+        self.advance_recordings(recording(), &mut Runtime::default())
     }
 
     fn advance_recordings(
         &mut self,
         set: &RecordingSet,
-        matcher: &mut Matcher,
+        matcher: &mut Runtime,
     ) -> anyhow::Result<Vec<usize>> {
         let mut changed = Vec::new();
         if !self.playback.started
@@ -2196,7 +2231,7 @@ impl AccountState {
             }
             return Ok(changed);
         }
-        matcher.next_frame();
+        matcher.matcher.next_frame();
         let mut books = BTreeMap::new();
         for run_index in 0..self.runs.len() {
             let run = &self.runs[run_index];
@@ -2391,7 +2426,7 @@ mod tests {
             .map(|(i, price)| json!({
                 "time": start + chrono::TimeDelta::minutes(i as i64),
                 "closePaise": price * 100,
-                "quote": {"bidPaise": 10000, "askPaise": 10000, "bidShares": 10, "askShares": 10}
+                "quote": {"bidPaise": 10000, "askPaise": 10000, "bidShares": 11, "askShares": 11}
             }))
             .collect::<Vec<_>>();
         let tape = parse_recording(&serde_json::to_vec(&json!({
@@ -2418,17 +2453,24 @@ mod tests {
         let tape = sources[0];
         let build = strategy.build().unwrap().to_owned();
         let mut run = test_run(strategy);
+        run.view.instrument.clone_from(&tape.instrument);
+        run.view.feed_revision.clone_from(&tape.revision);
         run.view.deployment = Some(PaperPlan {
             build,
             feed_hash: tape.hash.clone(),
             parameters,
             execution: Execution::Market {},
         });
-        let mut matcher = Matcher::default();
+        let mut short: StoredRun = serde_json::from_value(serde_json::to_value(&run)?)?;
+        short.view.id = 2;
+        short.view.deployment.as_mut().unwrap().parameters.insert("slowPeriod".into(), json!(3));
+        short.view.requested_shares = 1;
+        let mut matcher = Runtime::default();
         for (i, frame) in tape.frames.iter().enumerate() {
-            matcher.next_frame();
+            matcher.matcher.next_frame();
             let quote = frame.quote.unwrap();
             let mut remaining = quote;
+            short.apply_frame(frame, i, quote, &mut remaining, 100_000, &mut matcher)?;
             run.apply_frame(frame, i, quote, &mut remaining, 100_000, &mut matcher)?;
             match i {
                 0..=4 => assert!(run.view.orders.is_empty()),
@@ -2437,7 +2479,63 @@ mod tests {
                 8 => assert_eq!(run.view.position_shares, 0),
                 _ => unreachable!(),
             }
-            run = serde_json::from_slice(&serde_json::to_vec(&run)?)?;
+            let saved = serde_json::to_value(&run)?;
+            assert!(saved.get("close_state").is_none());
+            run = serde_json::from_value(saved)?;
+            if i == 4 {
+                let mut legacy = serde_json::to_value(&run)?;
+                legacy.as_object_mut().unwrap().remove("closes");
+                legacy["close_state"] = json!([frame.time, {"fast":2,"slow":5,"closes":[10000,10000,10000,10000,9000],"previous":-1}]);
+                let old: StoredRun = serde_json::from_value(legacy)?;
+                assert_eq!(old.view.events.last().unwrap().message, run.view.events.last().unwrap().message);
+                assert!(!old.verified_history(&set));
+                let mut missing: StoredRun = serde_json::from_value(serde_json::to_value(&run)?)?;
+                missing.view.events.pop();
+                assert!(!missing.verified_history(&set));
+                assert!(run.verified_history(&set));
+                run.interrupt("Restart", None);
+                assert!(action(&mut run, Action::Reconcile));
+                assert!(action(&mut run, Action::Resume));
+                assert!(run.view.orders.is_empty());
+                matcher = Runtime::default();
+            }
+        }
+        use trend_buddy_strategy_core::replay::{NativeCandle, NativeEvent};
+        let candles: Vec<_> = tape.frames.iter().map(|f| {
+            let close = f.close_paise.unwrap();
+            NativeCandle {
+                time: f.time.timestamp() - 60,
+                open_paise: 10_000, high_paise: close.max(10_000), low_paise: close.min(10_000),
+                close_paise: close, volume: 11,
+            }
+        }).collect();
+        for (paper, slow_period) in [(&run, 5), (&short, 3)] {
+            let historical = crate::backtests::run_backtest(
+                tape.instrument.parse()?, &candles, candles[0].time, candles.last().unwrap().time + 60,
+                crate::backtests::NativeConfig {fast_period: 2, slow_period},
+            )?;
+            let decisions = historical.iter().flat_map(|frame| frame.events.iter().filter_map(move |e| {
+                let message = match e {
+                    NativeEvent::Skipped {consecutive_candles, required_candles, ..} => format!("Warming up: {consecutive_candles}/{required_candles} closes"),
+                    NativeEvent::Hold {reason, metrics} => format!("{reason}. {}", json!(metrics)),
+                    NativeEvent::Signal {side, metrics} => format!("{side:?}. {}", json!(metrics)),
+                    _ => return None,
+                };
+                Some((frame.time, message))
+            })).collect::<Vec<_>>();
+            let actual = paper.view.events.iter().filter(|e| e.kind == "strategyDecision")
+                .map(|e| (e.quote_time.unwrap().timestamp(), e.message.clone())).collect::<Vec<_>>();
+            assert_eq!(actual, decisions, "slow period {slow_period}");
+            if slow_period == 3 {
+                let fills = historical.iter().flat_map(|f| &f.events).filter_map(|e| match e {
+                    NativeEvent::Fill {price_paise, shares, side, ..} => Some((format!("{side:?}"), *price_paise, *shares)),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                let paper_fills = paper.view.orders.iter().flat_map(|order| order.fills.iter().map(move |f| {
+                    (if order.side == OrderSide::Buy {"Buy"} else {"Sell"}.to_owned(), f.price_paise as u64, f.shares as u64)
+                })).collect::<Vec<_>>();
+                assert_eq!(paper_fills, fills);
+            }
         }
         assert_eq!(run.view.orders[0].fills[0].quote_time, tape.frames[6].time);
         assert_eq!(run.view.orders[1].fills[0].quote_time, tape.frames[8].time);
@@ -2488,8 +2586,9 @@ mod tests {
         let build = strategy.build().unwrap().to_owned();
         let runs = sources
             .into_iter()
-            .map(|source| {
+            .enumerate().map(|(id,source)| {
                 let mut run = test_run(strategy.clone());
+                run.view.id = id as i64;
                 run.view.instrument.clone_from(&source.instrument);
                 run.view.feed_revision.clone_from(&source.revision);
                 run.view.deployment = Some(PaperPlan {
@@ -2504,7 +2603,7 @@ mod tests {
         let mut state = account(runs);
         state.playback.revision = Some(set.revision.clone());
         state.playback.hash = Some(set.hash.clone());
-        let mut matcher = Matcher::default();
+        let mut matcher = Runtime::default();
         for _ in &set.frames {
             state.advance_recordings(&set, &mut matcher)?;
         }
@@ -2642,7 +2741,7 @@ mod tests {
         let id = started["run"]["id"].as_i64().unwrap();
 
         // Each tick loads persisted state and commits without any browser request.
-        let mut matcher = Matcher::default();
+        let mut matcher = Runtime::default();
         tick(&pool, &mut matcher).await?;
         sqlx::raw_sql(
             "
