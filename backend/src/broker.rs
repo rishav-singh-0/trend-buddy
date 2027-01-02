@@ -1,9 +1,10 @@
 mod portfolio;
+mod session_store;
 
-use std::sync::Arc;
 #[cfg(test)]
 use std::time::SystemTime;
 use std::time::{Duration, Instant};
+use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{Result, bail};
 use axum::extract::{Query, Request, State};
@@ -20,19 +21,20 @@ use sqlx::PgPool;
 use tokio::sync::Mutex;
 
 use crate::auth::{SessionLease, private, random_secret, setting};
-use crate::kite_cli;
+use crate::kite;
 use portfolio::{finish_holdings, saved_holdings};
 #[cfg(test)]
 use portfolio::{holdings_response, save_holdings};
 
 const ZERODHA: (&str, &str) = ("zerodha", "Zerodha");
-const KITE_CLI: (&str, &str) = (kite_cli::ID, kite_cli::LABEL);
+const KITE: (&str, &str) = (kite::ID, kite::LABEL);
 
 pub(crate) struct Zerodha {
     key: String,
     secret: String,
     client: Client,
     api: Url,
+    session_file: PathBuf,
     connection: Mutex<Connection>,
 }
 
@@ -64,10 +66,12 @@ struct KiteError {
     error_type: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Token {
     access_token: String,
     user_id: String,
+    #[serde(skip)]
+    sdk: Option<(kiteconnect::KiteConnect, tokio::sync::watch::Sender<()>)>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -178,10 +182,76 @@ impl Zerodha {
                     .timeout(Duration::from_secs(8))
                     .build()?,
                 api: Url::parse("https://api.kite.trade/")?,
+                session_file: session_store::path()?,
                 connection: Mutex::default(),
             }))),
             _ => bail!("Zerodha requires both ZERODHA_API_KEY and ZERODHA_API_SECRET"),
         }
+    }
+
+    pub(crate) async fn restore_session(&self) {
+        let mut connection = self.connection.lock().await;
+        let restored = session_store::load(&self.session_file, &self.key).await;
+        let mut token = match restored {
+            Ok(Some(token)) => token,
+            Ok(None) => return,
+            Err(_) => {
+                eprintln!("Could not read the saved Zerodha session");
+                return;
+            }
+        };
+        match self.check_session(&token).await {
+            Ok(()) => match self.attach_sdk(&mut token) {
+                Ok(()) => connection.token = Some(token),
+                Err(_) => eprintln!("Could not initialize the saved Zerodha session"),
+            },
+            Err(StatusCode::CONFLICT) => self.clear_expired_session().await,
+            Err(_) => eprintln!("Could not verify the saved Zerodha session; it was retained"),
+        }
+    }
+
+    async fn check_session(&self, token: &Token) -> Result<(), StatusCode> {
+        let profile: Profile = kite_data(self.authenticated_get(token, "user/profile")).await?;
+        if profile.user_id != token.user_id {
+            return Err(StatusCode::CONFLICT);
+        }
+        Ok(())
+    }
+
+    fn attach_sdk(&self, token: &mut Token) -> Result<(), StatusCode> {
+        let client = kite::build_client(
+            self.key.clone(),
+            token.access_token.clone(),
+            Some(self.api.to_string()),
+        )
+        .map_err(kite_status_code)?;
+        token.sdk = Some((client, tokio::sync::watch::Sender::new(())));
+        Ok(())
+    }
+
+    async fn clear_expired_session(&self) {
+        if session_store::clear(&self.session_file).await.is_err() {
+            eprintln!("Could not remove the expired Zerodha session");
+        }
+    }
+
+    fn authenticated_get(&self, token: &Token, path: &str) -> reqwest::RequestBuilder {
+        self.request(reqwest::Method::GET, path).header(
+            "Authorization",
+            format!("token {}:{}", self.key, token.access_token),
+        )
+    }
+
+    pub(crate) async fn kite_session(
+        &self,
+    ) -> Result<(kiteconnect::KiteConnect, tokio::sync::watch::Receiver<()>), kite::Error> {
+        let connection = self.connection.lock().await;
+        let (client, ended) = connection
+            .token
+            .as_ref()
+            .and_then(|token| token.sdk.as_ref())
+            .ok_or(kite::Error::Session)?;
+        Ok((client.clone(), ended.subscribe()))
     }
 
     fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
@@ -200,10 +270,13 @@ pub(crate) fn routes(pool: PgPool) -> Router {
             get(callback).head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
         )
         .route("/broker/zerodha/holdings", get(holdings))
-        .route("/broker/zerodha-kite-cli", get(cli_status))
-        .route("/broker/zerodha-kite-cli/holdings", get(cli_holdings))
-        .route("/broker/zerodha-kite-cli/orders", get(cli_orders))
-        .route("/broker/zerodha-kite-cli/trades", get(cli_trades))
+        .route("/broker/zerodha/orders", get(kite_orders))
+        .route("/broker/zerodha/trades", get(kite_trades))
+        // Keep the existing read routes for clients using the old provider ID.
+        .route("/broker/zerodha-kite-cli", get(kite_status))
+        .route("/broker/zerodha-kite-cli/holdings", get(kite_holdings))
+        .route("/broker/zerodha-kite-cli/orders", get(kite_orders))
+        .route("/broker/zerodha-kite-cli/trades", get(kite_trades))
         .route(
             "/broker/portfolio/snapshots/{date}",
             get(portfolio::snapshot),
@@ -267,20 +340,25 @@ async fn callback(
     digest.update(&request_token);
     digest.update(&broker.secret);
     let checksum = format!("{:x}", digest.finalize());
-    let token: Token = kite_data(
-        broker
-            .request(reqwest::Method::POST, "session/token")
-            .form(&[
-                ("api_key", broker.key.as_str()),
-                ("request_token", &request_token),
-                ("checksum", &checksum),
-            ]),
-    )
+    let mut token: Token = kite_data(broker.request(reqwest::Method::POST, "session/token").form(
+        &[
+            ("api_key", broker.key.as_str()),
+            ("request_token", &request_token),
+            ("checksum", &checksum),
+        ],
+    ))
     .await
     .map_err(|_| StatusCode::BAD_GATEWAY)?;
     if !matches_lease(&pending, &lease) {
         return Err(StatusCode::UNAUTHORIZED);
     }
+    broker.attach_sdk(&mut token)?;
+    session_store::save(&broker.session_file, &broker.key, &token)
+        .await
+        .map_err(|_| {
+            eprintln!("Could not save the Zerodha session");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
     connection.token = Some(token);
     Ok(Redirect::to("/"))
 }
@@ -312,13 +390,10 @@ async fn read<T: DeserializeOwned>(
     path: &str,
 ) -> Result<T, StatusCode> {
     let token = connection.token.as_ref().ok_or(StatusCode::CONFLICT)?;
-    let result = kite_data(broker.request(reqwest::Method::GET, path).header(
-        "Authorization",
-        format!("token {}:{}", broker.key, token.access_token),
-    ))
-    .await;
+    let result = kite_data(broker.authenticated_get(token, path)).await;
     if matches!(result, Err(StatusCode::CONFLICT)) {
         connection.token = None;
+        broker.clear_expired_session().await;
     }
     result
 }
@@ -372,42 +447,55 @@ struct Profile {
     user_id: String,
 }
 
-async fn cli_status() -> Result<Json<Status>, StatusCode> {
-    let (status, account_id) = match kite_cli::get::<Profile>("/user/profile", &[]).await {
+async fn kite_status(broker: Broker) -> Result<Json<Status>, StatusCode> {
+    let (status, account_id) = match kite_profile(broker).await {
         Ok(profile) => ("connected", Some(profile.user_id)),
-        Err(kite_cli::Error::Missing) => ("unconfigured", None),
-        Err(kite_cli::Error::Session) => ("disconnected", None),
-        Err(error) => return Err(cli_status_code(error)),
+        Err(kite::Error::Missing) => ("unconfigured", None),
+        Err(kite::Error::Session) => ("disconnected", None),
+        Err(error) => return Err(kite_status_code(error)),
     };
     Ok(Json(Status {
-        broker: kite_cli::LABEL,
+        broker: kite::LABEL,
         status,
         account_id,
     }))
 }
 
-fn cli_status_code(error: kite_cli::Error) -> StatusCode {
+async fn kite_profile(broker: Broker) -> Result<Profile, kite::Error> {
+    let (client, _) = kite::session(broker.as_deref().map(Arc::as_ref)).await?;
+    kite::read(&client, "/user/profile").await
+}
+
+fn kite_status_code(error: kite::Error) -> StatusCode {
     match error {
-        kite_cli::Error::Missing => StatusCode::SERVICE_UNAVAILABLE,
-        kite_cli::Error::Session => StatusCode::CONFLICT,
-        kite_cli::Error::Unavailable => StatusCode::BAD_GATEWAY,
+        kite::Error::Missing => StatusCode::SERVICE_UNAVAILABLE,
+        kite::Error::Session => StatusCode::CONFLICT,
+        kite::Error::Unavailable => StatusCode::BAD_GATEWAY,
     }
 }
 
-async fn cli_holdings(State(pool): State<PgPool>) -> Result<Json<Holdings>, StatusCode> {
-    let account: Profile = match kite_cli::get("/user/profile", &[]).await {
-        Ok(account) => account,
-        Err(error @ kite_cli::Error::Unavailable) => return Err(cli_status_code(error)),
-        Err(error) => return saved_holdings(&pool, None, cli_status_code(error)).await,
+async fn kite_holdings(
+    State(pool): State<PgPool>,
+    broker: Broker,
+) -> Result<Json<Holdings>, StatusCode> {
+    let (client, _) = match kite::session(broker.as_deref().map(Arc::as_ref)).await {
+        Ok(session) => session,
+        Err(error @ kite::Error::Unavailable) => return Err(kite_status_code(error)),
+        Err(error) => return saved_holdings(&pool, None, kite_status_code(error)).await,
     };
-    match kite_cli::get("/portfolio/holdings", &[]).await {
+    let account: Profile = match kite::read(&client, "/user/profile").await {
+        Ok(account) => account,
+        Err(error @ kite::Error::Unavailable) => return Err(kite_status_code(error)),
+        Err(error) => return saved_holdings(&pool, None, kite_status_code(error)).await,
+    };
+    match kite::read(&client, "/portfolio/holdings").await {
         Ok(rows) => {
-            let funds = kite_cli::get("/mf/holdings", &[])
+            let funds = kite::read(&client, "/mf/holdings")
                 .await
-                .map_err(cli_status_code);
-            finish_holdings(&pool, KITE_CLI, &account.user_id, rows, funds).await
+                .map_err(kite_status_code);
+            finish_holdings(&pool, KITE, &account.user_id, rows, funds).await
         }
-        Err(error) => saved_holdings(&pool, Some(&account.user_id), cli_status_code(error)).await,
+        Err(error) => saved_holdings(&pool, Some(&account.user_id), kite_status_code(error)).await,
     }
 }
 
@@ -434,18 +522,24 @@ struct Trade {
     average_price: f64,
 }
 
-async fn cli_orders() -> Result<Json<Vec<Order>>, StatusCode> {
-    kite_cli::get("/orders", &[])
+async fn kite_orders(broker: Broker) -> Result<Json<Vec<Order>>, StatusCode> {
+    let (client, _) = kite::session(broker.as_deref().map(Arc::as_ref))
+        .await
+        .map_err(kite_status_code)?;
+    kite::read(&client, "/orders")
         .await
         .map(Json)
-        .map_err(cli_status_code)
+        .map_err(kite_status_code)
 }
 
-async fn cli_trades() -> Result<Json<Vec<Trade>>, StatusCode> {
-    kite_cli::get("/trades", &[])
+async fn kite_trades(broker: Broker) -> Result<Json<Vec<Trade>>, StatusCode> {
+    let (client, _) = kite::session(broker.as_deref().map(Arc::as_ref))
+        .await
+        .map_err(kite_status_code)?;
+    kite::read(&client, "/trades")
         .await
         .map(Json)
-        .map_err(cli_status_code)
+        .map_err(kite_status_code)
 }
 
 async fn disconnect(broker: Broker) -> Result<StatusCode, StatusCode> {
@@ -467,6 +561,9 @@ async fn disconnect(broker: Broker) -> Result<StatusCode, StatusCode> {
         }
         connection.token = None;
     }
+    session_store::clear(&broker.session_file)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -511,7 +608,7 @@ mod tests {
             .await
             .unwrap()
             .0;
-        assert_eq!(merged.broker, KITE_CLI.1);
+        assert_eq!(merged.broker, KITE.1);
         assert_eq!(merged.saved_dates.len(), 1);
         let date = merged.saved_dates[0];
         assert_eq!(date.to_string(), "2026-12-01");
@@ -545,15 +642,14 @@ mod tests {
             .unwrap()
             .0;
         assert_eq!(first.broker, ZERODHA.1);
-        let cli = save_holdings(&pool, KITE_CLI, "today", vec![])
-            .await
-            .unwrap()
-            .0;
-        assert_eq!(cli.broker, KITE_CLI.1);
+        let cli = save_holdings(&pool, KITE, "today", vec![]).await.unwrap().0;
+        assert_eq!(cli.broker, KITE.1);
         assert!(cli.saved_dates.is_empty());
     }
 
     async fn broker_flow(pool: Option<PgPool>) {
+        let profile_mode = Arc::new(AtomicU8::new(0));
+        let doctor_mode = profile_mode.clone();
         let holdings_mode = Arc::new(AtomicU8::new(0));
         let mock_mode = holdings_mode.clone();
         let fund_mode = holdings_mode.clone();
@@ -577,7 +673,14 @@ mod tests {
                     },
                 ),
             )
-            .route("/user/profile", get(|| async { Json(json!({"data": {}})) }))
+            .route("/user/profile", get(move |headers: HeaderMap| async move {
+                    assert_eq!(headers["authorization"], "token key:session-token");
+                    match doctor_mode.load(Ordering::SeqCst) {
+                        1 => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                        2 => (StatusCode::FORBIDDEN, Json(json!({"status":"error", "error_type":"TokenException"}))).into_response(),
+                        _ => Json(json!({"status":"success", "data": {"user_id":"account"}})).into_response(),
+                    }
+                }))
             .route(
                 "/mf/holdings",
                 get(move || async move {
@@ -619,6 +722,10 @@ mod tests {
             secret: "secret".into(),
             client: Client::new(),
             api,
+            session_file: std::env::temp_dir().join(format!(
+                "trend-buddy-zerodha-test-{}.json",
+                random_secret().unwrap()
+            )),
             connection: Mutex::default(),
         });
 
@@ -652,6 +759,50 @@ mod tests {
                 .status,
             "connected"
         );
+
+        let sdk_status = kite_status(Some(Extension(broker.clone())))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(sdk_status.account_id.as_deref(), Some("account"));
+        let restarted = Arc::new(Zerodha {
+            key: broker.key.clone(),
+            secret: broker.secret.clone(),
+            client: broker.client.clone(),
+            api: broker.api.clone(),
+            session_file: broker.session_file.clone(),
+            connection: Mutex::default(),
+        });
+        profile_mode.store(1, Ordering::SeqCst);
+        restarted.restore_session().await;
+        assert!(matches!(
+            restarted.kite_session().await,
+            Err(kite::Error::Session)
+        ));
+        assert!(broker.session_file.is_file());
+        profile_mode.store(0, Ordering::SeqCst);
+        restarted.restore_session().await;
+        assert_eq!(
+            kite_status(Some(Extension(restarted.clone())))
+                .await
+                .unwrap()
+                .0
+                .status,
+            "connected"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&broker.session_file)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        let (_, mut session_ended) = broker.kite_session().await.unwrap();
 
         let mut connection = broker.connection.lock().await;
         let rows = read(&broker, &mut connection, "portfolio/holdings")
@@ -718,6 +869,31 @@ mod tests {
                 .status,
             "disconnected"
         );
+        assert!(session_ended.changed().await.is_err());
+        assert_eq!(
+            kite_status(Some(Extension(broker.clone())))
+                .await
+                .unwrap()
+                .0
+                .status,
+            "disconnected"
+        );
+        assert!(!broker.session_file.exists());
+
+        // Seed the previously saved session to simulate a restart after expiry.
+        let mut restarted_connection = restarted.connection.lock().await;
+        let token = restarted_connection.token.take().unwrap();
+        session_store::save(&broker.session_file, &broker.key, &token)
+            .await
+            .unwrap();
+        drop(restarted_connection);
+        profile_mode.store(2, Ordering::SeqCst);
+        restarted.restore_session().await;
+        assert!(matches!(
+            restarted.kite_session().await,
+            Err(kite::Error::Session)
+        ));
+        assert!(!broker.session_file.exists());
         if let Some(pool) = pool {
             let saved = holdings(State(pool), Some(Extension(broker)))
                 .await
@@ -727,79 +903,5 @@ mod tests {
             assert_eq!(saved.holdings[0].symbol, "INFY");
         }
         server.abort();
-    }
-}
-
-impl Zerodha {
-    pub(crate) async fn history_token(&self, symbol: &str) -> anyhow::Result<u32> {
-        use anyhow::{Context, ensure};
-        let auth = self.history_authorization().await?;
-        let response = self
-            .request(reqwest::Method::GET, "instruments/NSE")
-            .header("Authorization", auth)
-            .send()
-            .await
-            .context("Kite instrument list unavailable")?;
-        ensure!(
-            response.status().is_success(),
-            "Kite instrument list returned HTTP {}",
-            response.status()
-        );
-        let list = response
-            .text()
-            .await
-            .context("Kite instrument list could not be read")?;
-        // The token and trading symbol precede the quoted company name. The EQ
-        // marker and exchange are fixed fields after it.
-        list.lines()
-            .find_map(|line| {
-                let mut fields = line.splitn(4, ',');
-                let token = fields.next()?;
-                fields.next()?;
-                let trading_symbol = fields.next()?.trim_matches('"');
-                let trailing = fields.next()?.trim_end();
-                (trading_symbol == symbol && trailing.ends_with(",EQ,NSE,NSE"))
-                    .then(|| token.parse().ok())
-                    .flatten()
-            })
-            .with_context(|| format!("{symbol}: no matching NSE equity in Kite"))
-    }
-
-    async fn history_authorization(&self) -> anyhow::Result<String> {
-        use anyhow::Context;
-        let connection = self.connection.lock().await;
-        let token = connection
-            .token
-            .as_ref()
-            .context("Connect Zerodha in Settings")?;
-        Ok(format!("token {}:{}", self.key, token.access_token))
-    }
-
-    pub(crate) async fn history(
-        &self,
-        instrument: u32,
-        interval: &str,
-        from: chrono::NaiveDate,
-        to: chrono::NaiveDate,
-    ) -> anyhow::Result<Vec<Vec<serde_json::Value>>> {
-        use anyhow::anyhow;
-        #[derive(Deserialize)]
-        struct Candles {
-            candles: Vec<Vec<serde_json::Value>>,
-        }
-        let result: Candles = kite_data(
-            self.request(
-                reqwest::Method::GET,
-                &format!("instruments/historical/{instrument}/{interval}"),
-            )
-            .header("Authorization", self.history_authorization().await?)
-            .query(&[
-                ("from", format!("{from} 00:00:00")),
-                ("to", format!("{to} 23:59:59")),
-            ]),
-        )
-        .await
-        .map_err(|status| anyhow!("Kite historical data is unavailable ({status})"))?;
-        Ok(result.candles)
     }
 }

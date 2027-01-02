@@ -11,7 +11,7 @@
 
   let { onSignedOut, providers }: { onSignedOut: () => void; providers?: ProviderSettings | null } = $props()
   const sourceLabels: Record<ProviderSettings['historical'], string> = {
-    assigned: 'Assigned imports', zerodha: 'Zerodha', zerodhaKiteCli: 'Zerodha Kite CLI', upstox: 'Upstox', yfinance: 'yfinance',
+    assigned: 'Assigned imports', zerodha: 'Zerodha', upstox: 'Upstox', yfinance: 'yfinance',
   }
   const query = new URLSearchParams(location.search)
   const strategy = query.get('strategy')

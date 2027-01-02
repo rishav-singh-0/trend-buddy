@@ -1,7 +1,7 @@
 # Mock market data
 
 From the repository root, run `bash tools/mock-market-data/run.sh` and open the
-printed loopback URL. In Settings, select **Zerodha Kite CLI** for **Live data**,
+printed loopback URL. In Settings, select **Zerodha** for **Live data**,
 then configure a paper deployment. For a quick run, try the SMA crossover with
 INFY, a fast average of 1 and a slow average of 2. Start the run early in the
 session to see the scripted crossover in the opening minutes.
@@ -19,8 +19,8 @@ live providers. Ctrl+C stops the stack and removes its data.
 
 The standalone [ticker](./ticker.py) runs in its own container and sends
 full-mode binary NSE equity ticks, including exchange time and market depth. In
-the mock stack, `KITE_TICKER_URL` points the official Kite CLI at that ticker with
-dummy credentials. The local [schedule](./schedule.py) and [CLI fixture](./kite)
+the mock stack, `KITE_TICKER_URL` points the Rust SDK at that ticker with
+dummy credentials. The local [schedule](./schedule.py) and [Kite REST fixture](./kite_api.py)
 provide session hours, instrument tokens, and candle history; they never contact
 a broker. These files are not part of the production image.
 

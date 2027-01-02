@@ -20,14 +20,14 @@
   const price = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' })
 
   async function read<T>(resource: 'orders' | 'trades'): Promise<T> {
-    const response = await fetch(`/api/broker/zerodha-kite-cli/${resource}`, {
+    const response = await fetch(`/api/broker/zerodha/${resource}`, {
       cache: 'no-store', signal: lifecycle.signal,
     })
     if (response.status === 401) onSignedOut()
     if (response.status === 409 || response.status === 503) {
-      throw new Error('Run kite auth login on the backend host, then refresh.')
+      throw new Error('Connect Zerodha in Settings, then refresh.')
     }
-    if (!response.ok) throw new Error('Could not load Kite CLI orders and trades.')
+    if (!response.ok) throw new Error('Could not load Zerodha orders and trades.')
     return response.json()
   }
 
@@ -38,7 +38,7 @@
     try {
       [orders, trades] = await Promise.all([read<Order[]>('orders'), read<Trade[]>('trades')])
     } catch (cause) {
-      if (!lifecycle.signal.aborted) error = cause instanceof Error ? cause.message : 'Could not load Kite CLI activity.'
+      if (!lifecycle.signal.aborted) error = cause instanceof Error ? cause.message : 'Could not load Zerodha activity.'
     } finally {
       loading = false
     }
@@ -51,16 +51,16 @@
 </script>
 
 <section class="card">
-  <header class="card-head"><h2>Zerodha Kite CLI orders and trades</h2>
+  <header class="card-head"><h2>Zerodha orders and trades</h2>
     <button class="action" type="button" onclick={load} disabled={loading}>Refresh</button>
   </header>
   {#if error}<p role="alert">{error}</p>
-  {:else if loading}<p role="status">Loading Kite CLI activity…</p>
+  {:else if loading}<p role="status">Loading Zerodha activity…</p>
   {:else}
     <h3>Today's orders</h3>
     {#if orders.length}
       <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard scrolling for the table.) -->
-      <div class="table-frame" role="region" aria-label="Kite CLI orders" tabindex="0">
+      <div class="table-frame" role="region" aria-label="Zerodha orders" tabindex="0">
         <table>
           <thead><tr><th>Order ID</th><th>Instrument</th><th>Side</th><th>Filled / ordered</th><th>Average price</th><th>Status</th></tr></thead>
           <tbody>
@@ -74,7 +74,7 @@
     <h3>Today's trades</h3>
     {#if trades.length}
       <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard scrolling for the table.) -->
-      <div class="table-frame" role="region" aria-label="Kite CLI trades" tabindex="0">
+      <div class="table-frame" role="region" aria-label="Zerodha trades" tabindex="0">
         <table>
           <thead><tr><th>Trade ID</th><th>Order ID</th><th>Instrument</th><th>Side</th><th>Quantity</th><th>Price</th></tr></thead>
           <tbody>

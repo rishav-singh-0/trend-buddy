@@ -16,7 +16,7 @@ mod auth;
 mod backtests;
 mod broker;
 mod instrument_reference;
-mod kite_cli;
+mod kite;
 mod paper_matcher;
 mod paper_runs;
 mod providers;
@@ -108,9 +108,12 @@ async fn main() -> Result<()> {
         .run(&pool)
         .await
         .context("Could not migrate the market data database")?;
+    if let Some(broker) = &broker {
+        broker.restore_session().await;
+    }
     instrument_reference::start(pool.clone());
     paper_runs::configure_recording()?;
-    paper_runs::start_worker(pool.clone()).await?;
+    paper_runs::start_worker(pool.clone(), broker.clone()).await?;
     backtests::start_worker(pool.clone()).await?;
 
     let listener = TcpListener::bind((bind_host.as_str(), port))

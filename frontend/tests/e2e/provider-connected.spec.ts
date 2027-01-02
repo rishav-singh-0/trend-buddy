@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test'
 
 test('provider connection: a real quote feed is eligible for paper deployment', async ({ page }) => {
   const symbol = process.env.E2E_CONNECTED_SYMBOL ?? 'INFY'
-  const provider = process.env.E2E_CONNECTED_PROVIDER ?? 'Zerodha Kite CLI'
+  const provider = process.env.E2E_CONNECTED_PROVIDER ?? 'Zerodha'
   await page.goto('/strategies')
   await page.getByRole('button', { name: 'SMA crossover', exact: true }).click()
   const strategy = page.getByRole('dialog', { name: 'SMA crossover' })

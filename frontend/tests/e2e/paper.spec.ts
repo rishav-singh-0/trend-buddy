@@ -55,7 +55,7 @@ async function reopenRunning(page: Page) {
 async function deployBeforeOpen(page: Page, symbol: string) {
   await page.goto('/strategies')
   await page.getByRole('button', { name: 'Settings', exact: true }).click()
-  await page.getByLabel('Live data provider').selectOption({ label: 'Zerodha Kite CLI' })
+  await page.getByLabel('Live data provider').selectOption({ label: 'Zerodha' })
   await page.getByRole('button', { name: 'Save providers' }).click()
   await expect(page.getByText('Provider settings saved.')).toBeVisible()
   await page.getByRole('button', { name: 'Settings', exact: true }).click()

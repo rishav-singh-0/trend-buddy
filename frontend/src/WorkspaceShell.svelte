@@ -291,8 +291,7 @@
                       <select bind:value={providers.live} disabled={providerBusy}>
                         <option value="none">None</option>
                         <option value="upstox">Upstox</option>
-                        <option value="zerodhaKiteCli">Zerodha Kite CLI</option>
-                        <option value="zerodha" disabled>Zerodha · not available for paper</option>
+                        <option value="zerodha">Zerodha</option>
                       </select>
                     </label>
                     {#if providers.live === 'upstox'}<p>Upstox uses the access token configured on the server.</p>{/if}
@@ -300,7 +299,6 @@
                       <select bind:value={providers.historical} disabled={providerBusy}>
                         <option value="assigned">Assigned imports</option>
                         <option value="zerodha">Zerodha</option>
-                        <option value="zerodhaKiteCli">Zerodha Kite CLI</option>
                         <option value="upstox">Upstox</option>
                         <option value="yfinance">yfinance</option>
                       </select>
@@ -309,12 +307,8 @@
                       <select bind:value={providers.broker} disabled={providerBusy}>
                         <option value="none">None</option>
                         <option value="zerodha">Zerodha</option>
-                        <option value="zerodhaKiteCli">Zerodha Kite CLI</option>
                       </select>
                     </label>
-                    {#if [providers.live, providers.historical, providers.broker].includes('zerodhaKiteCli')}
-                      <p>Sign in where Trend Buddy runs: <code>docker compose exec app kite auth login</code> for Docker, or <code>kite auth login</code> for a native backend.</p>
-                    {/if}
                     <label class="choice-row"><input type="checkbox" bind:checked={providers.yfinanceFallback} disabled={providerBusy}> Allow yfinance fallback for unavailable candle data</label>
                     <button class="action" type="submit" disabled={providerBusy}>Save providers</button>
                   {:else if providerNotice}

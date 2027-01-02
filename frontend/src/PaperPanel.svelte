@@ -182,7 +182,7 @@
   const replay = query.get('feed') === 'replay' || !libraryDraft
   const reviewQuery = replay ? '?replay=true' : ''
   const draftSymbols = (query.get('symbols') ?? '').split(',').filter(Boolean)
-  let destination = $state<'paper' | 'zerodha' | 'zerodhaKiteCli'>('paper')
+  let destination = $state<'paper' | 'zerodha'>('paper')
   let review = $state<PaperReview>()
   let reviewError = $state('')
   let orderType = $state<OrderType>('market')
@@ -196,18 +196,14 @@
 
   async function loadBrokerStatus() {
     const current = ++brokerRequest
-    const kiteCli = destination === 'zerodhaKiteCli'
-    const broker = kiteCli ? 'zerodha-kite-cli' : 'zerodha'
-    const label = kiteCli ? 'Zerodha Kite CLI' : 'Zerodha'
     brokerStatus = 'Checking broker connection…'
     try {
-      const response = await fetch(`/api/broker/${broker}`, { cache: 'no-store', signal: lifecycle.signal })
+      const response = await fetch('/api/broker/zerodha', { cache: 'no-store', signal: lifecycle.signal })
       if (response.status === 401) onSignedOut()
       if (!response.ok) throw new Error()
       const { status, accountId } = await response.json()
-      if (current === brokerRequest) brokerStatus = status === 'connected' ? `Connected to ${label} account ${accountId}.`
-        : kiteCli ? 'Run kite auth login on the backend host.'
-          : status === 'unconfigured' ? 'Zerodha is not configured.' : 'Connect Zerodha in Settings.'
+      if (current === brokerRequest) brokerStatus = status === 'connected' ? `Connected to Zerodha account ${accountId}.`
+        : status === 'unconfigured' ? 'Zerodha is not configured.' : 'Connect Zerodha in Settings.'
     } catch {
       if (!lifecycle.signal.aborted && current === brokerRequest) brokerStatus = 'Broker connection could not be checked.'
     }
@@ -679,7 +675,7 @@
 
 {#snippet pageContent()}
 {#if accountPage && live}
-  {#if view === 'orders' && executionBroker === 'zerodhaKiteCli'}
+  {#if view === 'orders' && executionBroker === 'zerodha'}
     <KiteActivity {onSignedOut} />
   {:else}
     <p class="card empty-orders">{view === 'orders' ? 'No live orders are available.' : 'Live deployments are not available.'}</p>
@@ -697,8 +693,7 @@
         <label class="destination-field">Execution destination
           <select bind:value={destination} onchange={() => { if (destination !== 'paper') void loadBrokerStatus() }}>
             <option value="paper">Paper account</option>
-            {#if executionBroker === 'zerodha'}<option value="zerodha">Zerodha · Real money</option>{/if}
-            {#if executionBroker === 'zerodhaKiteCli'}<option value="zerodhaKiteCli">Zerodha Kite CLI · Read only</option>{/if}
+            {#if executionBroker === 'zerodha'}<option value="zerodha">Zerodha</option>{/if}
           </select>
         </label>
       </section>

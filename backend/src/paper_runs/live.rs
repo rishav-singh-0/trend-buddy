@@ -1,40 +1,40 @@
 use super::*;
 use crate::{
-    kite_cli,
+    kite,
     providers::{self, Live},
 };
 use chrono::{NaiveDate, TimeDelta};
 
 const UPSTOX_REVISION: &str = "Upstox NSE · incoming quotes";
-const KITE_REVISION: &str = "Zerodha Kite CLI NSE · incoming quotes";
+const KITE_REVISION: &str = "Zerodha Kite Connect NSE · incoming quotes";
 
 #[derive(Clone, Copy)]
 enum Feed {
     Upstox,
-    KiteCli,
+    Kite,
 }
 
 impl Feed {
     fn revision(self) -> &'static str {
         match self {
             Self::Upstox => UPSTOX_REVISION,
-            Self::KiteCli => KITE_REVISION,
+            Self::Kite => KITE_REVISION,
         }
     }
 
     fn owns(self, key: &str) -> bool {
         match self {
             Self::Upstox => key.starts_with("NSE_EQ|"),
-            Self::KiteCli => kite_key(key).is_some(),
+            Self::Kite => kite_key(key).is_some(),
         }
     }
 
-    async fn instrument(self, symbol: &str) -> anyhow::Result<String> {
+    async fn instrument(self, broker: Option<&Zerodha>, symbol: &str) -> anyhow::Result<String> {
         match self {
             Self::Upstox => providers::upstox_key(symbol).await,
-            Self::KiteCli => Ok(format!(
+            Self::Kite => Ok(format!(
                 "NSE:{symbol}:{}",
-                kite_cli::instrument(symbol).await?
+                kite::instrument(broker, symbol).await?
             )),
         }
     }
@@ -56,7 +56,11 @@ pub(super) struct Review {
     pub revision: &'static str,
 }
 
-pub(super) async fn review(pool: &PgPool, selection: Selection) -> Result<Review, ApiError> {
+pub(super) async fn review(
+    pool: &PgPool,
+    broker: Option<Arc<Zerodha>>,
+    selection: Selection,
+) -> Result<Review, ApiError> {
     let mut conn = pool.acquire().await?;
     let settings = providers::settings(&mut conn)
         .await
@@ -64,7 +68,7 @@ pub(super) async fn review(pool: &PgPool, selection: Selection) -> Result<Review
     drop(conn);
     let feed = match settings.live {
         Live::Upstox if crate::auth::setting("UPSTOX_ACCESS_TOKEN")?.is_some() => Feed::Upstox,
-        Live::ZerodhaKiteCli => Feed::KiteCli,
+        Live::Zerodha => Feed::Kite,
         _ => {
             return Err(ApiError::conflict(
                 "No eligible live paper data connection. Select a connected provider in Settings.",
@@ -90,8 +94,9 @@ pub(super) async fn review(pool: &PgPool, selection: Selection) -> Result<Review
     let mut keys = BTreeMap::new();
     for symbols in symbols.chunks(8) {
         for symbol in symbols.iter().cloned() {
+            let broker = broker.clone();
             jobs.spawn(async move {
-                let key = feed.instrument(&symbol).await?;
+                let key = feed.instrument(broker.as_deref(), &symbol).await?;
                 anyhow::Ok((format!("{symbol}.NSE"), key))
             });
         }
@@ -110,25 +115,27 @@ pub(super) async fn review(pool: &PgPool, selection: Selection) -> Result<Review
     let open = is_open(&windows, now);
     let quotes = match feed {
         Feed::Upstox => upstox_quotes(keys.values().map(String::as_str)).await,
-        Feed::KiteCli if open => {
+        Feed::Kite if open => {
             async {
                 static REVIEW_STREAM: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
                 let _review = REVIEW_STREAM.lock().await;
-                let mut stream =
-                    kite_cli::QuoteStream::new(kite_tokens(keys.values().map(String::as_str)));
+                let mut stream = kite::QuoteStream::new(
+                    broker.clone(),
+                    kite_tokens(keys.values().map(String::as_str)),
+                );
                 stream.wait_for_quotes(Duration::from_secs(8)).await?;
                 Ok(kite_quotes(&stream, keys.values().map(String::as_str)))
             }
             .await
         }
-        Feed::KiteCli => Ok(BTreeMap::new()),
+        Feed::Kite => Ok(BTreeMap::new()),
     }
     .map_err(|error| ApiError::conflict(format!("{revision}: {error}")))?;
     for (symbol, key) in &keys {
         let received = Utc::now();
         let available = quotes.get(key).is_some_and(|quote| match feed {
             Feed::Upstox => true,
-            Feed::KiteCli => {
+            Feed::Kite => {
                 quote.timestamp <= received
                     && received - quote.timestamp <= TimeDelta::seconds(5)
                     && is_open(&windows, quote.timestamp)
@@ -176,7 +183,7 @@ fn is_open(windows: &[Window], now: DateTime<Utc>) -> bool {
 }
 
 fn feed_windows(feed: Feed, mut windows: Vec<Window>) -> Vec<Window> {
-    if matches!(feed, Feed::KiteCli) {
+    if matches!(feed, Feed::Kite) {
         // Kite quotes do not distinguish auction phases. Only use the intersection
         // of the exchange calendar and regular NSE continuous-trading hours.
         for (start, end) in &mut windows {
@@ -184,7 +191,7 @@ fn feed_windows(feed: Feed, mut windows: Vec<Window>) -> Vec<Window> {
             let regular = |h, m| {
                 date.and_hms_opt(h, m, 0)
                     .unwrap()
-                    .and_local_timezone(kite_cli::ist())
+                    .and_local_timezone(kite::ist())
                     .unwrap()
                     .to_utc()
             };
@@ -286,20 +293,31 @@ fn kite_tokens<'a>(keys: impl Iterator<Item = &'a str>) -> BTreeSet<u32> {
 }
 
 fn kite_quotes<'a>(
-    stream: &kite_cli::QuoteStream<Depth>,
+    stream: &kite::QuoteStream,
     keys: impl Iterator<Item = &'a str>,
 ) -> BTreeMap<String, QuoteSnapshot> {
+    let levels = |rows: &[kiteconnect::ticker::DepthEntry]| {
+        rows.iter()
+            .map(|row| Level {
+                price: row.price,
+                quantity: i64::from(row.quantity),
+            })
+            .collect()
+    };
     let latest = stream.quotes();
     keys.filter_map(|key| {
         let (_, token) = kite_key(key)?;
         let quote = latest.get(&token)?;
-        let timestamp = DateTime::from_timestamp(quote.exchange_time?, 0)?;
+        let timestamp = DateTime::from_timestamp(i64::from(quote.exchange_time?), 0)?;
         Some((
             key.into(),
             QuoteSnapshot {
                 instrument_token: key.into(),
                 timestamp,
-                depth: quote.depth.clone(),
+                depth: quote.depth.as_ref().map(|depth| Depth {
+                    buy: levels(&depth.buy),
+                    sell: levels(&depth.sell),
+                }),
                 cas_eligible: false,
             },
         ))
@@ -326,7 +344,13 @@ struct KiteBars {
 }
 
 impl KiteBars {
-    fn update(&mut self, now: DateTime<Utc>, keys: &BTreeSet<String>, windows: &[Window]) {
+    fn update(
+        &mut self,
+        broker: &Option<Arc<Zerodha>>,
+        now: DateTime<Utc>,
+        keys: &BTreeSet<String>,
+        windows: &[Window],
+    ) {
         let minute = now.timestamp().div_euclid(60) * 60;
         if self.minute != Some(minute) {
             self.minute = Some(minute);
@@ -355,11 +379,17 @@ impl KiteBars {
                 continue;
             };
             let key = key.clone();
+            let broker = broker.clone();
             self.pending.spawn(async move {
-                let from = start.with_timezone(&kite_cli::ist()).naive_local();
-                let rows = kite_cli::history(token, from, from + TimeDelta::seconds(59))
-                    .await
-                    .ok()?;
+                let from = start.with_timezone(&kite::ist()).naive_local();
+                let rows = kite::history(
+                    broker.as_deref(),
+                    token,
+                    from,
+                    from + TimeDelta::seconds(59),
+                )
+                .await
+                .ok()?;
                 let close = rows
                     .iter()
                     .filter(|row| {
@@ -378,19 +408,27 @@ impl KiteBars {
     }
 }
 
-pub(super) async fn worker(pool: PgPool) {
+pub(super) async fn worker(pool: PgPool, broker: Option<Arc<Zerodha>>) {
     tokio::join!(
-        feed_worker(&pool, Feed::Upstox),
-        feed_worker(&pool, Feed::KiteCli)
+        feed_worker(&pool, Feed::Upstox, None),
+        feed_worker(&pool, Feed::Kite, broker)
     );
 }
 
-async fn feed_worker(pool: &PgPool, feed: Feed) {
+async fn feed_worker(pool: &PgPool, feed: Feed, broker: Option<Arc<Zerodha>>) {
     let mut schedule = None;
     let mut kite_bars = KiteBars::default();
     let mut kite_stream = None;
     loop {
-        if let Err(error) = tick(pool, feed, &mut schedule, &mut kite_bars, &mut kite_stream).await
+        if let Err(error) = tick(
+            pool,
+            feed,
+            &broker,
+            &mut schedule,
+            &mut kite_bars,
+            &mut kite_stream,
+        )
+        .await
         {
             eprintln!("Incoming paper worker ({}): {error:#}", feed.revision());
         }
@@ -401,9 +439,10 @@ async fn feed_worker(pool: &PgPool, feed: Feed) {
 async fn tick(
     pool: &PgPool,
     feed: Feed,
+    broker: &Option<Arc<Zerodha>>,
     schedule: &mut Option<(NaiveDate, Vec<Window>)>,
     kite_bars: &mut KiteBars,
-    kite_stream: &mut Option<kite_cli::QuoteStream<Depth>>,
+    kite_stream: &mut Option<kite::QuoteStream>,
 ) -> anyhow::Result<()> {
     let keys: BTreeSet<String> = sqlx::query_scalar::<_, String>(
         "SELECT state->>'live_key' FROM paper_runs WHERE state->>'live_key' IS NOT NULL
@@ -464,8 +503,8 @@ async fn tick(
                 candles = &upstox_candles;
                 upstox_quotes(inputs.into_iter()).await
             }
-            Feed::KiteCli => {
-                kite_bars.update(now, &keys, windows);
+            Feed::Kite => {
+                kite_bars.update(broker, now, &keys, windows);
                 candles = &kite_bars.ready;
                 let tokens = kite_tokens(keys.iter().map(String::as_str));
                 if kite_stream
@@ -473,7 +512,7 @@ async fn tick(
                     .is_none_or(|stream| !stream.matches(&tokens))
                 {
                     *kite_stream = None;
-                    *kite_stream = Some(kite_cli::QuoteStream::new(tokens));
+                    *kite_stream = Some(kite::QuoteStream::new(broker.clone(), tokens));
                 }
                 let stream = kite_stream.as_mut().expect("Kite stream started");
                 let _ = stream.wait_for_quotes(Duration::from_secs(2)).await;

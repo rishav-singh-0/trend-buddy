@@ -73,18 +73,15 @@
     pending = true
     unavailable = ''
     try {
-      const broker = choice === 'zerodhaKiteCli' ? 'zerodha-kite-cli' : 'zerodha'
       const [response, classifications] = await Promise.all([
-        fetch(`/api/broker/${broker}/holdings`, { cache: 'no-store', signal }),
+        fetch('/api/broker/zerodha/holdings', { cache: 'no-store', signal }),
         fetch('/api/broker/portfolio/classifications', { cache: 'no-store', signal })
           .then(async (response): Promise<Classifications> => response.ok ? await response.json() as Classifications : { instruments: {} })
           .catch((): Classifications => ({ instruments: {} })),
       ])
       if (response.status === 401) onSignedOut()
       if (response.status === 409 || response.status === 503) {
-        unavailable = broker === 'zerodha-kite-cli'
-          ? 'Sign in with kite auth login on the backend host to load Kite CLI holdings.'
-          : 'Connect Zerodha in Settings to load your current holdings.'
+        unavailable = 'Connect Zerodha in Settings to load holdings.'
         return
       }
       if (!response.ok) throw new Error()

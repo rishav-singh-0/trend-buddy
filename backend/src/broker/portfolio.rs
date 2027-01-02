@@ -7,7 +7,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, types::Json as DbJson};
 
-use super::{CoinHolding, Holding, Holdings, KITE_CLI, ZERODHA, merge_holdings};
+use super::{CoinHolding, Holding, Holdings, KITE, ZERODHA, merge_holdings};
 
 pub(super) async fn finish_holdings(
     pool: &PgPool,
@@ -95,8 +95,8 @@ pub(super) async fn saved_holdings(
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     .ok_or(missing)?;
-    let broker = if latest.broker == KITE_CLI.0 {
-        KITE_CLI.1
+    let broker = if latest.broker == KITE.0 {
+        KITE.1
     } else {
         ZERODHA.1
     };

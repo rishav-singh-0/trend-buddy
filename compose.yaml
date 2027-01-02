@@ -12,10 +12,10 @@ services:
       ZERODHA_API_KEY: ${ZERODHA_API_KEY:-}
       ZERODHA_API_SECRET: ${ZERODHA_API_SECRET:-}
       UPSTOX_ACCESS_TOKEN: ${UPSTOX_ACCESS_TOKEN:-}
+    volumes:
+      - zerodha_session:/var/lib/trend-buddy/zerodha
     ports:
       - "127.0.0.1:8080:8080"
-    volumes:
-      - kite_config:/var/lib/trend-buddy/kite
     depends_on:
       db:
         condition: service_healthy
@@ -35,5 +35,5 @@ services:
       retries: 15
 
 volumes:
-  kite_config:
+  zerodha_session:
   timescale_data:

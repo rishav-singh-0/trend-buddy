@@ -5,7 +5,7 @@ TimescaleDB. Setup publishes synthetic candle history through the real import
 API. Paper scenarios control the exchange clock and external provider responses,
 not Trend Buddy's API, signal engine, fills, or database.
 Kite ticks come from the [standalone mock ticker](../../../tools/mock-market-data/README.md)
-over WebSocket and are decoded by the official Kite CLI.
+over WebSocket and are decoded by Zerodha’s Kite Connect Rust SDK.
 
 From the repository root, with Docker Compose and Buildx installed:
 
@@ -55,5 +55,5 @@ confirm a paper run or submit an order. It is not part of the CI gate.
 
     E2E_CONNECTED_URL=http://127.0.0.1:8080 npm run test:e2e:connected
 
-The defaults are INFY and Zerodha Kite CLI. Override them with
+The defaults are INFY and Zerodha. Override them with
 `E2E_CONNECTED_SYMBOL` and `E2E_CONNECTED_PROVIDER`.

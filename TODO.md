@@ -4,7 +4,6 @@ The app already has snapshot import in Backtest setup, a compiled Strategies lib
 
 ## Small
 
-- [ ] Document Zerodha Kite Connect API key and secret setup, including the local callback `http://127.0.0.1:8080/api/broker/zerodha/callback`, production redirect, and reconnect steps. Distinguish Kite Connect from Kite CLI.
 - [ ] Publish the [browser acceptance workflow](.github/workflows/browser-acceptance.yml) to GitHub and require **Browser acceptance (required)** on `master`. Leave the pending suite non-blocking.
 
 ## Medium

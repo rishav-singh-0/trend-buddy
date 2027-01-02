@@ -9,8 +9,10 @@ use crate::snapshot_import::{ApiError, database_error};
 pub(crate) enum History {
     #[default]
     Assigned,
+    #[serde(alias = "zerodhaKiteCli")]
     Zerodha,
-    ZerodhaKiteCli,
+    #[serde(skip)]
+    LegacyZerodhaHistory,
     Upstox,
     Yfinance,
 }
@@ -21,8 +23,8 @@ pub(crate) enum Live {
     #[default]
     None,
     Upstox,
+    #[serde(alias = "zerodhaKiteCli")]
     Zerodha,
-    ZerodhaKiteCli,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
@@ -30,8 +32,8 @@ pub(crate) enum Live {
 enum Broker {
     None,
     #[default]
+    #[serde(alias = "zerodhaKiteCli")]
     Zerodha,
-    ZerodhaKiteCli,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -94,7 +96,12 @@ pub(crate) async fn upstox<T: serde::de::DeserializeOwned>(
     use anyhow::Context;
     let token = crate::auth::setting("UPSTOX_ACCESS_TOKEN")?
         .context("Upstox access token is not configured")?;
-    upstox_request(&format!("https://api.upstox.com/{path}"), query, Some(&token)).await
+    upstox_request(
+        &format!("https://api.upstox.com/{path}"),
+        query,
+        Some(&token),
+    )
+    .await
 }
 
 async fn upstox_request<T: serde::de::DeserializeOwned>(
@@ -275,5 +282,28 @@ mod tests {
         );
         assert!(!review["error"].as_str().unwrap().contains("ABB"));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    #[test]
+    fn old_zerodha_settings_read_and_write_as_one_provider() {
+        let legacy = serde_json::json!({
+            "live": "zerodhaKiteCli",
+            "historical": "zerodhaKiteCli",
+            "broker": "zerodhaKiteCli",
+            "yfinanceFallback": false
+        });
+        let settings: super::Settings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            serde_json::to_value(settings).unwrap(),
+            serde_json::json!({
+                "live": "zerodha",
+                "historical": "zerodha",
+                "broker": "zerodha",
+                "yfinanceFallback": false
+            })
+        );
     }
 }

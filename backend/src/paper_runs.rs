@@ -1,3 +1,5 @@
+use crate::broker::Zerodha;
+use std::sync::Arc;
 mod live;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1500,12 +1502,13 @@ struct Mode {
 async fn review(
     State(pool): State<PgPool>,
     Query(mode): Query<Mode>,
+    broker: Option<axum::Extension<Arc<Zerodha>>>,
     Json(selection): Json<Selection>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let label =
         strategies::definition(&selection.strategy, selection.version).map(|item| item.label);
     if !mode.replay {
-        let review = live::review(&pool, selection).await?;
+        let review = live::review(&pool, broker.map(|extension| extension.0), selection).await?;
         return Ok(Json(serde_json::json!({
             "strategy": review.strategy.name(), "label": label, "fixture": false,
             "parameters": review.parameters, "feedRevision": review.revision, "feedHash": review.hash,
@@ -1538,10 +1541,12 @@ async fn review(
 async fn confirm(
     State(pool): State<PgPool>,
     Query(mode): Query<Mode>,
+    broker: Option<axum::Extension<Arc<Zerodha>>>,
     Json(input): Json<Confirm>,
 ) -> Result<(StatusCode, Json<RunResponse>), ApiError> {
     if !mode.replay {
-        let review = live::review(&pool, input.selection).await?;
+        let review =
+            live::review(&pool, broker.map(|extension| extension.0), input.selection).await?;
         if review.strategy.build() != Some(input.build.as_str()) || review.hash != input.feed_hash {
             return Err(ApiError::conflict(
                 "The strategy build or live source changed. Reload deployment review.",
@@ -1986,7 +1991,7 @@ fn apply_change(
     Ok(())
 }
 
-pub(crate) async fn start_worker(pool: PgPool) -> anyhow::Result<()> {
+pub(crate) async fn start_worker(pool: PgPool, broker: Option<Arc<Zerodha>>) -> anyhow::Result<()> {
     let (mut tx, mut state) = load(&pool).await?;
     for run in &mut state.runs {
         let mut changed = false;
@@ -2021,7 +2026,7 @@ pub(crate) async fn start_worker(pool: PgPool) -> anyhow::Result<()> {
         save_playback(&mut tx, &state.playback).await?;
     }
     tx.commit().await?;
-    tokio::spawn(live::worker(pool.clone()));
+    tokio::spawn(live::worker(pool.clone(), broker));
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(PAUSE_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

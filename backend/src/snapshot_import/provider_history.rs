@@ -48,8 +48,7 @@ pub(crate) async fn pin_history(
                 if let Some(mut coverage) = body.missing_history.take() {
                     coverage.provider = Some(match provider {
                         History::Assigned => "Assigned imports",
-                        History::Zerodha => "Zerodha",
-                        History::ZerodhaKiteCli => "Zerodha Kite CLI",
+                        History::Zerodha | History::LegacyZerodhaHistory => "Zerodha",
                         History::Upstox => "Upstox",
                         History::Yfinance => "yfinance",
                     });
@@ -86,7 +85,7 @@ pub(crate) async fn pin_warmup(
         metadata.adjustment_policy.as_str(),
     ) {
         ("zerodha-kite", "provider-native") => Some(History::Zerodha),
-        (crate::kite_cli::ID, "provider-native") => Some(History::ZerodhaKiteCli),
+        (crate::kite::ID, "provider-native") => Some(History::LegacyZerodhaHistory),
         ("upstox", "provider-native") => Some(History::Upstox),
         ("yfinance", "yahoo-ohlc-auto-adjust-disabled") => Some(History::Yfinance),
         _ => None,
@@ -145,7 +144,7 @@ async fn pin_download(
 ) -> Result<String, ApiError> {
     let (source, adjustment) = match provider {
         History::Zerodha => ("zerodha-kite", "provider-native"),
-        History::ZerodhaKiteCli => (crate::kite_cli::ID, "provider-native"),
+        History::LegacyZerodhaHistory => (crate::kite::ID, "provider-native"),
         History::Upstox => ("upstox", "provider-native"),
         History::Yfinance => ("yfinance", "yahoo-ohlc-auto-adjust-disabled"),
         History::Assigned => unreachable!(),
@@ -154,28 +153,31 @@ async fn pin_download(
     if std::env::var_os("NSE_CALENDAR_PATH").is_none()
         && !session_profiles::needs_instrument_profile(from, to)
     {
-        match pin_range(
-            connection,
-            stock,
-            from,
-            to,
-            Some((source, adjustment)),
-            false,
-        )
-        .await
-        {
-            Ok(revision) => return Ok(revision),
-            Err((StatusCode::UNPROCESSABLE_ENTITY, _)) => {}
-            Err(error) => return Err(error),
+        let sources = [
+            Some(source),
+            (provider == History::Zerodha && !allow_gaps).then_some(crate::kite::ID),
+        ];
+        for cached_source in sources.into_iter().flatten() {
+            match pin_range(
+                connection,
+                stock,
+                from,
+                to,
+                Some((cached_source, adjustment)),
+                false,
+            )
+            .await
+            {
+                Ok(revision) => return Ok(revision),
+                Err((StatusCode::UNPROCESSABLE_ENTITY, _)) => {}
+                Err(error) => return Err(error),
+            }
         }
     }
     if provider == History::Yfinance && from < Utc::now().date_naive() - Duration::days(60) {
         return Err(invalid(
             "yfinance: requested minute history is outside its intraday window",
         ));
-    }
-    if provider == History::Zerodha && broker.is_none() {
-        return Err(invalid("zerodha-kite: Zerodha is not configured"));
     }
     if provider == History::Upstox
         && crate::auth::setting("UPSTOX_ACCESS_TOKEN")
@@ -457,9 +459,9 @@ async fn fetch_calendar_day(date: NaiveDate) -> anyhow::Result<IndexedDay> {
 
 fn download_error(source: &str, error: anyhow::Error) -> ApiError {
     let message = format!("{source}: {error}");
-    match error.downcast_ref::<crate::kite_cli::Error>() {
-        // A missing executable or login is a setup problem, not missing coverage.
-        Some(crate::kite_cli::Error::Missing | crate::kite_cli::Error::Session) => {
+    match error.downcast_ref::<crate::kite::Error>() {
+        // A missing API key or access token is a setup problem, not missing coverage.
+        Some(crate::kite::Error::Missing | crate::kite::Error::Session) => {
             api_error(StatusCode::SERVICE_UNAVAILABLE, message)
         }
         _ => invalid(message),
@@ -475,16 +477,12 @@ async fn download(
 ) -> anyhow::Result<Vec<UploadCandle>> {
     let mut rows = Vec::<Vec<Value>>::new();
     match provider {
-        History::Zerodha | History::ZerodhaKiteCli | History::Upstox => {
+        History::Zerodha | History::LegacyZerodhaHistory | History::Upstox => {
             let mut date = from;
             let token = match provider {
-                History::Zerodha => Some(
-                    broker
-                        .context("Zerodha is not configured")?
-                        .history_token(stock)
-                        .await?,
-                ),
-                History::ZerodhaKiteCli => Some(crate::kite_cli::instrument(stock).await?),
+                History::Zerodha | History::LegacyZerodhaHistory => {
+                    Some(crate::kite::instrument(broker, stock).await?)
+                }
                 _ => None,
             };
             let key = match provider {
@@ -493,21 +491,15 @@ async fn download(
             };
             while date <= to {
                 let end = to.min(date + Duration::days(27));
-                if let Some(token) = token.filter(|_| provider == History::ZerodhaKiteCli) {
+                if let Some(token) = token {
                     rows.extend(
-                        crate::kite_cli::history(
+                        crate::kite::history(
+                            broker,
                             token,
                             date.and_hms_opt(0, 0, 0).unwrap(),
                             end.and_hms_opt(23, 59, 59).unwrap(),
                         )
                         .await?,
-                    );
-                } else if let Some(token) = token {
-                    rows.extend(
-                        broker
-                            .context("Zerodha is not configured")?
-                            .history(token, "minute", date, end)
-                            .await?,
                     );
                 } else if let Some(key) = &key {
                     #[derive(Deserialize)]

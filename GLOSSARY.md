@@ -99,7 +99,7 @@ A rule evaluation that stops before a **strategy decision** because a required i
 The persistent **trading account** shared by **paper runs**, with simulated cash and holdings tracked by strategy and run.
 
 **Broker connection**:
-The trader's link to an actual brokerage account. It is distinct from a **paper account** and need not be the source of market data.
+The trader's link to an actual brokerage account. The same connection can serve several purposes without selecting it for any of them. It is distinct from a **paper account**.
 
 **Paper broker tariff**:
 The broker's charge rules selected for a **paper run**. **None** is an explicit choice to simulate without those charges, not a statement about the trader's **broker connection**.

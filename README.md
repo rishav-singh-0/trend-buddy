@@ -53,44 +53,42 @@ GITHUB_ALLOWED_USER_ID=
 
 With all four settings absent, local Compose opens the workspace directly on the loopback address. A partial configuration prevents startup. In GitHub mode, data requests and commands require a session. App restarts clear sessions.
 
-### Zerodha Kite CLI
+### Zerodha (Kite Connect)
 
-**Zerodha Kite CLI** is a separate option in Settings for historical candles, live paper data, and broker reads. It uses the CLI session in the environment running the backend, not the existing Zerodha OAuth connection. After selecting it as the execution broker, **Portfolio** shows its holdings and **Deploy → Live → Orders** shows today's orders and trades. Real-money submissions remain disabled.
+Select **Zerodha** in Settings for historical candles, live paper
+data, or read-only broker activity. It uses the same login as the in-app
+**Zerodha** connection. Existing provider selections and portfolio history carry
+over automatically.
 
-The Docker image includes a Linux copy of `kite`. Your macOS installation and login are separate. After rebuilding and starting the Compose app, sign in from a terminal:
+Set `ZERODHA_API_KEY` and `ZERODHA_API_SECRET` in the backend environment
+(the ignored `.env` file for local Compose). Register
+`http://127.0.0.1:8080/api/broker/zerodha/callback` as the local Kite app
+redirect URL. In production, use the same path on the app's public HTTPS origin.
+Choose **Settings → Connect Zerodha** and complete sign-in once. Trend Buddy
+stores the token in the private `zerodha_session` Docker volume and checks it
+against Zerodha on startup. A valid session survives restarts and rebuilds.
+An expired token is removed; if Zerodha is temporarily unavailable at startup,
+the app shows disconnected but keeps the token for the next startup check.
+Disconnecting removes the saved token. After upgrading from a build that did
+not save its token, connect once on the new build.
 
-```sh
-docker compose up -d --build app
-docker compose exec app kite auth login
-```
+For native runs, the session is saved under `$XDG_STATE_HOME/trend-buddy`
+or `~/.local/state/trend-buddy`. With standalone Docker, mount a persistent volume
+at `/var/lib/trend-buddy/zerodha`. `ZERODHA_SESSION_FILE` can override the file
+location. No Kite executable or separately configured access token is needed.
 
-The local Compose app keeps the session in the `kite_config` volume. Run the same login command again when the session expires. With standalone Docker or the production Compose file, mount a private persistent volume at `/var/lib/trend-buddy/kite` if you want the CLI session to survive container recreation.
+**Portfolio** shows holdings and **Deploy → Live → Orders** shows today's orders
+and trades when Zerodha is the configured execution broker. Real-money
+submissions remain disabled. Live paper runs use full NSE equity quotes and
+completed one-minute candles; changing Settings does not change a run's feed.
 
-If you prefer to use your macOS CLI session, run the backend natively as the same OS user who ran `kite auth login`, with Kite CLI 0.3.0 or later on the backend's `PATH`. To run against your local Compose database, stop the Compose app before publishing the database port to loopback. Only one backend should run its workers against this database:
+Backtests use the historical provider selected in Settings, independently of
+the live feed and execution broker. Missing credentials or an expired session
+stop the run with a setup error rather than falling back to yfinance. Disable
+**Allow yfinance fallback for unavailable candle data** to use only the selected provider.
 
-```sh
-docker compose stop app
-docker compose -f compose.yaml -f - up -d db <<'YAML'
-services:
-  db:
-    ports:
-      - "127.0.0.1:55432:5432"
-YAML
-
-npm --prefix frontend ci
-npm --prefix frontend run build
-cargo +1.100.1 build --locked --manifest-path backend/Cargo.toml --workspace --bins
-run_dir="$(mktemp -d)"
-ln -s "$PWD/frontend/dist" "$run_dir/public"
-app="$PWD/backend/target/debug/trend-buddy"
-(cd "$run_dir" && DATABASE_URL=postgres://trend_buddy:local_development@127.0.0.1:55432/trend_buddy "$app")
-```
-
-Open [the host app](http://127.0.0.1:8080/). Kite live paper runs stream full NSE equity quotes over WebSocket during regular trading hours and use completed one-minute candles from Kite history. Runs keep their original feed when you change Settings. If the CLI session expires, renew it with `kite auth login`.
-
-For backtests, select **Zerodha Kite CLI** under **Historical data provider (backtests)** and save. The live feed and execution broker selections do not change backtest history. A missing CLI or expired session stops the run with a setup error; it does not switch to Yahoo. Turn off **Allow yfinance fallback for unavailable candle data** if you want runs to use only the selected provider.
-
-For development without real market data, launch the [isolated mock market stack](tools/mock-market-data/README.md).
+For development without broker credentials, use the
+[isolated mock market stack](tools/mock-market-data/README.md).
 
 ### Historical NSE session eligibility
 
