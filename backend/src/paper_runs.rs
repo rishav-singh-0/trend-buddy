@@ -21,7 +21,7 @@ use trend_buddy_strategy_core::scheduled_close::{
     CloseBacktest, CloseDecision, Side as SignalSide,
 };
 
-use crate::paper_matcher::{Quote, Side, match_ioc};
+use crate::paper_matcher::{Matcher, Quote, Side};
 use crate::strategies::{self, recorded_entry};
 
 const MAX_SHARES: i64 = 100;
@@ -904,6 +904,7 @@ impl StoredRun {
         quote: TopOfBook,
         remaining: &mut TopOfBook,
         time: DateTime<Utc>,
+        matcher: &mut Matcher,
     ) -> anyhow::Result<()> {
         let order = self.view.orders.last_mut().context("No pending IOC")?;
         ensure!(order.status == OrderStatus::Pending, "IOC already settled");
@@ -930,16 +931,22 @@ impl StoredRun {
             OrderSide::Buy => remaining.ask_shares,
             OrderSide::Sell => remaining.bid_shares,
         };
-        let matched = match_ioc(
+        let matched = matcher.match_ioc(
+            &self.view.instrument,
             side,
             order.requested_shares as u64,
             Quote {
                 bid_paise: quote.bid_paise as u64,
                 ask_paise: quote.ask_paise as u64,
-                bid_shares: remaining.bid_shares as u64,
-                ask_shares: remaining.ask_shares as u64,
+                bid_shares: quote.bid_shares as u64,
+                ask_shares: quote.ask_shares as u64,
             },
         )?;
+        ensure!(
+            matched.canceled_shares
+                == (order.requested_shares - available_shares_before).max(0) as u64,
+            "native IOC result differs from remaining displayed liquidity"
+        );
         for fill in matched.fills {
             let shares = i64::try_from(fill.shares)?;
             let price_paise = i64::try_from(fill.price_paise)?;
@@ -1006,6 +1013,7 @@ impl StoredRun {
         quote: TopOfBook,
         remaining: &mut TopOfBook,
         spendable: i64,
+        matcher: &mut Matcher,
     ) -> anyhow::Result<()> {
         self.cursor = index + 1;
         let had_pending = self.pending();
@@ -1019,7 +1027,7 @@ impl StoredRun {
             self.cancel_pending("The scheduled paper order expired across a gap in the recording.");
         }
         if self.pending() {
-            self.execute(quote, remaining, frame.time)?;
+            self.execute(quote, remaining, frame.time, matcher)?;
         } else if self.view.status == RunStatus::Closing && self.view.position_shares > 0 {
             self.place(
                 OrderSide::Sell,
@@ -1027,7 +1035,7 @@ impl StoredRun {
                 0,
                 Some(frame.time),
             );
-            self.execute(quote, remaining, frame.time)?;
+            self.execute(quote, remaining, frame.time, matcher)?;
         }
         if !frame.close_only && self.view.status == RunStatus::Running && self.has_build() {
             let decision = self.decision(frame, quote)?;
@@ -2064,11 +2072,12 @@ pub(crate) async fn start_worker(pool: PgPool, broker: Option<Arc<Zerodha>>) -> 
     tx.commit().await?;
     tokio::spawn(live::worker(pool.clone(), broker));
     tokio::spawn(async move {
+        let mut matcher = Matcher::default();
         let mut interval = tokio::time::interval(PAUSE_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
-            if let Err(error) = tick(&pool).await {
+            if let Err(error) = tick(&pool, &mut matcher).await {
                 eprintln!("paper quote worker: {error:#}");
             }
         }
@@ -2076,7 +2085,7 @@ pub(crate) async fn start_worker(pool: PgPool, broker: Option<Arc<Zerodha>>) -> 
     Ok(())
 }
 
-async fn tick(pool: &PgPool) -> anyhow::Result<()> {
+async fn tick(pool: &PgPool, matcher: &mut Matcher) -> anyhow::Result<()> {
     let mut tx = pool.begin().await?;
     let (initial_cash, playback) = lock_account(&mut tx).await?;
     if !playback.started || playback.interrupted || !playback.matches_current() {
@@ -2101,7 +2110,9 @@ async fn tick(pool: &PgPool) -> anyhow::Result<()> {
     }
     let mut state = load_runs(&mut tx, initial_cash, playback).await?;
     let cursor = state.playback.cursor;
-    let changed = state.advance()?;
+    // Do not reuse native state after a failed save, commit or canceled future.
+    let mut pending = std::mem::take(matcher);
+    let changed = state.advance_recordings(recording(), &mut pending)?;
     let dirty = cursor != state.playback.cursor || !changed.is_empty();
     for index in changed {
         save(&mut tx, &state.runs[index]).await?;
@@ -2110,15 +2121,21 @@ async fn tick(pool: &PgPool) -> anyhow::Result<()> {
         save_playback(&mut tx, &state.playback).await?;
     }
     tx.commit().await?;
+    *matcher = pending;
     Ok(())
 }
 
 impl AccountState {
+    #[cfg(test)]
     fn advance(&mut self) -> anyhow::Result<Vec<usize>> {
-        self.advance_recordings(recording())
+        self.advance_recordings(recording(), &mut Matcher::default())
     }
 
-    fn advance_recordings(&mut self, set: &RecordingSet) -> anyhow::Result<Vec<usize>> {
+    fn advance_recordings(
+        &mut self,
+        set: &RecordingSet,
+        matcher: &mut Matcher,
+    ) -> anyhow::Result<Vec<usize>> {
         let mut changed = Vec::new();
         if !self.playback.started
             || !self.playback.matches(set)
@@ -2179,6 +2196,7 @@ impl AccountState {
             }
             return Ok(changed);
         }
+        matcher.next_frame();
         let mut books = BTreeMap::new();
         for run_index in 0..self.runs.len() {
             let run = &self.runs[run_index];
@@ -2201,6 +2219,7 @@ impl AccountState {
                     quote,
                     remaining,
                     spendable,
+                    matcher,
                 )?;
             } else if run.has_source(set) && run.view.position_shares > 0 {
                 self.runs[run_index].mark(quote.bid_paise, frame.time);
@@ -2405,10 +2424,12 @@ mod tests {
             parameters,
             execution: Execution::Market {},
         });
+        let mut matcher = Matcher::default();
         for (i, frame) in tape.frames.iter().enumerate() {
+            matcher.next_frame();
             let quote = frame.quote.unwrap();
             let mut remaining = quote;
-            run.apply_frame(frame, i, quote, &mut remaining, 100_000)?;
+            run.apply_frame(frame, i, quote, &mut remaining, 100_000, &mut matcher)?;
             match i {
                 0..=4 => assert!(run.view.orders.is_empty()),
                 5 | 7 => assert!(run.pending()),
@@ -2483,8 +2504,9 @@ mod tests {
         let mut state = account(runs);
         state.playback.revision = Some(set.revision.clone());
         state.playback.hash = Some(set.hash.clone());
+        let mut matcher = Matcher::default();
         for _ in &set.frames {
-            state.advance_recordings(&set)?;
+            state.advance_recordings(&set, &mut matcher)?;
         }
         assert!(!state.playback.interrupted);
         for (run, price, size) in [(&state.runs[0], 10000, 3), (&state.runs[1], 25000, 7)] {
@@ -2620,9 +2642,28 @@ mod tests {
         let id = started["run"]["id"].as_i64().unwrap();
 
         // Each tick loads persisted state and commits without any browser request.
-        tick(&pool).await?;
-        tick(&pool).await?;
-        tick(&pool).await?;
+        let mut matcher = Matcher::default();
+        tick(&pool, &mut matcher).await?;
+        sqlx::raw_sql(
+            "
+            CREATE FUNCTION fail_fill() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'injected commit failure'; END $$;
+            CREATE CONSTRAINT TRIGGER reject_fill AFTER UPDATE ON paper_runs
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fail_fill();
+        ",
+        )
+        .execute(&pool)
+        .await?;
+        let failure = tick(&pool, &mut matcher).await.unwrap_err();
+        assert!(format!("{failure:#}").contains("injected commit failure"));
+        let rolled_back = read_account(&pool).await?;
+        assert_eq!(rolled_back.playback.cursor, 1);
+        assert!(rolled_back.runs[0].view.orders[0].fills.is_empty());
+        sqlx::query("DROP TRIGGER reject_fill ON paper_runs")
+            .execute(&pool)
+            .await?;
+        tick(&pool, &mut matcher).await?;
+        tick(&pool, &mut matcher).await?;
         let detail = format!("/api/paper-runs/{id}");
         let (status, fetched) = request("GET", detail.as_str(), Value::Null).await?;
         assert_eq!(status, StatusCode::OK);
@@ -2634,6 +2675,13 @@ mod tests {
         assert_eq!(
             fetched["run"]["deployment"]["parameters"]["entryCeilingPaise"],
             150_025
+        );
+        assert_eq!(
+            fetched["run"]["orders"][0]["fills"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
         );
         assert_eq!(fetched["run"]["orders"][0]["filledShares"], 8);
         assert_eq!(fetched["run"]["orders"][0]["canceledShares"], 12);
