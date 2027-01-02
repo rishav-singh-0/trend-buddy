@@ -68,8 +68,6 @@ speed/memory tradeoff before adding cash risk.
 | Remote runner | [Recorded recovery and mock acknowledgement](nautilus-rc12-recovery.md) | No independent revision-pinned provider reread or remote SQLite restart proof. Do not automatically resume from an unverified incoming window. |
 
 **Cutover remains blocked** for shared costed accounts and autonomous remote
-recovery. Paper also retains [ordered per-run SMA publication](nautilus-sma-rc12.md#remaining-limitation-shared-paper-delivery).
-Each eligible deployment updates its indicator once, but a shared symbol
-still incurs redundant callbacks. Batching all fills before evaluating
-signals would alter buying power. The local results do not certify
+recovery. Paper now [shares each SMA close](nautilus-sma-rc12.md#shared-paper-delivery)
+while retaining per-run settlement and reservation order. The local results do not certify
 real-money operation.
