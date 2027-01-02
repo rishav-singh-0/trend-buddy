@@ -24,6 +24,8 @@ nautilus-common = { version = "=0.71.0", features = ["live"] }
 nautilus-core = "=0.71.0"
 nautilus-execution = "=0.71.0"
 nautilus-model = "=0.71.0"
+nautilus-risk = "=0.71.0"
+nautilus-portfolio = "=0.71.0"
 nautilus-sandbox = "=0.71.0"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }

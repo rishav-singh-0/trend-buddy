@@ -6,26 +6,35 @@ use nautilus_common::{
     clients::ExecutionClient,
     clock::VirtualClock,
     live::set_exec_event_sender,
-    messages::{ExecutionEvent, execution::SubmitOrder},
+    messages::{
+        ExecutionEvent,
+        execution::{SubmitOrder, TradingCommand},
+    },
+    msgbus::{self, MessagingSwitchboard, TypedIntoHandler},
+    throttler::RateLimit,
 };
-use nautilus_core::{UUID4, UnixNanos};
+use nautilus_core::{DurationNanos, UUID4, UnixNanos};
 use nautilus_execution::{
     client::core::ExecutionClientCore,
     models::fee::{FeeModelAny, MakerTakerFeeModel},
 };
 use nautilus_model::{
+    accounts::{AccountAny, CashAccount},
     data::QuoteTick,
     enums::{AccountType, BookType, CurrencyType, OrderSide, OrderStatus, TimeInForce},
-    events::OrderEventAny,
+    events::{AccountState, OrderEventAny},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Symbol, TraderId, Venue,
     },
     instruments::{Equity, InstrumentAny},
     orders::{MarketOrder, Order, OrderAny},
     types::{
-        Currency, Price, Quantity, fixed::FIXED_PRECISION, price::PriceRaw, quantity::QuantityRaw,
+        AccountBalance, Currency, Money, Price, Quantity, fixed::FIXED_PRECISION, price::PriceRaw,
+        quantity::QuantityRaw,
     },
 };
+use nautilus_portfolio::Portfolio;
+use nautilus_risk::engine::{RiskEngine, config::RiskEngineConfig};
 use nautilus_sandbox::{SandboxExecutionClient, SandboxExecutionClientConfig};
 use tokio::sync::mpsc;
 
@@ -75,6 +84,7 @@ struct Request {
     tick: QuoteTick,
     side: OrderSide,
     requested: Quantity,
+    buying_power: i64,
 }
 
 impl Matcher {
@@ -88,6 +98,7 @@ impl Matcher {
         side: Side,
         shares: u64,
         quote: Quote,
+        buying_power: i64,
     ) -> Result<Match> {
         ensure!(shares > 0, "paper order must request at least one share");
         ensure!(
@@ -149,6 +160,7 @@ impl Matcher {
                 tick,
                 side: order_side,
                 requested,
+                buying_power,
             })
             .map_err(|_| anyhow::anyhow!("paper sandbox stopped"))?;
         let result = worker.responses.recv()??;
@@ -181,8 +193,8 @@ fn serve(requests: sync::Receiver<Request>, results: &sync::Sender<Result<Match>
         .account_id(account_id)
         .venue(Venue::new("SIM"))
         .base_currency(currency)
-        // The durable caller authorizes cash and inventory. This isolated
-        // sandbox does price/quantity matching without loading an account ledger.
+        // Matching alone must not settle a second ledger. Risk checks the
+        // durable cash snapshot; the run owns and authorizes its inventory.
         .account_type(AccountType::Margin)
         .book_type(BookType::L1_MBP)
         .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()))
@@ -207,9 +219,32 @@ fn serve(requests: sync::Receiver<Request>, results: &sync::Sender<Result<Match>
     let mut client = SandboxExecutionClient::new(core, config, clock.clone(), cache.clone())?;
     client.start()?;
 
+    // Paper IOCs are synchronous. Give each dispatch its own risk tick;
+    // the matching clock counts shared quote frames, not wall-clock seconds.
+    let risk_clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let portfolio = Portfolio::new(risk_clock.clone(), cache.clone(), None);
+    let config = RiskEngineConfig::builder()
+        .max_order_submit(RateLimit::new(1, DurationNanos::new(1)))
+        .build()?;
+    let mut risk = RiskEngine::new(config, portfolio, risk_clock.clone(), cache.clone());
+    let (approved, decisions) = sync::channel();
+    let denied = approved.clone();
+    msgbus::register_trading_command_endpoint(
+        MessagingSwitchboard::exec_engine_queue_execute(),
+        TypedIntoHandler::from(move |cmd: TradingCommand| {
+            let _ = approved.send(Ok(cmd));
+        }),
+    );
+    msgbus::register_order_event_endpoint(
+        MessagingSwitchboard::exec_engine_process(),
+        TypedIntoHandler::from(move |event: OrderEventAny| {
+            let _ = denied.send(Err(event));
+        }),
+    );
+    cache.borrow_mut().add_client_account(client_id, account_id);
     let mut frame = None;
     let mut seen = HashSet::new();
-    for request in requests {
+    for (index, request) in requests.into_iter().enumerate() {
         let quote = request.tick;
         let instrument_id = quote.instrument_id;
         let side = request.side;
@@ -244,6 +279,7 @@ fn serve(requests: sync::Receiver<Request>, results: &sync::Sender<Result<Match>
                 .add_instrument(InstrumentAny::Equity(instrument))?;
         }
         if seen.insert(instrument_id) {
+            cache.borrow_mut().add_quote(quote)?;
             client.process_quote_tick(&quote)?;
         }
         let ts_arrival = quote.ts_init;
@@ -280,6 +316,49 @@ fn serve(requests: sync::Receiver<Request>, results: &sync::Sender<Result<Match>
         cache
             .borrow_mut()
             .add_order(order, None, Some(client_id), false)?;
+        let command = if side == OrderSide::Buy {
+            // The account snapshot already excludes other pending buys. Do not
+            // accumulate native account events or apply IOC fills a second time.
+            let free = Money::from_raw_checked(
+                PriceRaw::from(request.buying_power)
+                    .checked_mul(PRICE_SCALE)
+                    .context("paper cash out of range")?,
+                currency,
+            )?;
+            let state = AccountState::new(
+                account_id,
+                AccountType::Cash,
+                vec![AccountBalance::new(free, Money::zero(currency), free)],
+                vec![],
+                true,
+                UUID4::new(),
+                ts_arrival,
+                ts_arrival,
+                Some(currency),
+            );
+            cache
+                .borrow_mut()
+                .update_account_owned(AccountAny::Cash(CashAccount::new(state, true, false)))?;
+            let _ = risk_clock
+                .borrow_mut()
+                .advance_time(UnixNanos::from(index as u64 + 1), true);
+            risk.execute(TradingCommand::SubmitOrder(command));
+            match decisions.try_recv()? {
+                Ok(TradingCommand::SubmitOrder(approved))
+                    if approved.client_order_id == order_id =>
+                {
+                    approved
+                }
+                Err(OrderEventAny::Denied(event)) if event.client_order_id == order_id => {
+                    cache.borrow_mut().purge_order(order_id, false)?;
+                    results.send(Err(anyhow::Error::msg(event)))?;
+                    continue;
+                }
+                _ => bail!("unexpected native risk decision"),
+            }
+        } else {
+            command
+        };
         client.submit_order(command)?;
 
         let mut fills = Vec::new();
@@ -329,7 +408,7 @@ fn serve(requests: sync::Receiver<Request>, results: &sync::Sender<Result<Match>
 
 #[cfg(test)]
 fn match_ioc(side: Side, shares: u64, quote: Quote) -> Result<Match> {
-    Matcher::default().match_ioc("PAPER", side, shares, quote)
+    Matcher::default().match_ioc("PAPER", side, shares, quote, 10_000_000)
 }
 
 #[cfg(test)]
@@ -434,6 +513,34 @@ mod adoption {
     use super::*;
 
     #[test]
+    fn native_cash_risk_denies_one_paise_short_before_consuming_liquidity() -> Result<()> {
+        let mut account = Matcher::default();
+        let quote = Quote {
+            bid_paise: 2_499_999,
+            ask_paise: 2_500_000,
+            bid_shares: 1,
+            ask_shares: 1,
+        };
+        let error = account
+            .match_ioc("BEL", Side::Buy, 1, quote, 2_499_999)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "NOTIONAL_EXCEEDS_FREE_BALANCE: free=24999.99 INR, notional=25000.00 INR"
+            ),
+            "{error}"
+        );
+        assert_eq!(
+            account
+                .match_ioc("BEL", Side::Buy, 1, quote, 2_500_000)?
+                .fills[0]
+                .shares,
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
     fn recorded_orders_share_only_their_accounts_instrument_and_quote() -> Result<()> {
         let mut account = Matcher::default();
         let quote = Quote {
@@ -442,8 +549,9 @@ mod adoption {
             bid_shares: 3,
             ask_shares: 10,
         };
-        let buy =
-            |matcher: &mut Matcher, instrument| matcher.match_ioc(instrument, Side::Buy, 8, quote);
+        let buy = |matcher: &mut Matcher, instrument| {
+            matcher.match_ioc(instrument, Side::Buy, 8, quote, 10_000_000)
+        };
         let full = Match {
             fills: vec![Fill {
                 price_paise: 1000,
@@ -472,7 +580,7 @@ mod adoption {
             }
         );
         assert_eq!(
-            account.match_ioc("BEL", Side::Sell, 4, quote)?,
+            account.match_ioc("BEL", Side::Sell, 4, quote, 0)?,
             Match {
                 fills: vec![Fill {
                     price_paise: 999,
@@ -492,7 +600,8 @@ mod adoption {
                 Quote {
                     ask_paise: 1200,
                     ..quote
-                }
+                },
+                10_000_000
             )?,
             Match {
                 fills: vec![Fill {
@@ -520,7 +629,10 @@ fn recorded_workload() -> Result<()> {
     for _ in 0..1000 {
         matcher.next_frame();
         assert_eq!(
-            matcher.match_ioc("PAPER", Side::Buy, 8, quote)?.fills[0].shares,
+            matcher
+                .match_ioc("PAPER", Side::Buy, 8, quote, 10_000_000)?
+                .fills[0]
+                .shares,
             8
         );
     }
