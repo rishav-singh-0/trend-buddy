@@ -14,7 +14,7 @@ use nautilus_backtest::{
 };
 use nautilus_common::actor::DataActor;
 use nautilus_execution::models::{
-    fee::{FeeModelHandle, FixedFeeModel, MakerTakerFeeModel},
+    fee::{FeeModel, FeeModelHandle, FixedFeeModel, MakerTakerFeeModel},
     fill::{DefaultFillModel, FillModelHandle},
 };
 use nautilus_model::{
@@ -26,7 +26,8 @@ use nautilus_model::{
     },
     events::order::{any::OrderEventAny, filled::OrderFilled},
     identifiers::{ClientOrderId, InstrumentId, StrategyId},
-    instruments::{Equity, Instrument},
+    instruments::{Equity, Instrument, InstrumentAny},
+    orders::{Order, OrderAny},
     types::{Currency, Money, Price, Quantity},
 };
 use nautilus_trading::{
@@ -337,11 +338,13 @@ fn run_inputs(
         bypass_logging: true,
         ..Default::default()
     })?;
-    let commission = inr(costs.charge_paise);
-    let fee_model = if costs.charge_paise == 0 {
+    let trace = Rc::new(RefCell::new(Trace::new(starting_cash)));
+    let fee_model = if costs.broker.is_some() {
+        FeeModelHandle::new(BrokerFees(trace.clone()))
+    } else if costs.charge_paise == 0 {
         FeeModelHandle::new(MakerTakerFeeModel::zero())
     } else {
-        FeeModelHandle::new(FixedFeeModel::new(commission, Some(true))?)
+        FeeModelHandle::new(FixedFeeModel::new(inr(costs.charge_paise), Some(true))?)
     };
     engine.add_venue(
         SimulatedVenueConfig::builder()
@@ -467,7 +470,6 @@ fn run_inputs(
     }
     data.sort_by_key(|&(time, opening, index, _)| (time, opening, index));
     let expected_cutoffs = states.len();
-    let trace = Rc::new(RefCell::new(Trace::new(starting_cash)));
     engine.add_strategy(NativeStrategy {
         core: StrategyCore::new(StrategyConfig {
             strategy_id: Some(StrategyId::from(format!("INFY-{order_tag}").as_str())),
@@ -482,7 +484,6 @@ fn run_inputs(
         stock_pool,
         opening_frame,
         costs,
-        commission,
         trace: Rc::clone(&trace),
     })?;
     engine.add_data(
@@ -509,26 +510,16 @@ fn run_inputs(
         trace.shares.values().all(|&shares| shares == 0),
         "Native ended with unsettled shares"
     );
-    if costs != NativeCosts::default() {
-        let native_cash_paise = if costs.broker.is_some() {
-            trace
-                .cash_paise
-                .checked_add_signed(trace.charges_paise)
-                .context("Native cash reconciliation overflowed")?
-        } else {
-            trace.cash_paise
-        };
-        let balance = engine
-            .kernel()
-            .cache
-            .borrow()
-            .account_for_venue(&venue)
-            .and_then(|account| account.balance_total(Some(Currency::INR())));
-        ensure!(
-            balance == Some(inr(native_cash_paise)),
-            "Native cash balance differs from recorded backtest cash"
-        );
-    }
+    let balance = engine
+        .kernel()
+        .cache
+        .borrow()
+        .account_for_venue(&venue)
+        .and_then(|account| account.balance_total(Some(Currency::INR())));
+    ensure!(
+        balance == Some(inr(trace.cash_paise)),
+        "Native cash balance differs from recorded backtest cash"
+    );
     frames(
         inputs,
         &sessions,
@@ -594,7 +585,6 @@ struct Trace {
     shares: BTreeMap<InstrumentId, u64>,
     in_flight: Option<(Execution, QuotedCharges)>,
     broker_charges: BrokerLedger,
-    charges_paise: i64,
     events: BTreeMap<i64, FrameTrace>,
     error: Option<String>,
     cutoff_seen: BTreeSet<InstrumentId>,
@@ -608,7 +598,6 @@ impl Trace {
             shares: BTreeMap::new(),
             in_flight: None,
             broker_charges: BrokerLedger::default(),
-            charges_paise: 0,
             events: BTreeMap::new(),
             error: None,
             cutoff_seen: BTreeSet::new(),
@@ -670,12 +659,7 @@ impl Trace {
         let cash = self
             .settlement_cash(side, price_paise, charges_paise)?
             .context("Fill exceeded available cash or overflowed the cash balance")?;
-        let charges = self
-            .charges_paise
-            .checked_add(charges_paise)
-            .context("Native charges overflowed")?;
         self.cash_paise = cash;
-        self.charges_paise = charges;
         Ok(())
     }
 }
@@ -722,6 +706,45 @@ struct QuotedCharges {
     broker_charges: Option<BrokerQuote>,
 }
 
+impl QuotedCharges {
+    fn commission(&self) -> Money {
+        let amount = inr(self.total_paise.unsigned_abs());
+        if self.total_paise < 0 {
+            -amount
+        } else {
+            amount
+        }
+    }
+}
+
+// The single authorized IOC already has a funded quote. Only a confirmed fill
+// commits its ledger changes, including refunds on same-day reclassification.
+struct BrokerFees(Rc<RefCell<Trace>>);
+
+impl FeeModel for BrokerFees {
+    fn get_commission(
+        &self,
+        order: &OrderAny,
+        fill_quantity: Quantity,
+        fill_px: Price,
+        _instrument: &InstrumentAny,
+        _underlying_px: Option<Price>,
+    ) -> anyhow::Result<Money> {
+        let trace = self.0.try_borrow()?;
+        let (execution, charges) = trace
+            .in_flight
+            .as_ref()
+            .context("Missing broker fee quote")?;
+        ensure!(
+            order.client_order_id().as_str() == execution.intent.id
+                && fill_quantity == Quantity::from(1)
+                && price_paise(fill_px)? == execution.price_paise,
+            "Native execution differs from funded broker quote"
+        );
+        Ok(charges.commission())
+    }
+}
+
 #[derive(Debug)]
 struct NativeStrategy {
     core: StrategyCore,
@@ -733,7 +756,6 @@ struct NativeStrategy {
     stock_pool: bool,
     opening_frame: OpeningFramePlacement,
     costs: NativeCosts,
-    commission: Money,
     trace: Rc<RefCell<Trace>>,
 }
 
@@ -1093,7 +1115,7 @@ impl NativeStrategy {
                 && fill.client_order_id.as_str() == execution.intent.id
                 && fill.order_side == order_side(execution.intent.side)
                 && fill.last_qty == Quantity::from(1)
-                && fill.commission == Some(self.commission),
+                && fill.commission == Some(charges.commission()),
             "Native fill did not match the authorized timing, price, side, size or commission"
         );
         let charges_paise = charges.total_paise;
@@ -1542,6 +1564,33 @@ mod tests {
             error.to_string(),
             "Sale charges exceed available backtest cash"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn same_fills_settle_each_profile_at_the_buy_and_cutoff() -> anyhow::Result<()> {
+        let mut candles = crossover();
+        candles.push(candle(3, 900_000, 500_000));
+        for (broker, charge_paise, buy_cash, final_cash) in [
+            (None, 0, 100_000, 600_000),
+            (None, 16, 99_984, 599_968),
+            (Some(NativeBroker::ZerodhaNseCashV1), 0, 98_931, 599_225),
+            (Some(NativeBroker::GrowwNseCashV1), 0, 97_869, 598_069),
+        ] {
+            let frames = run_scheduled_backtest_with_costs(
+                InstrumentId::from("INFY.NSE"),
+                &candles,
+                &[START..START + 4 * MINUTE],
+                CONFIG,
+                NativeCosts {
+                    broker,
+                    charge_paise,
+                    slippage_paise: 0,
+                },
+            )?;
+            assert_eq!(frames[2].cash_paise, buy_cash, "{broker:?}");
+            assert_eq!(frames[3].cash_paise, final_cash, "{broker:?}");
+        }
         Ok(())
     }
 
