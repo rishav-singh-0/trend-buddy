@@ -322,6 +322,13 @@ async fn enqueue_with_provider(
     expected_build: Option<&str>,
     broker: Option<&Zerodha>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let build = build().await.map_err(internal)?;
+    if expected_build.is_some_and(|expected| expected != build) {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "The original backtest build is not available on this deployment",
+        ));
+    }
     if matches!(input.costs.broker, Some(NativeBroker::Custom { .. })) {
         return Err(invalid(
             "Choose a listed broker tariff or use the fixed charge",
@@ -360,13 +367,6 @@ async fn enqueue_with_provider(
         if expected_build.is_none() {
             stock.warmup = None;
         }
-    }
-    let build = build().await.map_err(internal)?;
-    if expected_build.is_some_and(|expected| expected != build) {
-        return Err(api_error(
-            StatusCode::CONFLICT,
-            "The original backtest build is not available on this deployment",
-        ));
     }
     let acquisition = if expected_build.is_none() {
         Some(Acquisition {
@@ -819,7 +819,25 @@ mod tests {
             Value::Null,
         )
         .await?;
+        assert_eq!(repeated["inputs"], saved["inputs"]);
         assert_eq!(repeated["result"], saved["result"]);
+
+        // Simulate an upgrade that also retired this strategy version.
+        sqlx::query("UPDATE backtests SET build = 'retired', inputs = jsonb_set(inputs, '{version}', '99') WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await?;
+        let (status, archived) = call("GET", path.clone(), Value::Null).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(archived["result"], saved["result"]);
+        let (status, rejected) = call("POST", format!("{path}/rerun"), Value::Null).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
+        assert!(
+            rejected["error"]
+                .as_str()
+                .unwrap()
+                .contains("original backtest build")
+        );
 
         for tariff in ["zerodhaNseCashV1", "growwNseCashV1"] {
             let mut costed = payload.clone();
@@ -876,6 +894,44 @@ mod tests {
         }
         Ok(())
     }
+
+    async fn check_observation_rerun(pool: &PgPool, original: &Run) -> anyhow::Result<()> {
+        let state = State(pool.clone());
+        let (status, Json(accepted)) = rerun(state.clone(), Path(original.id))
+            .await
+            .map_err(api_context)?;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert!(process_one(pool).await?);
+        let id = accepted["id"].as_i64().unwrap();
+        assert_ne!(id, original.id);
+        let Json(repeated) = read(state, Path(id)).await.map_err(api_context)?;
+        assert_eq!(json!(repeated.inputs), json!(original.inputs));
+        assert_eq!(repeated.result, original.result);
+
+        let history = |id| {
+            events(
+                State(pool.clone()),
+                Path(id),
+                Query(EventPage {
+                    after: 0,
+                    fills: false,
+                    session: None,
+                }),
+            )
+        };
+        let Json(saved) = history(original.id).await.map_err(api_context)?;
+        let Json(replayed) = history(id).await.map_err(api_context)?;
+        assert_eq!(
+            saved
+                .iter()
+                .filter(|row| row.event["kind"] == "fill")
+                .count(),
+            2
+        );
+        assert_eq!(json!(replayed), json!(saved));
+        Ok(())
+    }
+
     #[sqlx::test]
     #[ignore = "requires a TimescaleDB DATABASE_URL with permission to create test databases"]
     async fn turn_of_the_month_round_trip_pins_observations(pool: PgPool) -> anyhow::Result<()> {
@@ -942,18 +998,14 @@ mod tests {
         let run = get_run(&pool, id).await.map_err(api_context)?;
         assert_eq!(run.status, "completed", "{:?}", run.error);
         assert_eq!(run.inputs.observations, draft.observations);
-        let result = run.result.unwrap().0;
+        let result = &run.result.as_ref().unwrap().0;
         assert_eq!(result["tradesClosed"], 1);
         assert_eq!(result["openUnits"], 0);
         assert_eq!(result["strategy"]["pnlPaise"], 8_890);
         assert!(result["benchmark"].is_object());
         assert!(result["calendarControl"].is_object());
         assert_eq!(result["exposureMinutes"], 375);
-        let (code, _) = enqueue(&pool, run.inputs.0, Some(&run.build))
-            .await
-            .map_err(api_context)?;
-        assert_eq!(code, StatusCode::ACCEPTED);
-        Ok(())
+        check_observation_rerun(&pool, &run).await
     }
     #[sqlx::test]
     #[ignore = "requires a TimescaleDB DATABASE_URL with permission to create test databases"]
@@ -1070,11 +1122,12 @@ mod tests {
             .await
             .map_err(api_context)?;
         assert_eq!(run.status, "completed", "{:?}", run.error);
-        let result = run.result.unwrap().0;
+        let result = &run.result.as_ref().unwrap().0;
         assert_eq!(result["coverage"][0]["observed"], 375);
         assert_eq!(result["tradesClosed"], 1);
         assert_eq!(result["openUnits"], 0);
         assert!(result["volumeControl"].is_object());
-        Ok(())
+        assert!(result["benchmark"].is_object());
+        check_observation_rerun(&pool, &run).await
     }
 }
