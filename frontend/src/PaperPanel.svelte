@@ -3,7 +3,7 @@
   import KiteActivity from './KiteActivity.svelte'
   import { onMount, tick, untrack } from 'svelte'
   import PaperOrderbook from './PaperOrderbook.svelte'
-  import { isActive, needsFeedReview, orderTypes, type Execution, type FeedStatus, type OrderType, type PlaybackStatus, type RunStatus } from './paper-runs'
+  import { isActive, needsFeedReview, orderTypes, type Execution, type FeedStatus, type OrderType, type PaperRunsResponse, type PlaybackStatus, type RunStatus } from './paper-runs'
 
   type CloseAction = 'softClose' | 'squareOff'
   type RunAction = CloseAction | 'pause' | 'reconcile' | 'resume' | 'setAllocation'
@@ -98,11 +98,21 @@
     status: PlaybackStatus
   }
 
-  interface Overview { account: Account; playback: Playback; runs: Run[] }
+  interface Overview { account: Account; playback: Playback; runs: Run[]; olderBefore?: number | null }
   interface RunResult { account: Account; playback: Playback; run: Run }
 
-  let { onSignedOut, providers }: { onSignedOut: () => void; providers: ProviderSettings | null | undefined } = $props()
+  let { onSignedOut, providers, openProviderSettings, publishPaperRuns }: {
+    onSignedOut: () => void
+    providers: ProviderSettings | null | undefined
+    openProviderSettings: () => void
+    publishPaperRuns: (result: PaperRunsResponse | undefined, failed: boolean) => void
+  } = $props()
   let overview = $state.raw<Overview>()
+  let olderRuns = $state.raw<Run[]>([])
+  let historyCursor = $state<number | null>()
+  let olderBefore = $derived(historyCursor === undefined ? overview?.olderBefore : historyCursor)
+  let loadingOlder = $state(false)
+  let historyError = $state('')
   let historicalRun = $state.raw<Run>()
   let location = $state(window.location.pathname.replace(/\/$/, '').replace(/^\/paper(?=\/|$)/, '/deploy'))
   const query = new URLSearchParams(window.location.search)
@@ -276,6 +286,8 @@
   let playbackInUse = $derived(overview?.runs.some((run) => !run.incoming && (run.strategyActive || run.status === 'closing')) ?? false)
   let selected = $derived(overview?.runs.find((run) => run.id === selectedId)
     ?? (historicalRun?.id === selectedId ? historicalRun : undefined))
+  let refreshClose = $derived(selected && (isActive(selected) ||
+    (closeReview?.status === 'softClosed' && closeReview.action === 'squareOff' && canClose(selected, 'squareOff'))))
   let activeStrategy = $derived(overview?.runs.find((run) => run.strategy === strategy && run.strategyActive))
   let recoveryRun = $derived(overview?.runs.find(needsFeedReview))
   let running = $derived(overview?.runs.some((run) => run.status === 'running') ?? false)
@@ -299,7 +311,7 @@
     prepareClose(run, closeChoice === 'squareOff' || run.status === 'closing' || run.status === 'squaredOff'
       ? 'squareOff' : 'softClose')
   })
-  let runs = $derived([...(overview?.runs ?? [])].sort((first, second) =>
+  let runs = $derived([...new Map([...olderRuns, ...(overview?.runs ?? [])].map(run => [run.id, run])).values()].sort((first, second) =>
     Number(needsAttention(second)) - Number(needsAttention(first)) || second.id - first.id))
 
   function cash(paise: number) {
@@ -377,6 +389,13 @@
     try {
       const result = await request<Overview>()
       if (version !== mutationVersion || lifecycle.signal.aborted) return
+      const previousBoundary = overview?.olderBefore
+      if ((loadingOlder || historyCursor !== undefined) && previousBoundary != null) {
+        const newest = new Set(result.runs.map(run => run.id))
+        // Keep runs that rolled out of the recent window while paging.
+        const displaced = overview?.runs.filter(run => run.id >= previousBoundary && !newest.has(run.id)) ?? []
+        olderRuns = [...displaced, ...olderRuns]
+      }
       overview = result
       if (id && id === selectedId && !result.runs.some((run) => run.id === id)) {
         const detail = await request<RunResult>(`/${id}`).catch((error) => {
@@ -395,9 +414,25 @@
     }
   }
 
+  async function loadOlderRuns() {
+    const before = olderBefore
+    if (before == null || loadingOlder) return
+    loadingOlder = true
+    historyError = ''
+    try {
+      const result = await request<Overview>(`?before=${before}`)
+      olderRuns = [...olderRuns, ...result.runs]
+      historyCursor = result.olderBefore ?? null
+    } catch (error) {
+      if (!lifecycle.signal.aborted) historyError = (error as Error).message
+    } finally {
+      loadingOlder = false
+    }
+  }
+
   function updateRun({ account, playback, run }: RunResult) {
     const others = overview?.runs.filter((previous) => previous.id !== run.id) ?? []
-    overview = { account, playback, runs: [run, ...others] }
+    overview = { ...overview, account, playback, runs: [run, ...others] }
   }
 
   function runPath(run: Pick<Run, 'id'>) {
@@ -534,6 +569,10 @@
   })
 
   $effect(() => {
+    if (!live) publishPaperRuns(overview, !!refreshError)
+  })
+
+  $effect(() => {
     if (providers === undefined || live || !libraryDraft || replay) return
     if (untrack(() => startPage)) untrack(() => { void reviewDraft() })
   })
@@ -550,17 +589,32 @@
     const restoreLocation = () => { void navigate(window.location.href, false) }
     window.addEventListener('popstate', restoreLocation)
     const interval = window.setInterval(() => {
-      if (overview?.playback.status === 'available' ||
-        overview?.runs.some((run) => run.status === 'closing' && run.feedStatus === 'available') ||
-        (closePage && selected && selected.status !== 'squaredOff')) void refresh()
+      if (closePage ? refreshClose : overview?.playback.status === 'available' ||
+        overview?.runs.some((run) => run.status === 'closing' && run.feedStatus === 'available')) void refresh()
     }, 1_000)
+    const incomingInterval = window.setInterval(() => {
+      if (!closePage && overview?.runs.some(run => run.incoming && isActive(run)
+        && (run.feedStatus === 'available' || run.feedStatus === 'waitingForMarket' || run.feedStatus === 'waitingForData'))) {
+        void refresh()
+      }
+    }, 4_000)
     return () => {
       window.clearInterval(interval)
+      window.clearInterval(incomingInterval)
       window.removeEventListener('popstate', restoreLocation)
       lifecycle.abort()
     }
   })
 </script>
+
+{#snippet olderRunsControl()}
+  {#if olderBefore != null}
+    {#if historyError}<p role="alert">{historyError}</p>{/if}
+    <button class="secondary" type="button" disabled={loadingOlder} onclick={loadOlderRuns}>
+      {loadingOlder ? 'Loading older runs…' : historyError ? 'Retry loading older runs' : 'Load older runs'}
+    </button>
+  {/if}
+{/snippet}
 
 {#snippet statusPill(run: Run)}
   <span class="pill dot" class:amber={run.status === 'paused' || needsAttention(run)}
@@ -705,7 +759,7 @@
         <div class="start-feed blocked">
           {#if reviewError}
             <p role="alert">{reviewError}</p>
-            {#if !replay}<button type="button" class="text-action" onclick={() => window.dispatchEvent(new Event('open-provider-settings'))}>Open Settings</button>{/if}
+            {#if !replay}<button type="button" class="text-action" onclick={openProviderSettings}>Open Settings</button>{/if}
             <button type="button" class="text-action" onclick={reviewDraft}>Retry review</button>
           {:else}<p role="status">Checking the strategy and feed…</p>{/if}
         </div>
@@ -1088,6 +1142,7 @@
   <p>{selectedId ? `Run #${selectedId} could not be found.` : 'This page could not be found.'} <a href="/deploy" onclick={follow}>Back to Deploy</a></p>
 {:else if view === 'orders'}
   <PaperOrderbook {runs} />
+  {@render olderRunsControl()}
 {:else}
     <section class="card" id="paper-account">
       <div class="paper-account-heading">
@@ -1125,11 +1180,14 @@
     <div class="run-summary" aria-label="Paper run counts">
       {#each runFilters as filter (filter)}
         <button class="status-metric" type="button" aria-pressed={appliedFilter === filter} onclick={() => { runFilter = filter }}>
-          <span>{filter}</span><strong>{runs.filter(run => matches(run, filter)).length}</strong>
+          <span>{filter === 'All deployments' && olderBefore != null ? 'All shown' : filter}</span><strong>{runs.filter(run => matches(run, filter)).length}</strong>
         </button>
       {/each}
     </div>
-    {@render runTable(appliedFilter, visibleRuns)}
+    {@render runTable(appliedFilter === 'All deployments' && olderBefore != null ? 'Deployments shown' : appliedFilter, visibleRuns)}
+    {#if appliedFilter === 'Completed' || appliedFilter === 'All deployments'}
+      {@render olderRunsControl()}
+    {/if}
     {#if otherRetained.length}
       <section id="retained-runs" aria-label="Retained positions">
         <h2>Retained positions</h2>

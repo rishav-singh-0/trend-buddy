@@ -200,10 +200,25 @@ async fn capabilities() -> Result<Json<Value>, ApiError> {
     })))
 }
 
-async fn list(State(pool): State<PgPool>) -> Result<Json<Vec<Run>>, ApiError> {
+const MAX_LIST_LIMIT: u32 = 50;
+
+#[derive(Deserialize)]
+struct ListQuery {
+    limit: Option<u32>,
+}
+
+async fn list(
+    State(pool): State<PgPool>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<Vec<Run>>, ApiError> {
+    let limit = query.limit.unwrap_or(MAX_LIST_LIMIT).clamp(1, MAX_LIST_LIMIT);
     let runs = sqlx::query_as(
-        "SELECT id, created_at, status, inputs - 'observations' AS inputs, build, result - 'coverage' - 'equity' AS result, error FROM backtests ORDER BY id DESC LIMIT 50",
-    ).fetch_all(&pool).await.map_err(database_error)?;
+        "SELECT id, created_at, status, inputs - 'observations' AS inputs, build, result - 'coverage' - 'equity' AS result, error FROM backtests ORDER BY id DESC LIMIT $1",
+    )
+    .bind(i64::from(limit))
+    .fetch_all(&pool)
+    .await
+    .map_err(database_error)?;
     Ok(Json(runs))
 }
 

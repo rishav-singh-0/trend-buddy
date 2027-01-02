@@ -2,7 +2,7 @@
   import { onMount, type Snippet } from 'svelte'
   import type { ProviderSettings } from './provider-settings'
   import WorkspaceIcons from './WorkspaceIcons.svelte'
-  import { needsFeedReview, type FeedStatus, type RunStatus } from './paper-runs'
+  import { needsFeedReview, type DashboardRun, type PaperRunsResponse } from './paper-runs'
 
   let { page, section, authenticated, onSignedOut, account, children }: {
     page: string
@@ -10,7 +10,14 @@
     authenticated: boolean
     onSignedOut: () => void
     account: Snippet
-    children: Snippet<[ProviderSettings | null | undefined]>
+    children: Snippet<[{
+      providers: ProviderSettings | null | undefined
+      paperRuns: PaperRunsResponse | undefined
+      paperError: boolean
+      loadPaperRuns: () => Promise<void>
+      publishPaperRuns: (result: PaperRunsResponse | undefined, failed: boolean) => void
+      openProviderSettings: () => void
+    }]>
   } = $props()
 
   const navigation = [
@@ -25,7 +32,6 @@
   const alertsKey = 'trend-buddy-paper-alerts'
   const media = matchMedia('(prefers-color-scheme: dark)')
   type Theme = 'system' | 'light' | 'dark'
-  type AlertRun = { id: number; status: RunStatus; feedStatus: FeedStatus; orders: { id: number; status: string }[] }
   type Menu = 'notifications' | 'settings'
   type Broker = 'connected' | 'disconnected' | 'unconfigured' | 'unavailable' | 'loading'
   let theme = $state<Theme>('system')
@@ -36,9 +42,10 @@
   let tools = $state<HTMLDivElement>()
   let notifications = $state<HTMLButtonElement>()
   let settings = $state<HTMLButtonElement>()
-  let alerts = $state<AlertRun[]>([])
-  let alertsLoaded = $state(false)
-  let alertError = $state(false)
+  let paperRuns = $state.raw<PaperRunsResponse>()
+  let paperError = $state(false)
+  let paperRequest: AbortController | undefined
+  let alerts = $derived(paperRuns?.runs.filter(run => needsFeedReview(run) || run.status === 'closing' && run.feedStatus === 'exhausted') ?? [])
   let seen = $state<string[]>([])
   let broker = $state<Broker>('loading')
   let brokerError = $state('')
@@ -94,8 +101,9 @@
   }
   const liveMode = new URLSearchParams(location.search).get('mode') === 'live'
   let live = $derived(section === 'Deploy' && liveMode)
+  let paperDeploy = $derived(section === 'Deploy' && !live)
 
-  const alertKey = (run: AlertRun) => `${run.id}:${run.feedStatus}:${run.orders.at(-1)?.id ?? ''}`
+  const alertKey = (run: DashboardRun) => `${run.id}:${run.feedStatus}:${run.orders.at(-1)?.id ?? ''}`
   let unread = $derived(alerts.filter(run => !seen.includes(alertKey(run))).length)
 
   function readPreference(key: string) {
@@ -115,14 +123,12 @@
   }
   onMount(() => {
     loadPreferences()
-    window.addEventListener('open-provider-settings', openProviderSettings)
     const syncMedia = () => { systemDark = media.matches }
     media.addEventListener('change', syncMedia)
     window.addEventListener('storage', loadPreferences)
     return () => {
       media.removeEventListener('change', syncMedia)
       window.removeEventListener('storage', loadPreferences)
-      window.removeEventListener('open-provider-settings', openProviderSettings)
     }
   })
   $effect(() => {
@@ -133,8 +139,11 @@
     const request = new AbortController()
     void loadBroker(request.signal)
     void loadProviders(request.signal)
-    void loadAlerts(request.signal)
-    return () => request.abort()
+    if (!paperDeploy) void loadPaperRuns()
+    return () => {
+      request.abort()
+      paperRequest?.abort()
+    }
   })
 
   async function loadBroker(signal?: AbortSignal) {
@@ -150,19 +159,24 @@
     }
   }
 
-  async function loadAlerts(signal?: AbortSignal) {
-    alertError = false
+  async function loadPaperRuns() {
+    paperRequest?.abort()
+    const { signal } = paperRequest = new AbortController()
+    paperError = false
     try {
       const response = await fetch('/api/paper-runs', { signal, cache: 'no-store' })
       if (response.status === 401) onSignedOut()
       if (!response.ok) throw new Error()
-      const { runs }: { runs: AlertRun[] } = await response.json()
-      if (signal?.aborted) return
-      alerts = runs.filter(run => needsFeedReview(run) || run.status === 'closing' && run.feedStatus === 'exhausted')
-      alertsLoaded = true
+      const result: PaperRunsResponse = await response.json()
+      if (!signal.aborted) paperRuns = result
     } catch {
-      if (!signal?.aborted) alertError = true
+      if (!signal.aborted) paperError = true
     }
+  }
+
+  function publishPaperRuns(result: PaperRunsResponse | undefined, failed: boolean) {
+    paperRuns = result
+    paperError = failed
   }
 
   async function changeBroker() {
@@ -264,10 +278,10 @@
                     {/each}
                   </div>
                 {:else}
-                  <p role="status">{alertError ? 'Notifications are unavailable.' : alertsLoaded ? 'No notifications.' : 'Loading notifications…'}</p>
+                  <p role="status">{paperError ? 'Notifications are unavailable.' : paperRuns ? 'No notifications.' : 'Loading notifications…'}</p>
                 {/each}
                 <footer>
-                  {#if alertError}<button class="text-action" type="button" onclick={() => loadAlerts()}>Retry</button>{/if}
+                  {#if paperError && !paperDeploy}<button class="text-action" type="button" onclick={loadPaperRuns}>Retry</button>{/if}
                   {#if unread}<button class="text-action" type="button" onclick={markRead}>Mark all as read</button>{/if}
                 </footer>
               </section>
@@ -334,7 +348,7 @@
         {/if}
       </header>
       <main class="content workspace-content" id="workspace-main" aria-label={page}>
-        {@render children(confirmedProviders)}
+        {@render children({ providers: confirmedProviders, paperRuns, paperError, loadPaperRuns, publishPaperRuns, openProviderSettings })}
       </main>
     </div>
   </div>

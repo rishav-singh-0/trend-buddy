@@ -1,12 +1,11 @@
 <script lang="ts">
-  import type { ProviderSettings } from './provider-settings'
-  import { untrack } from 'svelte'
+  import { onMount } from 'svelte'
   import HoldingsChart from './HoldingsChart.svelte'
   import PortfolioPositions from './PortfolioPositions.svelte'
   import { assets, horizons, brokerHoldingQuantity, holdingsView, type Asset, type Basis, type BrokerHolding, type Filters, type PortfolioSnapshot } from './holdings'
   import { marketDate } from './market-data'
 
-  let { totals = false, onSignedOut, providers }: { totals?: boolean; onSignedOut: () => void; providers: ProviderSettings | null | undefined } = $props()
+  let { totals = false, onSignedOut }: { totals?: boolean; onSignedOut: () => void } = $props()
   type BrokerHoldings = {
     broker: string
     fetchedAt: string
@@ -59,19 +58,7 @@
     const stocks = view.stocks.filter(stock => stock.cap === name)
     return { name, stocks, value: stocks.reduce((sum, stock) => sum + stock.value, 0), color: tones[index] }
   }))
-  let request: AbortController | undefined
-
-  async function load(choice: ProviderSettings['broker']) {
-    request?.abort()
-    const controller = request = new AbortController()
-    const { signal } = controller
-    cancelSnapshotRead()
-    snapshots = []
-    savedDates = []
-    accountId = undefined
-    source = undefined
-    pending = true
-    unavailable = ''
+  async function load(signal: AbortSignal) {
     try {
       const [response, classifications] = await Promise.all([
         fetch('/api/broker/zerodha/holdings', { cache: 'no-store', signal }),
@@ -164,17 +151,11 @@
     dialog.close()
   }
 
-  $effect(() => {
-    const settings = providers
-    if (settings === undefined) return
-    if (settings === null) {
-      unavailable = 'Could not load the portfolio snapshot.'
-      pending = false
-      return
-    }
-    untrack(() => { void load(settings.broker) })
+  onMount(() => {
+    const request = new AbortController()
+    void load(request.signal)
     return () => {
-      request?.abort()
+      request.abort()
       cancelSnapshotRead()
     }
   })

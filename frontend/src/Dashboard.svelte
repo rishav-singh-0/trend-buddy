@@ -1,29 +1,22 @@
 <script lang="ts">
-  import type { ProviderSettings } from './provider-settings'
   import { onMount } from 'svelte'
   import Holdings from './Holdings.svelte'
   import PaperOrderbook from './PaperOrderbook.svelte'
   import { backtestRequest, backtestStatuses, inr, isBacktestActive, runUrl, type Run as BacktestRun } from './backtests'
   import type { Catalog } from './strategy-settings'
-  import { isActive, needsFeedReview, paperMoney, strategyLabels, type FeedStatus, type OrderRun, type RunStatus } from './paper-runs'
+  import { isActive, needsFeedReview, paperMoney, strategyLabels, type DashboardRun, type PaperRunsResponse } from './paper-runs'
 
-  type Run = OrderRun & {
-    status: RunStatus
-    feedStatus: FeedStatus
-    allocationPaise: number
-    availablePaise: number
-    blockedPaise: number
-    realizedPnlPaise: number
-    unrealizedPnlPaise: number
-    events: { kind: string }[]
-  }
   const labels = { running: 'Running', paused: 'Paused', closing: 'Closing' }
   const pnl = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', signDisplay: 'exceptZero' })
-  let { onSignedOut, providers }: { onSignedOut: () => void; providers: ProviderSettings | null | undefined } = $props()
-  let runs = $state.raw<Run[]>()
-  let pending = $state(true)
-  let failed = $state(false)
-  let interrupted = $state(false)
+  let { onSignedOut, paperRuns, paperError, loadPaperRuns }: {
+    onSignedOut: () => void
+    paperRuns: PaperRunsResponse | undefined
+    paperError: boolean
+    loadPaperRuns: () => Promise<void>
+  } = $props()
+  let runs = $derived(paperRuns?.runs)
+  let pending = $derived(!paperRuns && !paperError)
+  let interrupted = $derived(paperRuns?.playback.status === 'interrupted')
   let active = $derived(runs?.filter(isActive) ?? [])
   let issues = $derived(active.filter(run => needsFeedReview(run) || run.status === 'closing' && run.feedStatus === 'exhausted'))
   const request = new AbortController()
@@ -37,8 +30,8 @@
     clearTimeout(backtestTimer)
     backtestError = false
     try {
-      const list = await backtestRequest<BacktestRun[]>('', request.signal, onSignedOut)
-      if (!request.signal.aborted) backtests = list.slice(0, 5)
+      const list = await backtestRequest<BacktestRun[]>('?limit=5', request.signal, onSignedOut)
+      if (!request.signal.aborted) backtests = list
     } catch {
       if (!request.signal.aborted) backtestError = true
     } finally {
@@ -57,7 +50,7 @@
     }
   }
 
-  function affectedOrders(run: Run) {
+  function affectedOrders(run: DashboardRun) {
     const pending = run.orders.filter(order => order.status === 'pending')
     if (pending.length) return pending
     const reconciliation = run.events.findLastIndex(({ kind }) => kind === 'feedReconciled')
@@ -68,26 +61,7 @@
     return sale ? [sale] : []
   }
 
-  async function load() {
-    pending = true
-    failed = false
-    try {
-      const response = await fetch('/api/paper-runs', { signal: request.signal, cache: 'no-store' })
-      if (response.status === 401) onSignedOut()
-      if (!response.ok) throw new Error()
-      const result = await response.json()
-      if (request.signal.aborted) return
-      runs = result.runs
-      interrupted = result.playback.status === 'interrupted'
-    } catch {
-      if (!request.signal.aborted) failed = true
-    } finally {
-      pending = false
-    }
-  }
-
   onMount(() => {
-    void load()
     void loadBacktests()
     void loadCatalog()
     return () => {
@@ -98,7 +72,7 @@
 </script>
 
 <h1>Dashboard</h1>
-<Holdings totals {onSignedOut} {providers} />
+<Holdings totals {onSignedOut} />
 <div class="grid">
   <PaperOrderbook {runs} dashboard loading={pending} />
   <section class="card" style:--span={5} aria-labelledby="deployed-strategies">
@@ -114,7 +88,7 @@
           <div><strong class="amount">{pnl.format((run.realizedPnlPaise + run.unrealizedPnlPaise) / 100)}</strong>
             <span class="pill" class:green={run.status === 'running'} class:amber={run.status !== 'running'}>{labels[run.status]}</span></div>
         </div>
-      {:else}<p class="status-empty" role="status">{pending ? 'Loading paper runs…' : failed ? 'Paper runs are unavailable.' : 'No active paper runs.'}</p>{/each}
+      {:else}<p class="status-empty" role="status">{pending ? 'Loading paper runs…' : paperError ? 'Paper runs are unavailable.' : 'No active paper runs.'}</p>{/each}
     </div>
     {#if interrupted || issues.length}
       <div class="notice-item">
@@ -130,7 +104,7 @@
       </div>
     {/if}
     <div class="card-actions"><a class="text-action" href="/deploy">Open paper account <span aria-hidden="true">›</span></a>
-      {#if failed}<button class="text-action" type="button" onclick={load}>Retry</button>{/if}
+      {#if paperError}<button class="text-action" type="button" onclick={loadPaperRuns}>Retry</button>{/if}
     </div>
   </section>
 </div>

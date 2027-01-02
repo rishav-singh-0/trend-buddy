@@ -119,7 +119,7 @@
   </main>
 {:else}
   <WorkspaceShell {page} {section} authenticated={!!session} onSignedOut={expireSession} account={accountControls}>
-    {#snippet children(providers)}
+    {#snippet children({ providers, paperRuns, paperError, loadPaperRuns, publishPaperRuns, openProviderSettings })}
       {#if signOutError}<p class="card warning" role="alert">Could not sign out. Try again.</p>{/if}
       {#if !session}
         <section class="card" aria-label="Workspace access">
@@ -131,10 +131,10 @@
           {/if}
         </section>
       {:else if dashboard}
-        <Dashboard {providers} onSignedOut={expireSession} />
+        <Dashboard {paperRuns} {paperError} {loadPaperRuns} onSignedOut={expireSession} />
       {:else if portfolio}
         <h1>Portfolio</h1>
-        <Holdings {providers} onSignedOut={expireSession} />
+        <Holdings onSignedOut={expireSession} />
       {:else if strategies}
         <Strategies onSignedOut={expireSession} />
       {:else if setup}
@@ -142,7 +142,7 @@
       {:else if backtests}
         <Backtests onSignedOut={expireSession} />
       {:else if deploy}
-        <PaperPanel {providers} onSignedOut={expireSession} />
+        <PaperPanel {providers} {openProviderSettings} {publishPaperRuns} onSignedOut={expireSession} />
       {:else}
         <h1>Page unavailable</h1>
         <p>Open an available page from the workspace navigation.</p>

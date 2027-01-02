@@ -33,6 +33,19 @@ export type PaperOrder = {
 
 export type OrderRun = { id: number; strategy: string; instrument: string; orders: PaperOrder[] }
 
+export type DashboardRun = OrderRun & {
+  status: RunStatus
+  feedStatus: FeedStatus
+  allocationPaise: number
+  availablePaise: number
+  blockedPaise: number
+  realizedPnlPaise: number
+  unrealizedPnlPaise: number
+  events: { kind: string }[]
+}
+
+export type PaperRunsResponse = { runs: DashboardRun[]; playback: { status: PlaybackStatus } }
+
 export function paperDate(timestamp: string) {
   return new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit',

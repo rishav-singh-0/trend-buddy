@@ -27,6 +27,119 @@ test('workspace: Market Data is no longer a standalone page', async ({ page, req
   expect((await request.get('/market-data')).status()).toBe(404)
 })
 
+test('workspace: Deploy refreshes live paper runs and loads older orders', async ({ page }) => {
+  await page.clock.install()
+  const account = { cashPaise: 100000, blockedPaise: 0, availablePaise: 100000 }
+  const playback = { status: 'ready', cursor: 0, frameCount: 0 }
+  const run = {
+    id: 42, strategy: 'recorded-infosys-entry-v1', instrument: 'INFY.NSE',
+    status: 'running', incoming: true, strategyActive: true, orders: [], events: [],
+  }
+  let marketOpen = false
+  let interrupted = false
+  let overviewReads = 0
+  await page.route(/\/api\/paper-runs(?:\?.*)?$/, route => {
+    const before = new URL(route.request().url()).searchParams.get('before')
+    if (before) {
+      expect(before).toBe('42')
+      return route.fulfill({ json: {
+        account, playback, olderBefore: null,
+        runs: [{
+          ...run, id: 7, status: 'squaredOff', strategyActive: false, feedStatus: 'exhausted',
+          orders: [{ id: 9, side: 'buy', status: 'filled', requestedShares: 1, fills: [], filledShares: 1 }],
+        }],
+      } })
+    }
+    overviewReads++
+    return route.fulfill({ json: {
+      account, playback, olderBefore: 42,
+      runs: [{ ...run, feedStatus: interrupted ? 'interrupted' : marketOpen ? 'available' : 'waitingForMarket' }],
+    } })
+  })
+  await page.goto('/deploy')
+  const deploy = page.getByRole('main')
+  await expect(deploy.getByText('Waiting for market open').first()).toBeVisible()
+  expect(overviewReads).toBe(1)
+  marketOpen = true
+  await page.clock.runFor(4000)
+  await expect(deploy.getByText('Waiting for market open')).toHaveCount(0)
+  interrupted = true
+  await page.clock.runFor(4000)
+  await page.getByRole('button', { name: 'Notifications, 1 unread' }).click()
+  await expect(page.getByText('Paper run #42 needs review')).toBeVisible()
+  await page.getByRole('button', { name: 'Notifications, 1 unread' }).click()
+
+  await deploy.getByRole('button', { name: /All shown/ }).click()
+  await deploy.getByRole('button', { name: 'Load older runs' }).click()
+  await expect(deploy.getByRole('link', { name: /Run #7/ })).toBeVisible()
+  await expect(deploy.getByRole('button', { name: /All deployments/ })).toBeVisible()
+  await deploy.getByRole('tab', { name: 'Orderbook' }).click()
+  await expect(deploy.getByRole('link', { name: 'Open order #9 in run #7' })).toBeVisible()
+})
+
+test('workspace: a completed soft close stops refreshing even while playback is available', async ({ page }) => {
+  await page.clock.install()
+  let reads = 0
+  await page.route('**/api/paper-runs', route => {
+    reads++
+    return route.fulfill({ json: {
+      account: { cashPaise: 100000, blockedPaise: 0, availablePaise: 100000 },
+      playback: { status: 'available', cursor: 1, frameCount: 10 },
+      runs: [{
+        id: 42, strategy: 'recorded-infosys-entry-v1', instrument: 'INFY.NSE',
+        status: 'softClosed', feedStatus: 'available', positionShares: 2, blockedPaise: 0,
+        orders: [], events: [],
+      }],
+    } })
+  })
+  await page.goto('/deploy/runs/42/close?action=softClose')
+  await expect(page.getByText('Soft close complete. 2 shares retained.')).toBeVisible()
+  await page.clock.runFor(5000)
+  expect(reads).toBe(1)
+  await page.goto('/deploy/runs/42/close?action=squareOff')
+  await expect(page.getByText('Reviewing square-off of retained shares.')).toBeVisible()
+  const refreshed = page.waitForResponse('**/api/paper-runs')
+  await page.clock.runFor(1000)
+  await refreshed
+  expect(reads).toBe(3)
+})
+
+test('workspace: Dashboard shares paper runs with notifications and requests five backtests', async ({ page }) => {
+  let paperRequests = 0
+  await page.route('**/api/paper-runs', route => {
+    paperRequests++
+    if (paperRequests === 1) return route.fulfill({ status: 502 })
+    return route.fulfill({ json: {
+      playback: { status: 'interrupted' },
+      runs: [{
+        id: 42, strategy: 'recorded-infosys-entry-v1', instrument: 'INFY.NSE',
+        status: 'running', feedStatus: 'interrupted', orders: [], events: [],
+        allocationPaise: 100000, availablePaise: 100000, blockedPaise: 0,
+        realizedPnlPaise: 0, unrealizedPnlPaise: 0,
+      }],
+    } })
+  })
+  await page.route('**/api/settings/providers', route => route.fulfill({ status: 502 }))
+  await page.route('**/api/broker/zerodha/holdings', route => route.fulfill({ json: {
+    broker: 'Zerodha', fetchedAt: '2026-11-30T10:00:00Z', cached: false, holdings: [],
+  } }))
+  await page.route('**/api/broker/portfolio/classifications', route => route.fulfill({ json: { instruments: {} } }))
+
+  const list = page.waitForResponse(response => new URL(response.url()).pathname === '/api/backtests')
+  await page.goto('/')
+  expect(new URL((await list).url()).searchParams.get('limit')).toBe('5')
+  await expect(page.getByText('Portfolio totals ·', { exact: false })).toBeVisible()
+  await expect(page.getByText('Paper runs are unavailable.')).toBeVisible()
+  expect(paperRequests).toBe(1)
+  await page.getByRole('button', { name: 'Notifications', exact: true }).click()
+  await expect(page.getByText('Notifications are unavailable.')).toBeVisible()
+  const notifications = page.getByRole('region', { name: 'Notifications' })
+  await notifications.getByRole('button', { name: 'Retry' }).click()
+  await expect(notifications.getByText('Paper run #42 needs review')).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Infosys recorded entry v1' })).toBeVisible()
+  expect(paperRequests).toBe(2)
+})
+
 test('workspace: Portfolio lists pledged shares and Coin fund units', async ({ page }) => {
   const holding = { quantity: 0, t1Quantity: 0, usedQuantity: 0, averagePrice: 10, lastPrice: 100 }
   await page.route(/\/api\/broker\/zerodha(?:-kite-cli)?\/holdings$/, route => route.fulfill({ json: {

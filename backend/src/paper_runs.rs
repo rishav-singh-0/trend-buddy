@@ -614,10 +614,17 @@ impl Playback {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct RunsResponse {
     account: Account,
     playback: PlaybackView,
     runs: Vec<Run>,
+    older_before: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct RunsQuery {
+    before: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -690,31 +697,39 @@ impl AccountState {
         run.view.net_cash_movement_paise = run.cash_delta_paise;
     }
 
-    fn list(mut self) -> RunsResponse {
+    fn list(self) -> RunsResponse {
+        self.page(None)
+    }
+
+    fn page(mut self, before: Option<i64>) -> RunsResponse {
         let account = self.balance();
-        let first = self.runs.len().saturating_sub(RETAINED_LIST_LIMIT);
-        let visible: Vec<_> = (0..self.runs.len())
-            .rev()
-            .filter(|&index| {
-                let run = &self.runs[index];
-                index >= first || run.active() || run.view.position_shares > 0
-            })
-            .collect();
-        for index in visible {
-            self.update_view_balances(index, account.available_paise);
+        let end = before.map_or(self.runs.len(), |id| {
+            self.runs.partition_point(|run| run.view.id < id)
+        });
+        let first = end.saturating_sub(RETAINED_LIST_LIMIT);
+        let older_before = (first > 0).then(|| self.runs[first].view.id);
+        let visible = |index: usize, run: &StoredRun| {
+            index >= first || (before.is_none() && (run.active() || run.view.position_shares > 0))
+        };
+        for index in 0..end {
+            if visible(index, &self.runs[index]) {
+                self.update_view_balances(index, account.available_paise);
+            }
         }
         let runs = self
             .runs
             .into_iter()
+            .take(end)
             .enumerate()
             .rev()
-            .filter(|(index, run)| *index >= first || run.active() || run.view.position_shares > 0)
+            .filter(|(index, run)| visible(*index, run))
             .map(|(_, run)| run.view)
             .collect();
         RunsResponse {
             account,
             playback: self.playback.view(),
             runs,
+            older_before,
         }
     }
 
@@ -1223,27 +1238,48 @@ pub(crate) fn routes(pool: PgPool) -> Router {
 
 async fn load(pool: &PgPool) -> anyhow::Result<(Transaction<'_, Postgres>, AccountState)> {
     let mut tx = pool.begin().await?;
+    let (initial_cash, playback) = lock_account(&mut tx).await?;
+    let state = load_runs(&mut tx, initial_cash, playback).await?;
+    Ok((tx, state))
+}
+
+async fn lock_account(tx: &mut PgConnection) -> anyhow::Result<(i64, Playback)> {
     let (initial_cash, playback): (i64, String) = sqlx::query_as(
         "SELECT initial_cash_paise, playback::text FROM paper_account WHERE id FOR UPDATE",
     )
-    .fetch_one(&mut *tx)
+    .fetch_one(tx)
     .await?;
-    let playback: Playback = serde_json::from_str(&playback)?;
+    Ok((initial_cash, serde_json::from_str(&playback)?))
+}
+
+async fn load_runs(
+    tx: &mut PgConnection,
+    initial_cash: i64,
+    playback: Playback,
+) -> anyhow::Result<AccountState> {
     let states: Vec<String> = sqlx::query_scalar("SELECT state::text FROM paper_runs ORDER BY id")
-        .fetch_all(&mut *tx)
+        .fetch_all(tx)
         .await?;
     let runs = states
         .iter()
         .map(|state| serde_json::from_str(state))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok((
-        tx,
-        AccountState {
-            initial_cash,
-            playback,
-            runs,
-        },
-    ))
+    Ok(AccountState { initial_cash, playback, runs })
+}
+
+async fn read_account(pool: &PgPool) -> anyhow::Result<AccountState> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let (initial_cash, playback): (i64, String) = sqlx::query_as(
+        "SELECT initial_cash_paise, playback::text FROM paper_account WHERE id",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let state = load_runs(&mut tx, initial_cash, serde_json::from_str(&playback)?).await?;
+    tx.commit().await?;
+    Ok(state)
 }
 
 async fn save(tx: &mut PgConnection, run: &StoredRun) -> anyhow::Result<()> {
@@ -1298,19 +1334,18 @@ async fn reset_playback(State(pool): State<PgPool>) -> Result<Json<RunsResponse>
     Ok(Json(state.list()))
 }
 
-async fn list(State(pool): State<PgPool>) -> Result<Json<RunsResponse>, ApiError> {
-    let (tx, state) = load(&pool).await?;
-    tx.commit().await?;
-    Ok(Json(state.list()))
+async fn list(
+    State(pool): State<PgPool>,
+    Query(query): Query<RunsQuery>,
+) -> Result<Json<RunsResponse>, ApiError> {
+    Ok(Json(read_account(&pool).await?.page(query.before)))
 }
 
 async fn detail(
     State(pool): State<PgPool>,
     Path(id): Path<i64>,
 ) -> Result<Json<RunResponse>, ApiError> {
-    let (tx, state) = load(&pool).await?;
-    tx.commit().await?;
-    Ok(Json(state.one(id)?))
+    Ok(Json(read_account(&pool).await?.one(id)?))
 }
 
 fn validate_allocation(amount: i64, initial_cash: i64) -> Result<(), ApiError> {
@@ -2041,7 +2076,29 @@ pub(crate) async fn start_worker(pool: PgPool, broker: Option<Arc<Zerodha>>) -> 
 }
 
 async fn tick(pool: &PgPool) -> anyhow::Result<()> {
-    let (mut tx, mut state) = load(pool).await?;
+    let mut tx = pool.begin().await?;
+    let (initial_cash, playback) = lock_account(&mut tx).await?;
+    if !playback.started || playback.interrupted || !playback.matches_current() {
+        tx.commit().await?;
+        return Ok(());
+    }
+    // A conservative check under the account lock; advance still validates each recording pin.
+    let eligible: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT FROM paper_runs
+             WHERE state #>> '{view,feedStatus}' = 'available'
+               AND (state #>> '{view,status}' IN ('running', 'closing')
+                    OR (state #>> '{view,status}' = 'paused'
+                        AND state #>> '{view,orders,-1,status}' = 'pending'))
+         )",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if !eligible {
+        tx.commit().await?;
+        return Ok(());
+    }
+    let mut state = load_runs(&mut tx, initial_cash, playback).await?;
     let cursor = state.playback.cursor;
     let changed = state.advance()?;
     let dirty = cursor != state.playback.cursor || !changed.is_empty();
@@ -2178,6 +2235,34 @@ mod tests {
             },
             runs,
         }
+    }
+
+    #[test]
+    fn paper_history_pages_keep_old_open_runs_in_the_overview() {
+        let state = || {
+            account(
+                (1..=60)
+                    .map(|id| {
+                        let mut run = test_run(Strategy::EntryOne);
+                        run.view.id = id;
+                        if id != 2 {
+                            run.view.status = RunStatus::SquaredOff;
+                        }
+                        run
+                    })
+                    .collect(),
+            )
+        };
+        let ids = |page: &RunsResponse| page.runs.iter().map(|run| run.id).collect::<Vec<_>>();
+        let recent = state().list();
+        assert_eq!(ids(&recent), (36..=60).rev().chain([2]).collect::<Vec<_>>());
+        assert_eq!(recent.older_before, Some(36));
+        let older = state().page(recent.older_before);
+        assert_eq!(ids(&older), (11..=35).rev().collect::<Vec<_>>());
+        assert_eq!(older.older_before, Some(11));
+        let oldest = state().page(older.older_before);
+        assert_eq!(ids(&oldest), (1..=10).rev().collect::<Vec<_>>());
+        assert_eq!(oldest.older_before, None);
     }
 
     fn action(run: &mut StoredRun, action: Action) -> bool {
