@@ -526,6 +526,7 @@ async fn tick(
 
     let (mut tx, mut state) = load(pool).await?;
     let mut remaining = BTreeMap::new();
+    let mut matcher = Matcher::default();
     for index in 0..state.runs.len() {
         let run = &state.runs[index];
         let Some(key) = run.live_key.as_ref().filter(|key| keys.contains(*key)) else {
@@ -635,6 +636,7 @@ async fn tick(
                 book,
                 remaining.entry(key).or_insert(book),
                 spendable,
+                &mut matcher,
             )?;
         } else {
             run.mark(book.bid_paise, frame.time);
