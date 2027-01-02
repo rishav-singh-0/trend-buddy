@@ -652,6 +652,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn incoming_paper_streams_are_partitioned_before_subscription() {
+        let keys = [
+            "NSE:INFY:408065",
+            "NSE_EQ|INE009A01021",
+            "INFY.NSE",
+            "INFY.NS",
+            "recording:INFY",
+        ];
+        for (feed, expected) in [(Feed::Kite, keys[0]), (Feed::Upstox, keys[1])] {
+            let eligible: Vec<_> = keys.into_iter().filter(|key| feed.owns(key)).collect();
+            assert_eq!(eligible, [expected]);
+        }
+    }
+
+    #[test]
     fn closing_auction_is_not_an_executable_continuous_book() -> anyhow::Result<()> {
         let state: MarketStatus = serde_json::from_value(serde_json::json!({
             "exchange": "NSE", "status": "NORMAL_OPEN",
