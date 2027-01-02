@@ -637,6 +637,7 @@ async fn tick(
             close_only: false,
             close_paise: close,
         };
+        let prior_position = run.view.position_shares;
         let cursor = run.cursor;
         if run.view.status != RunStatus::Paused || run.pending() {
             run.apply_frame(
@@ -653,7 +654,14 @@ async fn tick(
         } else {
             run.mark(book.bid_paise, frame.time);
         }
-        save(&mut tx, run).await?;
+        if run.view.position_shares != prior_position {
+            for changed in state.reconcile_charges()? {
+                if changed != index {
+                    save(&mut tx, &state.runs[changed]).await?;
+                }
+            }
+        }
+        save(&mut tx, &state.runs[index]).await?;
     }
     tx.commit().await?;
     *runtime = matcher;
