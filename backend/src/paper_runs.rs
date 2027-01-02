@@ -2425,7 +2425,11 @@ impl AccountState {
             }
             return Ok(changed);
         }
-        runtime.retain(&self.runs)?;
+        runtime.retain(
+            self.runs
+                .iter()
+                .filter(|run| run.live_key.is_none() && run.can_consume(set)),
+        )?;
         runtime.matcher.next_frame();
         let mut books = BTreeMap::new();
         for run_index in 0..self.runs.len() {
@@ -2632,7 +2636,7 @@ mod tests {
         };
         for (minute, price) in [(0, 100), (1, 90), (3, 110), (4, 90), (5, 110)] {
             if minute == 3 {
-                runtime.retain(&[])?;
+                runtime.retain([])?;
                 run.view.id = 3;
             }
             let frame = Frame {
@@ -2643,6 +2647,7 @@ mod tests {
                 close_only: false,
                 close_paise: Some(price),
             };
+            runtime.retain([&run])?;
             run.apply_frame(
                 &frame,
                 minute as usize,
@@ -2747,6 +2752,7 @@ mod tests {
                         .contains("Missing deployment plan")
                 );
             }
+            runtime.retain([&short, &run])?;
             short.apply_frame(
                 frame,
                 i,

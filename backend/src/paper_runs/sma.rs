@@ -1,9 +1,7 @@
 //! One native trader per feed, isolated from Tokio thread migration.
 //! Paper risk and execution consume only the current callback's decision.
 use std::{
-    cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
-    rc::Rc,
+    collections::{BTreeMap, HashSet},
     sync::mpsc,
 };
 
@@ -11,7 +9,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use nautilus_backtest::{config::BacktestEngineConfig, engine::BacktestEngine};
 use nautilus_common::{
-    actor::DataActor,
+    actor::{DataActor, registry::try_get_actor_unchecked},
     msgbus::{self, switchboard::get_bars_topic},
 };
 use nautilus_model::{
@@ -37,7 +35,7 @@ pub(super) struct Runtime {
 
 enum Command {
     Evaluate(Request),
-    Retain(BTreeSet<i64>),
+    Retain(BTreeMap<i64, BarType>),
 }
 
 struct Request {
@@ -50,26 +48,34 @@ struct Request {
 }
 
 impl Runtime {
-    pub fn retain(&self, runs: &[super::StoredRun]) -> Result<()> {
-        if let Some(tx) = &self.signals {
-            let active = runs
-                .iter()
-                .filter(|run| run.strategy_active())
-                .map(|run| run.view.id)
-                .collect();
-            tx.send(Command::Retain(active))
+    pub fn retain<'a>(
+        &mut self,
+        runs: impl IntoIterator<Item = &'a super::StoredRun>,
+    ) -> Result<()> {
+        let active: BTreeMap<_, _> = runs
+            .into_iter()
+            .filter(|run| {
+                run.view.status == super::RunStatus::Running
+                    && run.view.strategy.compiled().is_some()
+                    && run.has_build()
+                    && !matches!(
+                        run.view.feed_status,
+                        super::FeedStatus::Interrupted
+                            | super::FeedStatus::AwaitingReview
+                            | super::FeedStatus::Exhausted
+                    )
+            })
+            .filter_map(|run| Some((run.view.id, kind(run).ok()?)))
+            .collect();
+        if !active.is_empty() || self.signals.is_some() {
+            self.worker()?
+                .send(Command::Retain(active))
                 .map_err(|_| anyhow::anyhow!("Paper SMA worker stopped"))?;
         }
         Ok(())
     }
 
-    pub fn evaluate(
-        &mut self,
-        run: &super::StoredRun,
-        config: CloseRun,
-        close: Close,
-        published: DateTime<Utc>,
-    ) -> Result<CloseDecision> {
+    fn worker(&mut self) -> Result<&mpsc::Sender<Command>> {
         if self.signals.is_none() {
             let (tx, rx) = mpsc::channel::<Command>();
             std::thread::Builder::new()
@@ -81,15 +87,19 @@ impl Runtime {
                 })?;
             self.signals = Some(tx);
         }
+        Ok(self.signals.as_ref().unwrap())
+    }
+
+    pub fn evaluate(
+        &mut self,
+        run: &super::StoredRun,
+        config: CloseRun,
+        close: Close,
+        published: DateTime<Utc>,
+    ) -> Result<CloseDecision> {
         let (response, rx) = mpsc::channel();
-        let bar_type = BarType::new(
-            run.view.instrument.parse()?,
-            BarSpecification::new(1, BarAggregation::Minute, PriceType::Last),
-            AggregationSource::External,
-        );
-        self.signals
-            .as_ref()
-            .unwrap()
+        let bar_type = kind(run)?;
+        self.worker()?
             .send(Command::Evaluate(Request {
                 id: run.view.id,
                 bar: bar(bar_type, close, published)?,
@@ -112,20 +122,41 @@ fn serve(commands: mpsc::Receiver<Command>) -> Result<()> {
         bypass_logging: true,
         ..Default::default()
     })?;
-    let mut instances = BTreeMap::new();
+    let mut instances = BTreeMap::<i64, StrategyId>::new();
+    let mut published = HashSet::new();
     for command in commands {
         match command {
             Command::Evaluate(request) => {
-                let result = process(&mut engine, &mut instances, &request);
+                let result = process(&instances, &mut published, &request);
                 let _ = request.response.send(result);
             }
             Command::Retain(active) => {
                 let trader = engine.kernel_mut().trader();
-                for id in instances.keys().filter(|id| !active.contains(*id)) {
-                    let strategy = StrategyId::new_checked(format!("SMA-{id}"))?;
-                    trader.borrow_mut().remove_strategy(&strategy)?;
+                published.clear();
+                for (run, id) in &instances {
+                    if !active.contains_key(run) {
+                        trader.borrow_mut().remove_strategy(id)?;
+                    }
                 }
-                instances.retain(|id, _| active.contains(id));
+                instances.retain(|run, _| active.contains_key(run));
+                for (run, kind) in active {
+                    if let std::collections::btree_map::Entry::Vacant(entry) = instances.entry(run)
+                    {
+                        let id = StrategyId::new_checked(format!("SMA-{run}"))?;
+                        trader.borrow_mut().add_strategy(PaperSma {
+                            core: StrategyCore::new(StrategyConfig {
+                                strategy_id: Some(id),
+                                ..Default::default()
+                            }),
+                            kind,
+                            signal: None,
+                            last: None,
+                            pending: None,
+                        })?;
+                        trader.borrow().start_strategy(&id)?;
+                        entry.insert(id);
+                    }
+                }
                 drain_data_cmd_queue();
             }
         }
@@ -153,19 +184,20 @@ fn bar(kind: BarType, (time, paise): Close, published: DateTime<Utc>) -> Result<
     )?)
 }
 
-#[derive(Default)]
-struct Evaluation {
-    last: Option<Close>,
-    shares: Option<u64>,
-    decision: Option<CloseDecision>,
+fn kind(run: &super::StoredRun) -> Result<BarType> {
+    Ok(BarType::new(
+        run.view.instrument.parse()?,
+        BarSpecification::new(1, BarAggregation::Minute, PriceType::Last),
+        AggregationSource::External,
+    ))
 }
 
 struct PaperSma {
     core: StrategyCore,
     kind: BarType,
-    signal: Crossover,
-    config: CloseRun,
-    evaluation: Rc<RefCell<Evaluation>>,
+    pending: Option<Bar>,
+    last: Option<Close>,
+    signal: Option<Crossover>,
 }
 
 impl std::fmt::Debug for PaperSma {
@@ -189,13 +221,24 @@ impl DataActor for PaperSma {
     }
 
     fn on_bar(&mut self, bar: &Bar) -> Result<()> {
-        let mut state = self.evaluation.borrow_mut();
-        // Runs sharing a symbol settle their own IOC before evaluating that close.
-        let Some(shares) = state.shares.take() else {
-            return Ok(());
-        };
-        if state.last.is_none() {
-            self.signal = Crossover::new(self.config);
+        // Freshness and settlement are checked independently for each deployment.
+        self.pending = Some(*bar);
+        Ok(())
+    }
+}
+
+impl PaperSma {
+    fn settle(&mut self, request: &Request) -> Result<CloseDecision> {
+        let bar = self.pending.context("Missing paper SMA callback")?;
+        anyhow::ensure!(bar == request.bar, "Conflicting paper SMA close");
+        self.pending = None;
+        if request.history.is_empty() || self.last != request.history.last().copied() {
+            let mut signal = Crossover::new(request.config);
+            for &(_, close) in &request.history {
+                // Recovery is private to this deployment, never a new market publication.
+                signal.evaluate(close, 0);
+            }
+            self.signal = Some(signal);
         }
         let time = DateTime::from_timestamp_nanos(bar.ts_event.as_u64().try_into()?);
         let paise = u64::try_from(
@@ -205,52 +248,99 @@ impl DataActor for PaperSma {
                     (nautilus_model::types::fixed::FIXED_PRECISION - 2) as u32,
                 ),
         )?;
-        state.last = Some((time, paise));
-        state.decision = Some(self.signal.evaluate(paise, shares));
-        Ok(())
+        self.last = Some((time, paise));
+        Ok(self
+            .signal
+            .as_mut()
+            .context("Missing paper SMA state")?
+            .evaluate(paise, request.shares))
     }
 }
 
 fn process(
-    engine: &mut BacktestEngine,
-    instances: &mut BTreeMap<i64, Rc<RefCell<Evaluation>>>,
+    instances: &BTreeMap<i64, StrategyId>,
+    published: &mut HashSet<BarType>,
     request: &Request,
 ) -> Result<CloseDecision> {
+    let id = instances
+        .get(&request.id)
+        .context("Inactive paper SMA strategy")?;
     let kind = request.bar.bar_type;
-    if let std::collections::btree_map::Entry::Vacant(entry) = instances.entry(request.id) {
-        let id = StrategyId::new_checked(format!("SMA-{}", request.id))?;
-        let evaluation = Rc::new(RefCell::new(Evaluation::default()));
-        let trader = engine.kernel_mut().trader();
-        trader.borrow_mut().add_strategy(PaperSma {
-            core: StrategyCore::new(StrategyConfig {
-                strategy_id: Some(id),
-                ..Default::default()
-            }),
-            kind,
-            signal: Crossover::new(request.config),
-            config: request.config,
-            evaluation: evaluation.clone(),
-        })?;
-        trader.borrow().start_strategy(&id)?;
-        nautilus_common::runner::drain_data_cmd_queue();
-        entry.insert(evaluation);
+    if published.insert(kind) {
+        msgbus::publish_bar(get_bars_topic(kind), &request.bar);
     }
-    let instance = &instances[&request.id];
-    let publish = |bar: &Bar, shares| {
-        instance.borrow_mut().shares = Some(shares);
-        msgbus::publish_bar(get_bars_topic(kind), bar);
-        instance
-            .borrow_mut()
-            .decision
-            .take()
-            .context("Missing paper SMA callback")
-    };
-    if request.history.is_empty() || instance.borrow().last != request.history.last().copied() {
-        instance.borrow_mut().last = None;
-        for &close in &request.history {
-            // Holdings affect only the action, not indicator state. Discard all warmup actions.
-            publish(&bar(kind, close, close.0)?, 0)?;
+    // Access only after synchronous callbacks finish on the trader thread.
+    try_get_actor_unchecked::<PaperSma>(&id.inner())
+        .context("Missing paper SMA strategy")?
+        .settle(request)
+}
+
+#[test]
+fn shared_close_rejects_conflicting_prices_and_uses_settled_positions() -> Result<()> {
+    use super::{Start, StoredRun, Strategy};
+    use trend_buddy_strategy_core::scheduled_close::Side;
+    let mut runs = [1, 2].map(|id| {
+        let mut run = StoredRun::new(Start {
+            strategy: Strategy::Compiled("infosys-sma-cross-v1@1".into()),
+            allocation_paise: 1000,
+            shares: 1,
+        });
+        run.view.id = id;
+        run
+    });
+    let mut runtime = Runtime::default();
+    let config = sma_crossover::backtest::configure(1, 2);
+    let start = DateTime::parse_from_rfc3339("2026-01-06T03:46:00Z")?.to_utc();
+    for (minute, price) in [(0, 100), (1, 90), (2, 110)] {
+        let time = start + chrono::TimeDelta::minutes(minute);
+        runtime.retain(&runs)?;
+        let first = runtime.evaluate(&runs[0], config, (time, price), time)?;
+        if minute == 2 {
+            assert!(matches!(
+                first,
+                CloseDecision::Order {
+                    side: Side::Buy,
+                    ..
+                }
+            ));
+            assert!(
+                runtime
+                    .evaluate(&runs[1], config, (time, 80), time)
+                    .is_err()
+            );
+            runs[1].view.position_shares = 1;
+        }
+        let second = runtime.evaluate(&runs[1], config, (time, price), time)?;
+        if minute == 2 {
+            assert!(matches!(
+                second,
+                CloseDecision::Hold {
+                    reason: "No crossover that changes this strategy's position",
+                    ..
+                }
+            ));
+        }
+        for run in &mut runs {
+            run.closes.push((time, price));
         }
     }
-    publish(&request.bar, request.shares)
+    runs[1].view.status = super::RunStatus::Paused;
+    runtime.retain(&runs)?;
+    let time = start + chrono::TimeDelta::minutes(3);
+    assert!(
+        runtime
+            .evaluate(&runs[1], config, (time, 80), time)
+            .is_err()
+    );
+    runtime.evaluate(&runs[0], config, (time, 80), time)?;
+    runs[1].view.status = super::RunStatus::Running;
+    runs[1].closes.clear();
+    runtime.retain(&runs)?;
+    let time = start + chrono::TimeDelta::minutes(4);
+    runtime.evaluate(&runs[0], config, (time, 120), time)?;
+    assert!(matches!(
+        runtime.evaluate(&runs[1], config, (time, 120), time)?,
+        CloseDecision::WarmingUp { consecutive: 1 }
+    ));
+    Ok(())
 }

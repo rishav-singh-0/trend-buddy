@@ -533,7 +533,12 @@ async fn tick(
             |(key, snapshot)| Some((key.as_str(), snapshot.timestamp, snapshot.book()?)),
         ));
     let mut matcher = std::mem::take(runtime);
-    matcher.retain(&state.runs)?;
+    matcher.retain(
+        state
+            .runs
+            .iter()
+            .filter(|run| run.live_key.as_ref().is_some_and(|key| keys.contains(key))),
+    )?;
     matcher.matcher.next_frame();
     for index in 0..state.runs.len() {
         let run = &state.runs[index];
