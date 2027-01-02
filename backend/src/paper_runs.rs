@@ -1,5 +1,6 @@
 use crate::broker::Zerodha;
 use std::sync::Arc;
+mod fees;
 mod live;
 mod sma;
 
@@ -80,9 +81,45 @@ impl Strategy {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+enum Tariff {
+    // Only persisted pre-tariff runs default to charge-free execution.
+    #[default]
+    None,
+    ZerodhaNseCashV1,
+    GrowwNseCashV1,
+}
+
+impl Tariff {
+    fn buy_hold(self, shares: i64, price: i64) -> anyhow::Result<i64> {
+        let fees = fees::estimate(self, shares, price)?;
+        shares
+            .checked_mul(price)
+            .and_then(|value| value.checked_add(fees))
+            .context("Paper buy hold overflow")
+    }
+
+    fn funded_buy(self, requested: i64, price: i64, budget: i64) -> anyhow::Result<(i64, i64)> {
+        let mut high = requested.min(budget / price);
+        let mut best = (0, 0);
+        while best.0 < high {
+            let shares = best.0 + (high - best.0 + 1) / 2;
+            let hold = self.buy_hold(shares, price)?;
+            if hold <= budget {
+                best = (shares, hold);
+            } else {
+                high = shares - 1;
+            }
+        }
+        Ok(best)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Start {
+    tariff: Tariff,
     strategy: Strategy,
     allocation_paise: i64,
     #[serde(default = "default_shares")]
@@ -185,6 +222,7 @@ struct PaperPlan {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Confirm {
+    tariff: Tariff,
     selection: Selection,
     build: String,
     feed_hash: String,
@@ -444,6 +482,8 @@ fn parse_recording(bytes: &[u8]) -> anyhow::Result<Recording> {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Fill {
+    #[serde(default)]
+    charges_paise: i64,
     shares: i64,
     price_paise: i64,
     quote_time: DateTime<Utc>,
@@ -479,6 +519,10 @@ struct Event {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Run {
+    #[serde(default)]
+    tariff: Tariff,
+    #[serde(default)]
+    charges_paise: i64,
     id: i64,
     #[serde(skip_deserializing, default)]
     incoming: bool,
@@ -534,6 +578,8 @@ struct SoftCloseSnapshot {
 
 #[derive(Deserialize, Serialize)]
 struct StoredRun {
+    #[serde(default)]
+    tariff_pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     live_key: Option<String>,
     cursor: usize,
@@ -555,6 +601,7 @@ struct StoredRun {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Account {
+    tariff: Option<Tariff>,
     initial_cash_paise: i64,
     cash_paise: i64,
     blocked_paise: i64,
@@ -648,8 +695,55 @@ struct AccountState {
 }
 
 impl AccountState {
-    fn verify_account(&self) -> Result<(), ApiError> {
-        if !self.runs.iter().all(StoredRun::verified_orders) || self.balance().available_paise < 0 {
+    // Reclassification and rounding can change an earlier run, even after it closed.
+    fn reconcile_charges(&mut self) -> anyhow::Result<Vec<usize>> {
+        let snapshot = |run: &StoredRun| {
+            (
+                run.view.charges_paise,
+                run.view
+                    .orders
+                    .iter()
+                    .flat_map(|order| order.fills.iter().map(|fill| fill.charges_paise))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let before: Vec<_> = self.runs.iter().map(snapshot).collect();
+        fees::reconcile(&mut self.runs)?;
+        let mut changed = Vec::new();
+        for (index, (run, old)) in self.runs.iter_mut().zip(before).enumerate() {
+            if snapshot(run) != old {
+                let delta = run
+                    .view
+                    .charges_paise
+                    .checked_sub(old.0)
+                    .context("Charge adjustment overflow")?;
+                run.cash_delta_paise = run
+                    .cash_delta_paise
+                    .checked_sub(delta)
+                    .context("Paper cash overflow")?;
+                run.view.realized_pnl_paise = run
+                    .view
+                    .realized_pnl_paise
+                    .checked_sub(delta)
+                    .context("Paper P&L overflow")?;
+                changed.push(index);
+            }
+        }
+        Ok(changed)
+    }
+
+    // Restart already pauses workers. Recheck the ledger before allowing any new
+    // exposure, leaving history and cancellation accessible if verification fails.
+    fn verify_account(&mut self) -> Result<(), ApiError> {
+        let mut tariffs = self.runs.iter().filter_map(StoredRun::account_tariff);
+        let pinned = tariffs.next();
+        if !tariffs.all(|tariff| Some(tariff) == pinned)
+            || !self.runs.iter().all(StoredRun::verified_orders)
+            || self.balance().available_paise < 0
+            || !self
+                .reconcile_charges()
+                .is_ok_and(|changed| changed.is_empty())
+        {
             return Err(ApiError::conflict(
                 "Cannot reconcile paper cash, reservations and owned shares with committed orders.",
             ));
@@ -666,6 +760,7 @@ impl AccountState {
                 .sum::<i64>();
         let blocked_paise = self.runs.iter().map(|run| run.view.blocked_paise).sum();
         Account {
+            tariff: self.runs.iter().find_map(StoredRun::account_tariff),
             initial_cash_paise: self.initial_cash,
             cash_paise,
             blocked_paise,
@@ -685,7 +780,6 @@ impl AccountState {
         (run.view.allocation_paise
             - self.strategy_exposure(&run.view.strategy, &run.view.instrument))
         .min(available_cash)
-        .max(0)
     }
 
     fn update_view_balances(&mut self, index: usize, available_cash: i64) {
@@ -709,7 +803,7 @@ impl AccountState {
         run.view.strategy_active = run.strategy_active();
         run.view.build_available = run.has_build();
         run.view.incoming = run.live_key.is_some();
-        run.view.available_paise = spendable;
+        run.view.available_paise = spendable.max(0);
         run.view.net_cash_movement_paise = run.cash_delta_paise;
     }
 
@@ -769,6 +863,7 @@ impl AccountState {
 impl StoredRun {
     fn new(input: Start) -> Self {
         let mut run = Self {
+            tariff_pinned: true,
             live_key: None,
             cursor: 0,
             gap_unresolved: false,
@@ -779,6 +874,8 @@ impl StoredRun {
             cost_paise: 0,
             cash_delta_paise: 0,
             view: Run {
+                tariff: input.tariff,
+                charges_paise: 0,
                 id: 0,
                 incoming: false,
                 strategy: input.strategy,
@@ -813,7 +910,7 @@ impl StoredRun {
         };
         run.event(
             "runStarted",
-            "Joined the shared synthetic quote playback at its current cursor. P&L excludes fees.",
+            "Joined the shared synthetic quote playback at its current cursor.",
             None,
         );
         run
@@ -843,8 +940,12 @@ impl StoredRun {
     }
 
     fn verified_orders(&self) -> bool {
+        if self.legacy() && self.view.tariff != Tariff::None {
+            return false;
+        }
         let mut position = 0_i128;
         let mut cash = 0_i128;
+        let mut charges = 0_i128;
         let mut blocked = 0;
         for (index, order) in self.view.orders.iter().enumerate() {
             if order.id != index as i64 + 1 || order.requested_shares <= 0 {
@@ -856,6 +957,10 @@ impl StoredRun {
                 if fill.shares <= 0 || fill.price_paise <= 0 {
                     return false;
                 }
+                if self.view.tariff == Tariff::None && fill.charges_paise != 0 {
+                    return false;
+                }
+                charges += i128::from(fill.charges_paise);
                 filled += i128::from(fill.shares);
                 cash -= sign * i128::from(fill.shares) * i128::from(fill.price_paise);
             }
@@ -878,7 +983,12 @@ impl StoredRun {
                                 || self
                                     .reservation_price(order.execution, self.reservation_ask)
                                     .filter(|price| *price > 0)
-                                    .and_then(|price| price.checked_mul(order.requested_shares))
+                                    .and_then(|price| {
+                                        self.view
+                                            .tariff
+                                            .buy_hold(order.requested_shares, price)
+                                            .ok()
+                                    })
                                     != Some(order.reserved_paise)
                         }
                         OrderSide::Sell => {
@@ -907,7 +1017,9 @@ impl StoredRun {
                 return false;
             }
         }
-        position == i128::from(self.view.position_shares)
+        cash -= charges;
+        charges == i128::from(self.view.charges_paise)
+            && position == i128::from(self.view.position_shares)
             && cash == i128::from(self.cash_delta_paise)
             && cash + i128::from(self.cost_paise) == i128::from(self.view.realized_pnl_paise)
             && blocked == self.view.blocked_paise
@@ -977,6 +1089,20 @@ impl StoredRun {
             }
         }
         !self.evaluated_ranges.is_empty() && decisions.next().is_none() && expected == self.closes
+    }
+
+    fn legacy(&self) -> bool {
+        !self.tariff_pinned
+    }
+
+    fn account_tariff(&self) -> Option<Tariff> {
+        // A closed pre-tariff run with no exposure is history, not a tariff selection.
+        (self.tariff_pinned
+            || self.active()
+            || self.view.position_shares != 0
+            || self.view.blocked_paise != 0
+            || self.pending())
+        .then_some(self.view.tariff)
     }
 
     fn active(&self) -> bool {
@@ -1061,6 +1187,11 @@ impl StoredRun {
         available: i64,
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
+        let cap = self
+            .view
+            .orders
+            .last()
+            .and_then(|order| self.reservation_price(order.execution, self.reservation_ask));
         let order = self.view.orders.last_mut().context("No pending IOC")?;
         ensure!(order.status == OrderStatus::Pending, "IOC already settled");
         if !order.execution.activated(quote.ask_paise) {
@@ -1071,7 +1202,7 @@ impl StoredRun {
             return Ok(());
         }
         if order.side == OrderSide::Buy
-            && quote.ask_paise > order.reserved_paise / order.requested_shares
+            && quote.ask_paise > cap.context("Missing reserved price")?
         {
             self.cancel_pending(
                 "The eligible quote exceeded the reserved price; no shares filled.",
@@ -1086,6 +1217,14 @@ impl StoredRun {
             OrderSide::Buy => remaining.ask_shares,
             OrderSide::Sell => remaining.bid_shares,
         };
+        // Native risk checks gross notional. Keep the fee estimate unavailable
+        // even after releasing this order's hold for the dispatch check.
+        let fee = match order.side {
+            OrderSide::Buy => {
+                fees::estimate(self.view.tariff, order.requested_shares, quote.ask_paise)?
+            }
+            OrderSide::Sell => 0,
+        };
         let matched = match runtime.matcher.match_ioc(
             &self.view.instrument,
             side,
@@ -1097,7 +1236,9 @@ impl StoredRun {
                 ask_shares: remaining.ask_shares as u64,
             },
             // Only this order's hold becomes spendable at dispatch.
-            (available + order.reserved_paise).max(0),
+            (available + order.reserved_paise)
+                .saturating_sub(fee)
+                .max(0),
         ) {
             Ok(matched) => matched,
             Err(error) => {
@@ -1145,6 +1286,7 @@ impl StoredRun {
             }
             order.filled_shares += shares;
             order.fills.push(Fill {
+                charges_paise: 0,
                 shares,
                 price_paise,
                 quote_time: time,
@@ -1206,7 +1348,12 @@ impl StoredRun {
             self.cancel_pending("The scheduled paper order expired across a gap in the recording.");
         }
         if self.pending() {
-            self.execute(quote, remaining, frame.time, available, runtime)?;
+            let funds = if self.view.blocked_paise > 0 {
+                spendable
+            } else {
+                available
+            };
+            self.execute(quote, remaining, frame.time, funds, runtime)?;
         } else if self.view.status == RunStatus::Closing && self.view.position_shares > 0 {
             self.place(
                 OrderSide::Sell,
@@ -1228,7 +1375,7 @@ impl StoredRun {
             if !self.pending() && (!had_pending || self.view.strategy.fixture().is_none()) {
                 match decision {
                     Some(OrderSide::Buy) => {
-                        self.reserve_buy(frame.time, quote.ask_paise, spendable)
+                        self.reserve_buy(frame.time, quote.ask_paise, spendable)?
                     }
                     Some(OrderSide::Sell) if self.view.position_shares > 0 => {
                         self.place(
@@ -1331,12 +1478,15 @@ impl StoredRun {
         Ok(side)
     }
 
-    fn minimum_buy_price(&self) -> i64 {
-        if self.view.strategy.fixture().is_some() {
-            BUY_PRICE_CAP_PAISE
-        } else {
-            1
-        }
+    fn minimum_buy_price(&self) -> anyhow::Result<i64> {
+        self.view.tariff.buy_hold(
+            1,
+            if self.view.strategy.fixture().is_some() {
+                BUY_PRICE_CAP_PAISE
+            } else {
+                1
+            },
+        )
     }
 
     fn reservation_price(&self, execution: Execution, ask: Option<i64>) -> Option<i64> {
@@ -1352,7 +1502,7 @@ impl StoredRun {
         }
     }
 
-    fn reserve_buy(&mut self, time: DateTime<Utc>, ask: i64, spendable: i64) {
+    fn reserve_buy(&mut self, time: DateTime<Utc>, ask: i64, spendable: i64) -> anyhow::Result<()> {
         let execution = self
             .view
             .deployment
@@ -1361,10 +1511,13 @@ impl StoredRun {
         let price = self
             .reservation_price(execution, Some(ask))
             .expect("current ask supplied");
-        let shares = self.view.requested_shares.min(spendable / price);
+        let (shares, hold) =
+            self.view
+                .tariff
+                .funded_buy(self.view.requested_shares, price, spendable)?;
         if shares > 0 {
             self.reservation_ask = Some(ask);
-            self.place(OrderSide::Buy, shares, shares * price, Some(time));
+            self.place(OrderSide::Buy, shares, hold, Some(time));
         } else {
             let id = self.view.orders.len() as i64 + 1;
             self.view.orders.push(Order {
@@ -1388,6 +1541,7 @@ impl StoredRun {
                 Some(time),
             );
         }
+        Ok(())
     }
 
     fn interrupt(&mut self, reason: &str, time: Option<DateTime<Utc>>) {
@@ -1812,6 +1966,7 @@ async fn confirm(
         return create(
             &pool,
             Start {
+                tariff: input.tariff,
                 strategy: review.strategy,
                 allocation_paise: input.allocation_paise,
                 shares: input.shares,
@@ -1835,10 +1990,10 @@ async fn confirm(
     }
     let fixture = strategy.fixture().is_some();
     input.execution.validate_buy(fixture)?;
-    if fixture && input.allocation_paise < BUY_PRICE_CAP_PAISE {
+    if fixture && input.allocation_paise < input.tariff.buy_hold(1, BUY_PRICE_CAP_PAISE)? {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "Allocate at least ₹1,520 to cover one share at the synthetic price cap",
+            "Allocate enough for one share at the ₹1,520 synthetic price cap plus estimated charges",
         ));
     }
     let plan = PaperPlan {
@@ -1850,6 +2005,7 @@ async fn confirm(
     create(
         &pool,
         Start {
+            tariff: input.tariff,
             strategy,
             allocation_paise: input.allocation_paise,
             shares: input.shares,
@@ -1870,6 +2026,16 @@ async fn create(
 ) -> Result<(StatusCode, Json<RunResponse>), ApiError> {
     let (mut tx, mut state) = load(pool).await?;
     state.verify_account()?;
+    if state
+        .runs
+        .iter()
+        .find_map(StoredRun::account_tariff)
+        .is_some_and(|tariff| tariff != input.tariff)
+    {
+        return Err(ApiError::conflict(
+            "This paper account is pinned to a different tariff.",
+        ));
+    }
     validate_allocation(input.allocation_paise, state.initial_cash)?;
     let maximum = if input.strategy.fixture().is_some() {
         MAX_SHARES
@@ -1928,6 +2094,7 @@ async fn create(
         let allocation_paise = input.allocation_paise / count
             + i64::from((index as i64) < input.allocation_paise % count);
         let mut run = StoredRun::new(Start {
+            tariff: input.tariff,
             strategy: input.strategy.clone(),
             allocation_paise,
             shares: input.shares,
@@ -2010,13 +2177,13 @@ async fn change(
         .iter()
         .position(|run| run.view.id == id)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Paper run was not found"))?;
-    let run = &state.runs[index];
     if matches!(
         change.action,
         Action::Resume | Action::Reconcile | Action::SquareOff | Action::SetAllocation
     ) {
         state.verify_account()?;
     }
+    let run = &state.runs[index];
     let exposure_before_order =
         state.strategy_exposure(&run.view.strategy, &run.view.instrument) - run.view.blocked_paise;
     if let Some(amount) = change.allocation_paise {
@@ -2116,7 +2283,7 @@ fn apply_change(
     }
     if matches!(change.action, Action::Resume)
         && run.view.status == RunStatus::Paused
-        && run.view.allocation_paise - exposure_before_order < run.minimum_buy_price()
+        && run.view.allocation_paise - exposure_before_order < run.minimum_buy_price()?
     {
         return Err(ApiError::conflict(
             "Increase the strategy allocation before resuming",
@@ -2224,19 +2391,24 @@ fn apply_change(
             let remaining = (allocation - exposure_before_order).max(0);
             if run.pending() && run.view.blocked_paise > remaining {
                 let order = run.view.orders.last().expect("pending order exists");
-                let price = order.reserved_paise / order.requested_shares;
-                let new_shares = remaining / price;
+                let price = run
+                    .reservation_price(order.execution, run.reservation_ask)
+                    .context("Missing reserved price")?;
+                let (new_shares, hold) =
+                    run.view
+                        .tariff
+                        .funded_buy(order.requested_shares, price, remaining)?;
                 if new_shares == 0 {
                     run.cancel_pending("Allocation reduction canceled the undispatched buy.");
                 } else {
                     let order = run.view.orders.last_mut().expect("pending order exists");
                     order.requested_shares = new_shares;
-                    order.reserved_paise = new_shares * price;
+                    order.reserved_paise = hold;
                     run.view.blocked_paise = order.reserved_paise;
                     run.event("orderAmended", format!("Allocation reduction resized the undispatched buy to {new_shares} shares."), None);
                 }
             }
-            if remaining < run.minimum_buy_price() {
+            if remaining < run.minimum_buy_price()? {
                 run.view.status = RunStatus::Paused;
             }
             run.event(
@@ -2444,6 +2616,7 @@ impl AccountState {
                 let remaining = books.entry(run.view.instrument.clone()).or_insert(quote);
                 let available = self.balance().available_paise;
                 let spendable = self.spendable(run, available);
+                let prior_position = run.view.position_shares;
                 self.runs[run_index].apply_frame(
                     observation,
                     index,
@@ -2452,6 +2625,9 @@ impl AccountState {
                     (spendable, available),
                     runtime,
                 )?;
+                if self.runs[run_index].view.position_shares != prior_position {
+                    changed.extend(self.reconcile_charges()?);
+                }
             } else if run.has_source(set) && run.view.position_shares > 0 {
                 self.runs[run_index].mark(quote.bid_paise, frame.time);
             } else {
@@ -2459,6 +2635,8 @@ impl AccountState {
             }
             changed.push(run_index);
         }
+        changed.sort_unstable();
+        changed.dedup();
         Ok(changed)
     }
 }
@@ -2469,6 +2647,7 @@ mod tests {
 
     fn test_run(strategy: Strategy) -> StoredRun {
         StoredRun::new(Start {
+            tariff: Tariff::None,
             strategy,
             allocation_paise: 5_000_000,
             shares: 20,
@@ -3028,8 +3207,20 @@ mod tests {
 
         let stale = json!({
             "selection": selection, "build": "old-build", "feedHash": review["feedHash"],
-            "allocationPaise": 5_000_000, "shares": 20, "execution": {"type": "market"}
+            "tariff": "none", "allocationPaise": 5_000_000, "shares": 20, "execution": {"type": "market"}
         });
+        for tariff in [None, Some(json!("unsupported"))] {
+            let mut invalid = stale.clone();
+            invalid.as_object_mut().unwrap().remove("tariff");
+            if let Some(value) = tariff {
+                invalid["tariff"] = value;
+            }
+            let response = api
+                .clone()
+                .oneshot(post("/api/paper-runs/confirm?replay=true", invalid)?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        }
         let response = api
             .clone()
             .oneshot(post("/api/paper-runs/confirm?replay=true", stale)?)
@@ -3096,7 +3287,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let confirmation = json!({
             "selection": selection, "build": reviewed["build"], "feedHash": reviewed["feedHash"],
-            "allocationPaise": 6_000_000, "shares": 20,
+            "tariff": "none", "allocationPaise": 6_000_000, "shares": 20,
             "execution": {"type": "stopMarket", "triggerPaise": 150_050}
         });
         let (status, started) = request(
@@ -3106,9 +3297,22 @@ mod tests {
         )
         .await?;
         assert_eq!(status, StatusCode::CREATED, "{started}");
+        assert_eq!(started["account"]["tariff"], "none");
+        assert_eq!(started["run"]["tariff"], "none");
         let (status, _) =
             request("POST", "/api/paper-runs/confirm?replay=true", confirmation).await?;
         assert_eq!(status, StatusCode::CONFLICT);
+        let (status, error) = request(
+            "POST",
+            "/api/paper-runs",
+            json!({
+                "strategy": "recorded-infosys-entry-v2", "allocationPaise": 5_000_000,
+                "tariff": "growwNseCashV1"
+            }),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(error["error"].as_str().unwrap().contains("tariff"));
         let id = started["run"]["id"].as_i64().unwrap();
 
         // Each tick loads persisted state and commits without any browser request.
@@ -3260,6 +3464,7 @@ mod tests {
             let run = |strategy: Strategy, allocation_paise, parameters| {
                 let build = strategy.build().unwrap().to_owned();
                 let mut run = StoredRun::new(Start {
+                    tariff: Tariff::None,
                     strategy,
                     allocation_paise,
                     shares: 1,
@@ -3335,6 +3540,59 @@ mod tests {
         assert!(run.orders[0].fills.is_empty());
         assert!(run.events.iter().any(|event| event.kind == "orderRejected"
             && event.message.contains("NOTIONAL_EXCEEDS_FREE_BALANCE")));
+        Ok(())
+    }
+
+    #[test]
+    fn only_open_legacy_exposure_pins_the_account_to_none() -> anyhow::Result<()> {
+        let mut stored = serde_json::to_value(test_run(Strategy::EntryOne))?;
+        stored.as_object_mut().unwrap().remove("tariff_pinned");
+        stored["view"].as_object_mut().unwrap().remove("tariff");
+        let mut state = account(vec![serde_json::from_value(stored)?]);
+        assert_eq!(state.balance().tariff, Some(Tariff::None));
+        assert!(action(&mut state.runs[0], Action::SoftClose));
+        let result = state.list();
+        assert_eq!(result.account.tariff, None);
+        assert_eq!(result.runs[0].tariff, Tariff::None);
+        Ok(())
+    }
+
+    #[test]
+    fn due_buy_needs_funding_for_fees_before_consuming_the_quote() -> anyhow::Result<()> {
+        let mut run = test_run(Strategy::EntryOne);
+        run.view.tariff = Tariff::GrowwNseCashV1;
+        let mut state = account(vec![run]);
+        state.advance()?;
+        // Only gross turnover remains available at dispatch.
+        state.initial_cash = 3_001_000;
+        state.advance()?;
+        let result = state.list();
+        assert_eq!(result.account.blocked_paise, 0);
+        assert_eq!(result.account.cash_paise, 3_001_000);
+        assert!(result.runs[0].orders[0].status == OrderStatus::Rejected);
+        Ok(())
+    }
+
+    #[test]
+    fn costed_partial_ioc_releases_the_hold_and_debits_only_the_fill() -> anyhow::Result<()> {
+        let mut run = test_run(Strategy::EntryOne);
+        run.view.tariff = Tariff::ZerodhaNseCashV1;
+        run.view.allocation_paise = 3_040_000;
+        let mut state = account(vec![run]);
+        state.advance()?;
+        let held = state.balance().blocked_paise;
+        assert!((19 * BUY_PRICE_CAP_PAISE + 1..=3_040_000).contains(&held));
+        assert_eq!(state.runs[0].view.orders[0].requested_shares, 19);
+        state.advance()?;
+        let result = state.list();
+        let run = &result.runs[0];
+        let fee = run.orders[0].fills[0].charges_paise;
+        assert!(fee > 0);
+        assert_eq!(run.charges_paise, fee);
+        assert_eq!(run.realized_pnl_paise, -fee);
+        assert_eq!(run.available_paise, 1_839_600 - fee);
+        assert_eq!(result.account.blocked_paise, 0);
+        assert_eq!(result.account.cash_paise, 8_799_600 - fee);
         Ok(())
     }
 
