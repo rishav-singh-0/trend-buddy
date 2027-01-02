@@ -16,9 +16,9 @@ checksum = "50728490b66730cd4c31f60e94bcc7e28cbbecd088a0896fa4356eae549dbcaf"
 
 [[package]]
 name = "ahash"
-version = "0.8.16"
+version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df3ca8d1551af9c10613a1d38022524dc2ea76206f87b36e9d273bbe8e3e8d05"
+checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
  "getrandom 0.4.4",
@@ -1363,9 +1363,9 @@ checksum = "4bc19a565321de8ddf10b34f7f877a55e737210219c3dc353cb1b487ae370a30"
 
 [[package]]
 name = "indexmap"
-version = "2.14.2"
+version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
+checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.2",
@@ -1668,9 +1668,9 @@ dependencies = [
 
 [[package]]
 name = "nautilus-analysis"
-version = "0.69.0"
+version = "0.71.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cb66faff4e2706d599f3d5f33c3e145508204340b6eb1e7711b1003daed69ca"
+checksum = "07779d778da2d938d3a9488da1ac69b434f25d455aab479bd7e58120dd4b9e9a"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1683,9 +1683,9 @@ dependencies = [
 
 [[package]]
 name = "nautilus-backtest"
-version = "0.69.0"
+version = "0.71.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd064eb00051180385a3f86187ffc78ae896724cb99ffae6d475b66c2067343f"
+checksum = "b0b99e51f5f47e68f506ec26c940994302b508e384f8de3864b9e3a0b06f62e8"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1715,9 +1715,9 @@ dependencies = [
 
 [[package]]
 name = "nautilus-common"
-version = "0.69.0"
+version = "0.71.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72f01ff67fc469abaacd1bfa120109c84da28ccbbd07204a493cda9574653420"
+checksum = "f58d57718982fe7b0ba6378765626a428a88efc926a75704b804700bf82fd481"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1749,9 +1749,9 @@ dependencies = [
 
 [[package]]
 name = "nautilus-core"
-version = "0.69.0"
+version = "0.71.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b82c93cf33a50e1f1feb8324acc4e6fd74ca7b93d42c719c5cee90b93e616f3"
+checksum = "992896864cc8607358d7f2324a1301585d91483171a6751e5bfd7124932846d0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1760,7 +1760,7 @@ dependencies = [
  "indexmap",
  "jiff",
  "log",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rmp-serde",
  "rust_decimal",
  "serde",
@@ -1773,9 +1773,9 @@ dependencies = [
 
 [[package]]
 name = "nautilus-data"
-version = "0.69.0"
+version = "0.71.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e96cd36c1885a1c8033899adf2d5a31a495e76b76335f263fe6688ff4f1b1ab1"
+checksum = "086734bef929167617021ee6639c93448358b30ccf885fab3a261c66c9505ade"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1796,9 +1796,9 @@ dependencies = [
 
 [[package]]
 name = "nautilus-execution"
-version = "0.69.0"
+version = "0.71.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18af25bbb5dfc8e83fd5872e415219eba861b87ffae4c266c388ce95a622d780"
+checksum = "9a5adcb9557d8f1cd2b274a5daefdbf90035608ee62a8cc866b66ecaa00aceb6"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1811,7 +1811,7 @@ dependencies = [
  "nautilus-common",
  "nautilus-core",
  "nautilus-model",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",
@@ -1823,9 +1823,9 @@ dependencies = [
 
 [[package]]
 name = "nautilus-macros"
-version = "0.69.0"
+version = "0.71.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19e799998870bdf15f409b03dda525c54084915445d972246c3919e534771f97"
+checksum = "88610821b6e4d15ed1f2828a847bb2c6288cf8ed79f0ba147c74987cbd22045e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1834,9 +1834,9 @@ dependencies = [
 
 [[package]]
 name = "nautilus-model"
-version = "0.69.0"
+version = "0.71.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d28afb435409132dcfe09156d34798e306bd31485c1a126395284e5eaf5ef1f2"
+checksum = "2fa6c34b4fe792297a140d1749161d3f18b7149759f1afe944e8d750fec7c77b"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1865,9 +1865,9 @@ dependencies = [
 
 [[package]]
 name = "nautilus-portfolio"
-version = "0.69.0"
+version = "0.71.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "791aa8372330dc1f5c8a293d2985e46d33fd878ad9d94b24f30f7fd872126e67"
+checksum = "d59fb639026ef0428ce84a635c1a35cabf8afc55459180ea537ed6cd781a6291"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1885,9 +1885,9 @@ dependencies = [
 
 [[package]]
 name = "nautilus-risk"
-version = "0.69.0"
+version = "0.71.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a803c64f9a4856bdb720e826efb4939b83af40d2fa7601f5675d804466f56cc"
+checksum = "5441f032f50c10ecc23dc33fccf691d0558ba34dbf390c7ed1cc1ba7983d0fc6"
 dependencies = [
  "ahash",
  "bon",
@@ -1906,9 +1906,9 @@ dependencies = [
 
 [[package]]
 name = "nautilus-sandbox"
-version = "0.69.0"
+version = "0.71.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09fc2db23014c9d1f1b3fcab045ea70bada2aad54bbb5c181372f3dbd83e7798"
+checksum = "c6ef3cc101b630a9e70d2457719befc53500436c37e0a535420cbc9216f0857c"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1926,9 +1926,9 @@ dependencies = [
 
 [[package]]
 name = "nautilus-system"
-version = "0.69.0"
+version = "0.71.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9785d14e909c0a22d1160ef2600fb83eabdb91735216d3faf4f1ab15b0fe2e9f"
+checksum = "caf3075444808b8642ae460114ee7aee53da90b4c660faf416b34128b7d3901a"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1953,9 +1953,9 @@ dependencies = [
 
 [[package]]
 name = "nautilus-trading"
-version = "0.69.0"
+version = "0.71.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b00548adedc21eb85652d064203365e5032a4943e07a0cd8c89e872b4ac7f87"
+checksum = "8301b1c11e537e55449c712b5f10d9a7f36423ce2f5c4b9c2b36dad1fcbc2bfc"
 dependencies = [
  "ahash",
  "anyhow",
@@ -2304,7 +2304,7 @@ dependencies = [
  "bytes",
  "getrandom 0.4.4",
  "lru-slab",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rand_pcg",
  "ring",
  "rustc-hash",
@@ -2375,9 +2375,9 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.10.4"
+version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
+checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
  "chacha20",
  "getrandom 0.4.4",
@@ -2809,9 +2809,9 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -2819,18 +2819,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3381,19 +3381,19 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokio"
-version = "1.54.1"
+version = "1.55.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
+checksum = "a24fcb985fb3225094813ef0a31bf46ac93c9cae3c875f0930cf111b55c347ec"
 dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot 0.12.5",
+ "parking_lot 0.13.0",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
  "tokio-macros",
- "windows-sys 0.61.2",
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -3695,7 +3695,7 @@ dependencies = [
  "http",
  "httparse",
  "log",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rustls",
  "rustls-pki-types",
  "sha1 0.11.0",
@@ -4077,6 +4077,12 @@ name = "windows-link"
 version = "0.100.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b39de7c7fe78858b0144c50c3fc000bab3be17d5e9b85b1053871693c7f7415"
+
+[[package]]
+name = "windows-link"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
 
 [[package]]
 name = "windows-numerics"

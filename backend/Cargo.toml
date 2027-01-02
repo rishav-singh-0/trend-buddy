@@ -2,7 +2,7 @@
 name = "trend-buddy"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.100.1"
 publish = false
 
 [[bin]]
@@ -10,8 +10,8 @@ name = "trend-buddy"
 path = "src/main.rs"
 
 [dependencies]
-nautilus-trading = "=0.69.0"
-nautilus-backtest = "=0.69.0"
+nautilus-trading = "=0.71.0"
+nautilus-backtest = "=0.71.0"
 trend-buddy-strategy-core = { path = "strategies/core" }
 anyhow = "1"
 axum = "0.8"
@@ -19,11 +19,11 @@ base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
 getrandom = "0.3"
 kiteconnect = "=1.0.2"
-nautilus-common = { version = "=0.69.0", features = ["live"] }
-nautilus-core = "=0.69.0"
-nautilus-execution = "=0.69.0"
-nautilus-model = "=0.69.0"
-nautilus-sandbox = "=0.69.0"
+nautilus-common = { version = "=0.71.0", features = ["live"] }
+nautilus-core = "=0.71.0"
+nautilus-execution = "=0.71.0"
+nautilus-model = "=0.71.0"
+nautilus-sandbox = "=0.71.0"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 serde = { version = "1", features = ["derive"] }
@@ -46,7 +46,7 @@ resolver = "3"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.100.1"
 
 [workspace.dependencies]
 chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
