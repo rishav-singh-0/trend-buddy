@@ -185,8 +185,17 @@ test('backtests: Turn of the month completes with mock ETF inputs', async ({ pag
   expect(runId).not.toBeNull()
   const response = await page.request.get('/api/backtests/' + runId)
   expect(response.ok()).toBe(true)
-  expect(await response.json()).toMatchObject({
+  const saved = await response.json()
+  expect(saved).toMatchObject({
     inputs: { stocks: [{ symbol: 'NIFTYBEES', revision: expect.any(String) }], costs: { chargePaise: 0 } },
     result: { tradesClosed: 1, openUnits: 0 },
   })
+  await page.getByRole('link', { name: 'Execution trace, coverage, and run inputs' }).click()
+  await page.getByRole('button', { name: 'Run again with the same inputs' }).click()
+  await page.waitForURL(url => url.searchParams.has('run') && url.searchParams.get('run') !== runId)
+  await expect(page.getByText('Completed', { exact: true })).toBeVisible({ timeout: 25_000 })
+  const repeated = await page.request.get('/api/backtests/' + new URL(page.url()).searchParams.get('run'))
+  expect(repeated.ok()).toBe(true)
+  const { build, inputs, result } = await repeated.json()
+  expect({ build, inputs, result }).toEqual({ build: saved.build, inputs: saved.inputs, result: saved.result })
 })
