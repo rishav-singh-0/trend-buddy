@@ -76,7 +76,7 @@
 <div class="grid">
   <PaperOrderbook {runs} dashboard loading={pending} />
   <section class="card" style:--span={5} aria-labelledby="deployed-strategies">
-    <div class="card-head"><div><h2 id="deployed-strategies">Deployed strategies</h2><p>Simulated execution · P&amp;L before fees</p></div>
+    <div class="card-head"><div><h2 id="deployed-strategies">Deployed strategies</h2><p>Simulated execution · P&amp;L after charges</p></div>
       {#if runs}<span class="pill green">{active.filter(run => run.status === 'running').length} running</span>{/if}
     </div>
     <div class="entries">

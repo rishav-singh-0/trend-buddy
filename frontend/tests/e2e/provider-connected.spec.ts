@@ -12,6 +12,8 @@ test('provider connection: a real quote feed is eligible for paper deployment', 
   await expect(page.getByRole('heading', { name: 'Deployment review' })).toBeVisible()
   await expect(page.getByText(provider, { exact: false }).first()).toBeVisible()
   await expect(page.getByText('Waiting for fresh market data on confirmation', { exact: true })).toBeVisible()
+  const tariff = page.getByRole('combobox', { name: 'Paper account tariff' })
+  if (await tariff.isVisible()) await tariff.selectOption('none')
   await expect(page.getByRole('button', { name: 'Confirm paper deployment' })).toBeEnabled()
   // Stop at review: this check does not create a run or submit an order.
 })

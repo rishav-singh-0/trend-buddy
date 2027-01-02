@@ -28,7 +28,7 @@ export type PaperOrder = {
   canceledShares: number
   reservedPaise: number
   execution?: Execution
-  fills: { shares: number; pricePaise: number; quoteTime: string }[]
+  fills: { shares: number; pricePaise: number; chargesPaise: number; quoteTime: string }[]
 }
 
 export type OrderRun = { id: number; strategy: string; instrument: string; orders: PaperOrder[] }

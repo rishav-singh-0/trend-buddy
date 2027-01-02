@@ -27,7 +27,14 @@
     build: string
     parameters: Record<string, number>
   }
+  const tariffs = {
+    none: 'None (no charges)',
+    zerodhaNseCashV1: 'Zerodha NSE cash v1',
+    growwNseCashV1: 'Groww NSE cash v1',
+  }
+  type Tariff = keyof typeof tariffs
   interface Account {
+    tariff: Tariff | null
     initialCashPaise: number
     cashPaise: number
     blockedPaise: number
@@ -35,6 +42,7 @@
   }
 
   interface Fill {
+    chargesPaise: number
     shares: number
     pricePaise: number
     availableSharesBefore?: number
@@ -57,6 +65,8 @@
   }
 
   interface Run {
+    chargesPaise: number
+    tariff: Tariff
     id: number
     strategy: Strategy
     poolRunId?: number
@@ -244,6 +254,8 @@
     }
   }
   let strategy = $state<Strategy>(requestedStrategy === 'recorded-infosys-entry-v2' ? requestedStrategy : 'recorded-infosys-entry-v1')
+  let selectedTariff = $state<Tariff | ''>('')
+  let tariff = $derived(overview?.account.tariff ?? selectedTariff)
   let allocation = $state<number | undefined>(50_000)
   let shares = $state<number | undefined>()
   let changedAllocation = $state<number | undefined>()
@@ -487,7 +499,7 @@
   async function start(event: SubmitEvent) {
     event.preventDefault()
     const initialAllocation = allocation
-    if (destination !== 'paper' || activeStrategy || initialAllocation === undefined || !canStartRun) return
+    if (!tariff || destination !== 'paper' || activeStrategy || initialAllocation === undefined || !canStartRun) return
     const checked = review
     if (libraryDraft && !checked) return
     await perform('Start run', async () => {
@@ -495,7 +507,7 @@
       const result = checked
         ? await request<RunResult>('/confirm' + reviewQuery, 'POST', {
           selection: selection(), build: checked.build, feedHash: checked.feedHash,
-          allocationPaise, shares: shares ?? 20,
+          tariff, allocationPaise, shares: shares ?? 20,
           execution: {
             type: orderType,
             ...(needsLimit && limit !== undefined ? { limitPaise: Math.round(limit * 100) } : {}),
@@ -503,7 +515,7 @@
           },
         })
         : await request<RunResult>('', 'POST', {
-          strategy, allocationPaise, ...(shares === undefined ? {} : { shares }),
+          strategy, tariff, allocationPaise, ...(shares === undefined ? {} : { shares }),
         })
       updateRun(result)
       if (startPage) {
@@ -805,9 +817,23 @@
       </section>
       <section class="start-group start-allocation">
         <div class="fields">
+          {#if !overview.account.tariff}
+            <label>Paper account tariff
+              <select required bind:value={selectedTariff}>
+                <option disabled value="">Choose a tariff</option>
+                {#each Object.entries(tariffs) as [value, label]}<option {value}>{label}</option>{/each}
+              </select>
+            </label>
+          {/if}
           <label>Proposed allocation (INR)<input type="number" min={fixture && libraryDraft ? 1520 : 0.01} max={overview.account.initialCashPaise / 100} step="0.01" bind:value={allocation} required></label>
         </div>
-        <dl class="value-list">{@render metric('Available paper cash', cash(overview.account.availablePaise))}</dl>
+        <dl class="value-list">
+          {@render metric('Available paper cash', cash(overview.account.availablePaise))}
+          {#if overview.account.tariff}
+            {@render metric('Paper account tariff', tariffs[overview.account.tariff])}
+          {/if}
+        </dl>
+        <p class="muted">The first deployment sets the simulated tariff for all runs on this account.</p>
       </section>
       <section class="start-group fill-rules">
         <dl class="value-list">
@@ -819,7 +845,7 @@
             {@render metric('Recording', review?.feedRevision ?? overview.playback.revision)}
           {/if}
           {@render metric('Order fills', 'Runs share displayed quote size. Stop orders wait for a trigger; eligible orders cancel any unmatched shares.')}
-          {@render metric('Open buy orders', 'Reserve cash until fill or confirmed cancellation. P&L excludes fees.')}
+          {@render metric('Open buy orders', 'Reserve cash until fill or confirmed cancellation.')}
         </dl>
       </section>
       {/if}
@@ -848,7 +874,7 @@
         {#if activeStrategy}
           <a class="button" href={runPath(activeStrategy)} onclick={follow}>Open existing run</a>
         {:else}
-          <button type="submit" disabled={!!busy || !canStartRun}>Confirm paper deployment</button>
+          <button type="submit" disabled={!!busy || !canStartRun || !tariff}>Confirm paper deployment</button>
         {/if}
       </div>
       {/if}
@@ -891,6 +917,7 @@
             <h2>Open orders and cash</h2>
             <dl class="value-list">
               {@render metric('Open buy orders', pending.filter((order) => order.side.toLowerCase() === 'buy').length)}
+              {@render metric('Charges', cash(run.chargesPaise))}
               {@render metric('Reserved cash', cash(run.blockedPaise))}
               {@render metric('Cancellation', pending.length ? closing ? 'Pending' : 'Required' : (completed || closing) && run.orders.some((order) => order.canceledShares > 0) ? 'Confirmed' : 'No cancellation pending')}
             </dl>
@@ -953,17 +980,18 @@
     {@const totalPnl = run.realizedPnlPaise + run.unrealizedPnlPaise}
     <div id="deployment-stats">
       <dl class="stats-kpis">
-        <div><dt>Total P&L before fees</dt><dd class:positive={totalPnl > 0} class:stats-loss={totalPnl < 0}>{cash(totalPnl)}</dd></div>
-        {@render metric('Total return before fees', 'Unavailable')}
+        <div><dt>Net P&L</dt><dd class:positive={totalPnl > 0} class:stats-loss={totalPnl < 0}>{cash(totalPnl)}</dd></div>
+        {@render metric('Charges', cash(run.chargesPaise))}
         {@render metric('Max drawdown', 'Unavailable')}
-        {@render metric('Realized P&L before fees', cash(run.realizedPnlPaise))}
+        {@render metric('Realized P&L after charges', cash(run.realizedPnlPaise))}
         {@render metric('Filled orders', run.orders.filter(order => order.status === 'filled').length)}
       </dl>
       <p class="card">Equity history is unavailable for this paper run.</p>
       <section class="card stats-card"><h2>Run metrics</h2><dl class="deploy-facts">
+        {@render metric('Tariff', tariffs[run.tariff])}
         {@render metric('Current allocation', cash(run.allocationPaise))}
         {@render metric('Valuation as of', time(run.valuationTime))}
-        {@render metric('Unrealized P&L before fees', cash(run.unrealizedPnlPaise))}
+        {@render metric('Unrealized P&L', cash(run.unrealizedPnlPaise))}
         {@render metric('Orders placed', run.orders.length)}
         {@render metric('Open orders', pendingOrders(run).length)}
         {@render metric('Canceled orders', run.orders.filter(order => order.status === 'canceled').length)}
@@ -982,6 +1010,9 @@
           {@render metric('Allocation', cash(run.allocationPaise))}
           {@render metric('Valuation as of', time(run.valuationTime))}
           {@render metric('Feed', feedLabels[run.feedStatus])}
+          {@render metric('Tariff', tariffs[run.tariff])}
+          {@render metric('Charges', cash(run.chargesPaise))}
+          {@render metric('Net P&L', cash(run.realizedPnlPaise + run.unrealizedPnlPaise))}
           {@render metric('Position', `${run.positionShares} ${run.instrument} shares`)}
           {@render metric('Marked position value', run.valuationPricePaise === null ? 'Unavailable' : cash(run.valuationPricePaise * run.positionShares))}
           {@render metric('Open orders', pending.length)}
@@ -1061,7 +1092,7 @@
                     <li class="row">
                       <div>
                         <h3>{readable(order.side)} {fill.shares} {run.instrument} at {cash(fill.pricePaise)}</h3>
-                        <p class="muted">{time(fill.quoteTime)} · <a href={`${runPath(run)}?view=orders#paper-order-${order.id}`}>Order #{order.id}</a></p>
+                        <p class="muted">{time(fill.quoteTime)} · Charges {cash(fill.chargesPaise)} · <a href={`${runPath(run)}?view=orders#paper-order-${order.id}`}>Order #{order.id}</a></p>
                         <p class="muted">Recorded bid {cash(fill.bidPaise)} × {fill.bidShares} · Offer {cash(fill.askPaise)} × {fill.askShares}</p>
                         {#if fill.availableSharesBefore !== undefined}<p class="muted">{fill.availableSharesBefore} shares remained on the execution side before this order.</p>{/if}
                       </div>
@@ -1084,7 +1115,7 @@
                   {@render metric('Soft close', time(frozen.recordedAt))}
                   {@render metric('Shares retained at close', frozen.positionShares)}
                   {@render metric('Value at soft close', frozen.valuationPricePaise === null ? 'Unavailable' : cash(frozen.positionShares * frozen.valuationPricePaise))}
-                  {@render metric('P&L after soft close, before fees', frozen.valuationPricePaise === null ? 'Unavailable' : cash(run.realizedPnlPaise + run.unrealizedPnlPaise - frozen.realizedPnlPaise - frozen.unrealizedPnlPaise))}
+                  {@render metric('Net P&L since soft close', frozen.valuationPricePaise === null ? 'Unavailable' : cash(run.realizedPnlPaise + run.unrealizedPnlPaise - frozen.realizedPnlPaise - frozen.unrealizedPnlPaise))}
                 </dl>
               {/if}
             </section>
@@ -1158,6 +1189,7 @@
       </div>
       <dl class="deploy-facts">
         {@render metric('Cash', cash(overview.account.cashPaise))}
+        {@render metric('Tariff', overview.account.tariff ? tariffs[overview.account.tariff] : 'Not set')}
         {@render metric('Blocked cash', cash(overview.account.blockedPaise))}
         {@render metric('Available cash', cash(overview.account.availablePaise))}
         {@render metric('Recorded feed', playbackLabels[overview.playback.status])}

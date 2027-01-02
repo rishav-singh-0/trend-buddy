@@ -52,7 +52,7 @@ async function reopenRunning(page: Page) {
   }).toPass({ timeout: 15_000 })
 }
 
-async function deployBeforeOpen(page: Page, symbol: string) {
+async function deployBeforeOpen(page: Page, symbol: string, tariff: string) {
   await page.goto('/strategies')
   await page.getByRole('button', { name: 'Settings', exact: true }).click()
   await page.getByLabel('Live data provider').selectOption({ label: 'Zerodha' })
@@ -71,7 +71,10 @@ async function deployBeforeOpen(page: Page, symbol: string) {
   await page.getByRole('spinbutton', { name: /^Shares/ }).fill('2')
   await page.getByRole('spinbutton', { name: /Proposed allocation/ }).fill('1000')
   await page.getByRole('combobox', { name: 'Order type' }).selectOption({ label: 'Market' })
-  await page.getByRole('button', { name: 'Confirm paper deployment' }).click()
+  const confirm = page.getByRole('button', { name: 'Confirm paper deployment' })
+  await expect(confirm).toBeDisabled()
+  await page.getByRole('combobox', { name: 'Paper account tariff' }).selectOption(tariff)
+  await confirm.click()
 
   await expect(page.getByText('Waiting for market open', { exact: true }).first()).toBeVisible()
   await expect(page.getByText(`0 ${symbol}.NSE shares`, { exact: true })).toBeVisible()
@@ -80,13 +83,17 @@ async function deployBeforeOpen(page: Page, symbol: string) {
 test('paper: scheduled deployment stays flat before market open', async ({ page }) => {
   await marketTime('03:40:00')
   await liquidity(100)
-  await deployBeforeOpen(page, 'TCS')
+  await deployBeforeOpen(page, 'TCS', 'zerodhaNseCashV1')
+  await expect(page.getByText('Zerodha NSE cash v1', { exact: true })).toBeVisible()
   await page.getByRole('tab', { name: 'Orderbook' }).click()
   await expect(page.getByRole('row').filter({ hasText: /buy|sell/i })).toHaveCount(0)
   await page.getByRole('tab', { name: 'Overview' }).click()
   await page.getByRole('link', { name: 'Soft close', exact: true }).click()
   await page.getByRole('button', { name: 'Confirm soft close' }).click()
   await expect(page.getByText(/Soft close complete/)).toBeVisible()
+  await page.goto('/deploy/start')
+  await expect(page.getByText('Zerodha NSE cash v1', { exact: true })).toBeVisible()
+  await expect(page.getByRole('combobox', { name: 'Paper account tariff' })).toHaveCount(0)
 })
 
 for (const mode of ['soft close', 'square-off'] as const) {
@@ -95,7 +102,7 @@ for (const mode of ['soft close', 'square-off'] as const) {
     await marketTime('03:40:00')
     await liquidity(mode === 'soft close' ? 1 : 100)
     const symbol = mode === 'soft close' ? 'INFY' : 'TITAN'
-    await deployBeforeOpen(page, symbol)
+    await deployBeforeOpen(page, symbol, mode === 'soft close' ? 'none' : 'growwNseCashV1')
     // Deliver one completed candle and a fresh quote at each market step.
     for (const minute of [46, 47, 48, 49]) {
       for (const seconds of ['02', '06']) await quoteAt(page, `03:${minute}:${seconds}`)
@@ -109,6 +116,10 @@ for (const mode of ['soft close', 'square-off'] as const) {
     const buyOrder = page.getByRole('row').filter({ hasText: /Buy · 2/ })
     await expect(buyOrder.getByText(`${filled} filled`, { exact: true })).toBeVisible()
     await expect(buyOrder.getByRole('cell', { name: /^₹105\.00/ })).toBeVisible()
+    await buyOrder.getByRole('button', { name: /Order details/ }).click()
+    const details = page.getByRole('dialog')
+    await expect(details).toContainText(mode === 'soft close' ? 'Charges ₹0.00' : /Charges ₹[1-9]/)
+    await details.getByRole('button', { name: 'Close' }).click()
     await page.getByRole('tab', { name: 'Overview' }).click()
 
     await page.getByRole('button', { name: 'Pause', exact: true }).click()

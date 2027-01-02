@@ -209,7 +209,7 @@
       <div><dt>Reserved</dt><dd>{paperMoney.format(selected.reservedPaise / 100)}</dd></div>
     </dl>
     {#each selected.fills as fill}
-      <p>{fill.shares} at {paperMoney.format(fill.pricePaise / 100)} · {marketDate(paperDate(fill.quoteTime))} · {paperTime.format(new Date(fill.quoteTime))} IST</p>
+      <p>{fill.shares} at {paperMoney.format(fill.pricePaise / 100)} · Charges {paperMoney.format(fill.chargesPaise / 100)} · {marketDate(paperDate(fill.quoteTime))} · {paperTime.format(new Date(fill.quoteTime))} IST</p>
     {/each}
   {/if}
   <footer><form method="dialog"><button class="action">Close</button></form></footer>
