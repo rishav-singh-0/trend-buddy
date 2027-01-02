@@ -428,7 +428,7 @@ fn run_inputs(
         ));
         let mut signal = Crossover::new(run);
         for &close in input.warmup {
-            signal.on_close(close, 0);
+            signal.evaluate(close, 0);
         }
         states.insert(
             instrument_id,
@@ -939,7 +939,7 @@ impl SmaStrategy {
         stock.last_completed = Some(time);
         let close = price_paise(bar.close)?;
         let mut trace = self.trace.borrow_mut();
-        let (side, metrics) = match stock.signal.on_close(close, trace.shares(instrument)) {
+        let (side, metrics) = match stock.signal.evaluate(close, trace.shares(instrument)) {
             CloseDecision::WarmingUp { consecutive } => {
                 trace.record(
                     instrument,

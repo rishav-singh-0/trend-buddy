@@ -2,7 +2,7 @@ mod candles;
 mod explorer;
 mod native_replay;
 #[cfg(test)]
-pub(crate) use native_replay::{run_backtest, NativeConfig};
+pub(crate) use native_replay::{NativeConfig, run_backtest};
 mod scheduled_close;
 mod signal_bars;
 

@@ -18,7 +18,7 @@ averages differ by at least 1/375² paise, more than one unit of precision.
 For larger inputs preserve the exact comparison until the next reset:
 eleven equal closes of 10^15 paise then one paise higher should buy at
 periods 10 and 11. Both native values round to the same binary64 value.
-The exact comparison uses the window already required by paper checkpoints.
+The exact comparison uses a bounded in-memory window; it is not a persisted indicator checkpoint.
 
 ## Timing and results
 
@@ -33,3 +33,23 @@ The 16 non-ignored adoption fixtures, 21 replay tests, paper SMA test,
 two indicator fixtures and disposable TimescaleDB launch/rerun test passed.
 The saved event page includes the warm-up count, baseline and ordinary
 holds, and missing-minute explanation.
+
+## Paper parity
+
+The recorded BEL fixture feeds both native callbacks nine minute closes at
+₹100, 100, 100, 100, 90, 120, 120, 80, 80, starting flat. Slow periods
+three and five (fast two) establish different baselines. Both buy at close
+six and sell at close eight. The fixture compares each timestamp, warm-up
+count, hold explanation, metrics and side. Only the one-share deployment
+compares fill prices and size against historical execution. The other
+deployment consumes ten remaining shares at each later eligible quote.
+
+One trader per feed keeps the native strategy registry on its owning thread.
+The paper worker publishes completed external minute closes only after the
+deployment's IOC settles. The price-only bar is never matching liquidity.
+A cold recorded deployment replays at most one lookback of committed inputs
+without dispatching orders. Resume requires the pinned build, tape, decision
+timestamps, close prices and settled holdings to agree. Old JSON remains
+readable, but a legacy indicator checkpoint alone cannot authorize resume.
+An incoming feed has no pinned history: explicit review and a new consecutive
+lookback are required after interruption. No broker orders are submitted.

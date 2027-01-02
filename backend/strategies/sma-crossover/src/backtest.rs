@@ -108,7 +108,7 @@ impl Crossover {
         self.slow.update_raw(close as f64);
     }
 
-    pub fn on_close(&mut self, close_paise: u64, shares: u64) -> CloseDecision {
+    pub fn evaluate(&mut self, close_paise: u64, shares: u64) -> CloseDecision {
         self.update(close_paise);
         if !self.slow.initialized {
             return CloseDecision::WarmingUp {

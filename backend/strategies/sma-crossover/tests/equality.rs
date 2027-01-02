@@ -16,11 +16,11 @@ fn distinct_averages_do_not_collapse_to_a_hold_at_high_precision() {
     let mut signal = Crossover::new(configure(10, 11));
     let price = 1_000_000_000_000_000;
     for _ in 0..11 {
-        signal.on_close(price, 0);
+        signal.evaluate(price, 0);
     }
     // 1/10 > 1/11 paise, although both round to the same f64 at this price.
     assert!(matches!(
-        signal.on_close(price + 1, 0),
+        signal.evaluate(price + 1, 0),
         CloseDecision::Order {
             side: Side::Buy,
             ..

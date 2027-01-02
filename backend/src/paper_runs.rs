@@ -22,7 +22,7 @@ use trend_buddy_strategy_core::scheduled_close::{
     CloseBacktest, CloseDecision, Side as SignalSide,
 };
 
-use crate::paper_matcher::{ Quote, Side};
+use crate::paper_matcher::{Quote, Side};
 use crate::strategies::{self, recorded_entry};
 
 const MAX_SHARES: i64 = 100;
@@ -827,34 +827,86 @@ impl StoredRun {
     }
 
     fn verified_history(&self, set: &RecordingSet) -> bool {
-        if self.view.strategy.fixture().is_some() || self.live_key.is_some() {
+        if self.view.strategy.fixture().is_some() {
             return true;
         }
-        let Some((_, strategy)) = self.view.strategy.compiled() else {return false};
-        let Some(plan) = &self.view.deployment else {return false};
-        if !self.has_build() || !self.has_source(set) || self.cursor > set.frames.len()
-            || strategy.definition.resolve(plan.parameters.clone()).as_ref() != Ok(&plan.parameters) {
+        let Some((_, strategy)) = self.view.strategy.compiled() else {
+            return false;
+        };
+        let Some(plan) = &self.view.deployment else {
+            return false;
+        };
+        if !self.has_build()
+            || (self.live_key.is_none()
+                && (!self.has_source(set) || self.cursor > set.frames.len()))
+            || strategy
+                .definition
+                .resolve(plan.parameters.clone())
+                .as_ref()
+                != Ok(&plan.parameters)
+        {
             return false;
         }
         let mut position = 0_i128;
         for order in &self.view.orders {
-            let filled = order.fills.iter().map(|f| i128::from(f.shares)).sum::<i128>();
-            if filled != i128::from(order.filled_shares) {return false}
-            position += if order.side == OrderSide::Buy { filled } else { -filled };
-            if position < 0 { return false }
+            let filled = order
+                .fills
+                .iter()
+                .map(|f| i128::from(f.shares))
+                .sum::<i128>();
+            if filled != i128::from(order.filled_shares) {
+                return false;
+            }
+            position += if order.side == OrderSide::Buy {
+                filled
+            } else {
+                -filled
+            };
+            if position < 0 {
+                return false;
+            }
         }
-        if position != i128::from(self.view.position_shares) {return false}
+        if position != i128::from(self.view.position_shares) {
+            return false;
+        }
+        // Incoming feeds start a fresh lookback after explicit reconciliation;
+        // only a pinned recording can establish pre-interruption continuity.
+        if self.live_key.is_some() {
+            return true;
+        }
         let tape = &set.sources[&self.view.instrument];
         let mut expected = Vec::new();
-        for event in self.view.events.iter().rev().filter(|e| e.kind == "strategyDecision").take((strategy.configure)(&plan.parameters).lookback) {
-            let Some(time) = event.quote_time else {return false};
+        for event in self
+            .view
+            .events
+            .iter()
+            .rev()
+            .filter(|e| e.kind == "strategyDecision")
+            .take((strategy.configure)(&plan.parameters).lookback)
+        {
+            let Some(time) = event.quote_time else {
+                return false;
+            };
             if let Some(&(later, _)) = expected.last() {
-                if later - time != chrono::TimeDelta::minutes(1) {break}
+                if later - time != chrono::TimeDelta::minutes(1) {
+                    break;
+                }
             }
-            let Ok(index) = tape.frames.binary_search_by_key(&time, |f| f.time) else {return false};
+            let Ok(index) = tape.frames.binary_search_by_key(&time, |f| f.time) else {
+                return false;
+            };
             let frame = &tape.frames[index];
-            let Some(price) = frame.close_paise else {return false};
-            if frame.quote.is_none() || frame.close_only || set.frames[..self.cursor].last().is_none_or(|f| f.time < time) { return false }
+            let Some(price) = frame.close_paise else {
+                return false;
+            };
+            if frame.quote.is_none()
+                || frame.close_only
+                || set.frames[..self.cursor]
+                    .last()
+                    .is_none_or(|f| f.time < time)
+            {
+                return false;
+            }
             expected.push((time, price));
         }
         self.closes.iter().rev().copied().eq(expected)
@@ -939,7 +991,8 @@ impl StoredRun {
         quote: TopOfBook,
         remaining: &mut TopOfBook,
         time: DateTime<Utc>,
-        matcher: &mut Runtime,
+        available: i64,
+        runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
         let order = self.view.orders.last_mut().context("No pending IOC")?;
         ensure!(order.status == OrderStatus::Pending, "IOC already settled");
@@ -966,7 +1019,7 @@ impl StoredRun {
             OrderSide::Buy => remaining.ask_shares,
             OrderSide::Sell => remaining.bid_shares,
         };
-        let matched = matcher.matcher.match_ioc(
+        let matched = match runtime.matcher.match_ioc(
             &self.view.instrument,
             side,
             order.requested_shares as u64,
@@ -976,7 +1029,22 @@ impl StoredRun {
                 bid_shares: quote.bid_shares as u64,
                 ask_shares: quote.ask_shares as u64,
             },
-        )?;
+            // Only this order's hold becomes spendable at dispatch.
+            (available + order.reserved_paise).max(0),
+        ) {
+            Ok(matched) => matched,
+            Err(error) => {
+                let Some(denied) = error.downcast_ref::<nautilus_model::events::OrderDenied>()
+                else {
+                    return Err(error);
+                };
+                order.status = OrderStatus::Rejected;
+                self.view.blocked_paise -= order.reserved_paise;
+                order.reserved_paise = 0;
+                self.event("orderRejected", denied.reason.to_string(), Some(time));
+                return Ok(());
+            }
+        };
         ensure!(
             matched.canceled_shares
                 == (order.requested_shares - available_shares_before).max(0) as u64,
@@ -1047,8 +1115,8 @@ impl StoredRun {
         index: usize,
         quote: TopOfBook,
         remaining: &mut TopOfBook,
-        spendable: i64,
-        matcher: &mut Runtime,
+        (spendable, available): (i64, i64),
+        runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
         self.cursor = index + 1;
         let had_pending = self.pending();
@@ -1062,7 +1130,7 @@ impl StoredRun {
             self.cancel_pending("The scheduled paper order expired across a gap in the recording.");
         }
         if self.pending() {
-            self.execute(quote, remaining, frame.time, matcher)?;
+            self.execute(quote, remaining, frame.time, available, runtime)?;
         } else if self.view.status == RunStatus::Closing && self.view.position_shares > 0 {
             self.place(
                 OrderSide::Sell,
@@ -1070,10 +1138,10 @@ impl StoredRun {
                 0,
                 Some(frame.time),
             );
-            self.execute(quote, remaining, frame.time, matcher)?;
+            self.execute(quote, remaining, frame.time, available, runtime)?;
         }
         if !frame.close_only && self.view.status == RunStatus::Running && self.has_build() {
-            let decision = self.decision(frame, quote, matcher)?;
+            let decision = self.decision(frame, quote, runtime)?;
             if !self.pending() && (!had_pending || self.view.strategy.fixture().is_none()) {
                 match decision {
                     Some(OrderSide::Buy) => {
@@ -1103,7 +1171,12 @@ impl StoredRun {
         Ok(())
     }
 
-    fn decision(&mut self, frame: &Frame, quote: TopOfBook, runtime: &mut Runtime) -> anyhow::Result<Option<OrderSide>> {
+    fn decision(
+        &mut self,
+        frame: &Frame,
+        quote: TopOfBook,
+        runtime: &mut Runtime,
+    ) -> anyhow::Result<Option<OrderSide>> {
         if let Some((version, threshold)) = self.view.strategy.fixture() {
             let ceiling = self
                 .view
@@ -1139,7 +1212,11 @@ impl StoredRun {
         } else {
             frame.time
         };
-        if self.closes.last().is_some_and(|(prior, _)| close_time - *prior != chrono::TimeDelta::minutes(1)) {
+        if self
+            .closes
+            .last()
+            .is_some_and(|(prior, _)| close_time - *prior != chrono::TimeDelta::minutes(1))
+        {
             self.closes.clear();
         }
         let decision = runtime.evaluate(self, configured, (close_time, close), frame.time)?;
@@ -1225,7 +1302,9 @@ impl StoredRun {
     }
 
     fn interrupt(&mut self, reason: &str, time: Option<DateTime<Utc>>) {
-        if self.live_key.is_some() {self.closes.clear();}
+        if self.live_key.is_some() {
+            self.closes.clear();
+        }
         if self.view.status == RunStatus::Running {
             self.view.status = RunStatus::Paused;
         }
@@ -1308,7 +1387,11 @@ async fn load_runs(
         .iter()
         .map(|state| serde_json::from_str(state))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(AccountState { initial_cash, playback, runs })
+    Ok(AccountState {
+        initial_cash,
+        playback,
+        runs,
+    })
 }
 
 async fn read_account(pool: &PgPool) -> anyhow::Result<AccountState> {
@@ -1316,11 +1399,10 @@ async fn read_account(pool: &PgPool) -> anyhow::Result<AccountState> {
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
         .await?;
-    let (initial_cash, playback): (i64, String) = sqlx::query_as(
-        "SELECT initial_cash_paise, playback::text FROM paper_account WHERE id",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
+    let (initial_cash, playback): (i64, String) =
+        sqlx::query_as("SELECT initial_cash_paise, playback::text FROM paper_account WHERE id")
+            .fetch_one(&mut *tx)
+            .await?;
     let state = load_runs(&mut tx, initial_cash, serde_json::from_str(&playback)?).await?;
     tx.commit().await?;
     Ok(state)
@@ -1851,8 +1933,13 @@ async fn change(
         ));
     }
     let incoming = run.live_key.is_some();
-    if matches!(action, Action::Resume) && run.view.status == RunStatus::Paused && !run.verified_history(recording()) {
-        return Err(ApiError::conflict("Cannot verify paper closes and execution history. The strategy must stay paused."));
+    if matches!(action, Action::Resume)
+        && run.view.status == RunStatus::Paused
+        && !run.verified_history(recording())
+    {
+        return Err(ApiError::conflict(
+            "Cannot verify paper closes and execution history. The strategy must stay paused.",
+        ));
     }
     if !incoming
         && matches!(action, Action::Resume | Action::SquareOff)
@@ -2107,12 +2194,12 @@ pub(crate) async fn start_worker(pool: PgPool, broker: Option<Arc<Zerodha>>) -> 
     tx.commit().await?;
     tokio::spawn(live::worker(pool.clone(), broker));
     tokio::spawn(async move {
-        let mut matcher = Runtime::default();
+        let mut runtime = Runtime::default();
         let mut interval = tokio::time::interval(PAUSE_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
-            if let Err(error) = tick(&pool, &mut matcher).await {
+            if let Err(error) = tick(&pool, &mut runtime).await {
                 eprintln!("paper quote worker: {error:#}");
             }
         }
@@ -2120,7 +2207,7 @@ pub(crate) async fn start_worker(pool: PgPool, broker: Option<Arc<Zerodha>>) -> 
     Ok(())
 }
 
-async fn tick(pool: &PgPool, matcher: &mut Runtime) -> anyhow::Result<()> {
+async fn tick(pool: &PgPool, runtime: &mut Runtime) -> anyhow::Result<()> {
     let mut tx = pool.begin().await?;
     let (initial_cash, playback) = lock_account(&mut tx).await?;
     if !playback.started || playback.interrupted || !playback.matches_current() {
@@ -2146,7 +2233,7 @@ async fn tick(pool: &PgPool, matcher: &mut Runtime) -> anyhow::Result<()> {
     let mut state = load_runs(&mut tx, initial_cash, playback).await?;
     let cursor = state.playback.cursor;
     // Do not reuse native state after a failed save, commit or canceled future.
-    let mut pending = std::mem::take(matcher);
+    let mut pending = std::mem::take(runtime);
     let changed = state.advance_recordings(recording(), &mut pending)?;
     let dirty = cursor != state.playback.cursor || !changed.is_empty();
     for index in changed {
@@ -2156,7 +2243,7 @@ async fn tick(pool: &PgPool, matcher: &mut Runtime) -> anyhow::Result<()> {
         save_playback(&mut tx, &state.playback).await?;
     }
     tx.commit().await?;
-    *matcher = pending;
+    *runtime = pending;
     Ok(())
 }
 
@@ -2169,7 +2256,7 @@ impl AccountState {
     fn advance_recordings(
         &mut self,
         set: &RecordingSet,
-        matcher: &mut Runtime,
+        runtime: &mut Runtime,
     ) -> anyhow::Result<Vec<usize>> {
         let mut changed = Vec::new();
         if !self.playback.started
@@ -2231,7 +2318,8 @@ impl AccountState {
             }
             return Ok(changed);
         }
-        matcher.matcher.next_frame();
+        runtime.retain(&self.runs)?;
+        runtime.matcher.next_frame();
         let mut books = BTreeMap::new();
         for run_index in 0..self.runs.len() {
             let run = &self.runs[run_index];
@@ -2247,14 +2335,15 @@ impl AccountState {
                 }
                 self.playback.latest_quote_time = Some(frame.time);
                 let remaining = books.entry(run.view.instrument.clone()).or_insert(quote);
-                let spendable = self.spendable(run, self.balance().available_paise);
+                let available = self.balance().available_paise;
+                let spendable = self.spendable(run, available);
                 self.runs[run_index].apply_frame(
                     observation,
                     index,
                     quote,
                     remaining,
-                    spendable,
-                    matcher,
+                    (spendable, available),
+                    runtime,
                 )?;
             } else if run.has_source(set) && run.view.position_shares > 0 {
                 self.runs[run_index].mark(quote.bid_paise, frame.time);
@@ -2417,6 +2506,56 @@ mod tests {
     }
 
     #[test]
+    fn incoming_sma_waits_for_consecutive_published_closes_after_a_gap() -> anyhow::Result<()> {
+        let start = DateTime::parse_from_rfc3339("2026-01-06T03:46:02Z")?.to_utc();
+        let mut runtime = Runtime::default();
+        let mut run = test_run(Strategy::Compiled("infosys-sma-cross-v1@1".into()));
+        run.live_key = Some("NSE_EQ|TEST".into());
+        run.view.deployment = Some(PaperPlan {
+            build: run.view.strategy.build().unwrap().into(),
+            parameters: serde_json::from_value(serde_json::json!({"fastPeriod":1,"slowPeriod":2}))?,
+            feed_hash: "incoming".into(),
+            execution: Execution::Market {},
+        });
+        let quote = TopOfBook {
+            bid_paise: 100,
+            ask_paise: 100,
+            bid_shares: 1,
+            ask_shares: 1,
+        };
+        for (minute, price) in [(0, 100), (1, 90), (3, 110), (4, 90), (5, 110)] {
+            if minute == 3 {
+                runtime.retain(&[])?;
+                run.view.id = 3;
+            }
+            let frame = Frame {
+                time: start + chrono::TimeDelta::minutes(minute),
+                quote: Some(quote),
+                entry_one: false,
+                entry_two: false,
+                close_only: false,
+                close_paise: Some(price),
+            };
+            run.apply_frame(
+                &frame,
+                minute as usize,
+                quote,
+                &mut quote.clone(),
+                (1000, 1000),
+                &mut runtime,
+            )?;
+            assert_eq!(run.pending(), minute == 5);
+            if minute == 3 {
+                assert_eq!(
+                    run.view.events.last().unwrap().message,
+                    "Warming up: 1/2 closes"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn discovered_sma_trades_bel_from_closes_and_fills_on_later_quotes() -> anyhow::Result<()> {
         use serde_json::json;
         let start = DateTime::parse_from_rfc3339("2026-01-06T03:46:00Z")?.to_utc();
@@ -2463,15 +2602,35 @@ mod tests {
         });
         let mut short: StoredRun = serde_json::from_value(serde_json::to_value(&run)?)?;
         short.view.id = 2;
-        short.view.deployment.as_mut().unwrap().parameters.insert("slowPeriod".into(), json!(3));
+        short
+            .view
+            .deployment
+            .as_mut()
+            .unwrap()
+            .parameters
+            .insert("slowPeriod".into(), json!(3));
         short.view.requested_shares = 1;
-        let mut matcher = Runtime::default();
+        let mut runtime = Runtime::default();
         for (i, frame) in tape.frames.iter().enumerate() {
-            matcher.matcher.next_frame();
+            runtime.matcher.next_frame();
             let quote = frame.quote.unwrap();
             let mut remaining = quote;
-            short.apply_frame(frame, i, quote, &mut remaining, 100_000, &mut matcher)?;
-            run.apply_frame(frame, i, quote, &mut remaining, 100_000, &mut matcher)?;
+            short.apply_frame(
+                frame,
+                i,
+                quote,
+                &mut remaining,
+                (100_000, 100_000),
+                &mut runtime,
+            )?;
+            run.apply_frame(
+                frame,
+                i,
+                quote,
+                &mut remaining,
+                (100_000, 100_000),
+                &mut runtime,
+            )?;
             match i {
                 0..=4 => assert!(run.view.orders.is_empty()),
                 5 | 7 => assert!(run.pending()),
@@ -2487,7 +2646,10 @@ mod tests {
                 legacy.as_object_mut().unwrap().remove("closes");
                 legacy["close_state"] = json!([frame.time, {"fast":2,"slow":5,"closes":[10000,10000,10000,10000,9000],"previous":-1}]);
                 let old: StoredRun = serde_json::from_value(legacy)?;
-                assert_eq!(old.view.events.last().unwrap().message, run.view.events.last().unwrap().message);
+                assert_eq!(
+                    old.view.events.last().unwrap().message,
+                    run.view.events.last().unwrap().message
+                );
                 assert!(!old.verified_history(&set));
                 let mut missing: StoredRun = serde_json::from_value(serde_json::to_value(&run)?)?;
                 missing.view.events.pop();
@@ -2497,43 +2659,101 @@ mod tests {
                 assert!(action(&mut run, Action::Reconcile));
                 assert!(action(&mut run, Action::Resume));
                 assert!(run.view.orders.is_empty());
-                matcher = Runtime::default();
+                runtime = Runtime::default();
             }
         }
         use trend_buddy_strategy_core::replay::{NativeCandle, NativeEvent};
-        let candles: Vec<_> = tape.frames.iter().map(|f| {
-            let close = f.close_paise.unwrap();
-            NativeCandle {
-                time: f.time.timestamp() - 60,
-                open_paise: 10_000, high_paise: close.max(10_000), low_paise: close.min(10_000),
-                close_paise: close, volume: 11,
-            }
-        }).collect();
+        let candles: Vec<_> = tape
+            .frames
+            .iter()
+            .map(|f| {
+                let close = f.close_paise.unwrap();
+                NativeCandle {
+                    time: f.time.timestamp() - 60,
+                    open_paise: 10_000,
+                    high_paise: close.max(10_000),
+                    low_paise: close.min(10_000),
+                    close_paise: close,
+                    volume: 11,
+                }
+            })
+            .collect();
         for (paper, slow_period) in [(&run, 5), (&short, 3)] {
             let historical = crate::backtests::run_backtest(
-                tape.instrument.parse()?, &candles, candles[0].time, candles.last().unwrap().time + 60,
-                crate::backtests::NativeConfig {fast_period: 2, slow_period},
+                tape.instrument.parse()?,
+                &candles,
+                candles[0].time,
+                candles.last().unwrap().time + 60,
+                crate::backtests::NativeConfig {
+                    fast_period: 2,
+                    slow_period,
+                },
             )?;
-            let decisions = historical.iter().flat_map(|frame| frame.events.iter().filter_map(move |e| {
-                let message = match e {
-                    NativeEvent::Skipped {consecutive_candles, required_candles, ..} => format!("Warming up: {consecutive_candles}/{required_candles} closes"),
-                    NativeEvent::Hold {reason, metrics} => format!("{reason}. {}", json!(metrics)),
-                    NativeEvent::Signal {side, metrics} => format!("{side:?}. {}", json!(metrics)),
-                    _ => return None,
-                };
-                Some((frame.time, message))
-            })).collect::<Vec<_>>();
-            let actual = paper.view.events.iter().filter(|e| e.kind == "strategyDecision")
-                .map(|e| (e.quote_time.unwrap().timestamp(), e.message.clone())).collect::<Vec<_>>();
+            let decisions = historical
+                .iter()
+                .flat_map(|frame| {
+                    frame.events.iter().filter_map(move |e| {
+                        let message = match e {
+                            NativeEvent::Skipped {
+                                consecutive_candles,
+                                required_candles,
+                                ..
+                            } => format!(
+                                "Warming up: {consecutive_candles}/{required_candles} closes"
+                            ),
+                            NativeEvent::Hold { reason, metrics } => {
+                                format!("{reason}. {}", json!(metrics))
+                            }
+                            NativeEvent::Signal { side, metrics } => {
+                                format!("{side:?}. {}", json!(metrics))
+                            }
+                            _ => return None,
+                        };
+                        Some((frame.time, message))
+                    })
+                })
+                .collect::<Vec<_>>();
+            let actual = paper
+                .view
+                .events
+                .iter()
+                .filter(|e| e.kind == "strategyDecision")
+                .map(|e| (e.quote_time.unwrap().timestamp(), e.message.clone()))
+                .collect::<Vec<_>>();
             assert_eq!(actual, decisions, "slow period {slow_period}");
             if slow_period == 3 {
-                let fills = historical.iter().flat_map(|f| &f.events).filter_map(|e| match e {
-                    NativeEvent::Fill {price_paise, shares, side, ..} => Some((format!("{side:?}"), *price_paise, *shares)),
-                    _ => None,
-                }).collect::<Vec<_>>();
-                let paper_fills = paper.view.orders.iter().flat_map(|order| order.fills.iter().map(move |f| {
-                    (if order.side == OrderSide::Buy {"Buy"} else {"Sell"}.to_owned(), f.price_paise as u64, f.shares as u64)
-                })).collect::<Vec<_>>();
+                let fills = historical
+                    .iter()
+                    .flat_map(|f| &f.events)
+                    .filter_map(|e| match e {
+                        NativeEvent::Fill {
+                            price_paise,
+                            shares,
+                            side,
+                            ..
+                        } => Some((format!("{side:?}"), *price_paise, *shares)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                let paper_fills = paper
+                    .view
+                    .orders
+                    .iter()
+                    .flat_map(|order| {
+                        order.fills.iter().map(move |f| {
+                            (
+                                if order.side == OrderSide::Buy {
+                                    "Buy"
+                                } else {
+                                    "Sell"
+                                }
+                                .to_owned(),
+                                f.price_paise as u64,
+                                f.shares as u64,
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>();
                 assert_eq!(paper_fills, fills);
             }
         }
@@ -2586,7 +2806,8 @@ mod tests {
         let build = strategy.build().unwrap().to_owned();
         let runs = sources
             .into_iter()
-            .enumerate().map(|(id,source)| {
+            .enumerate()
+            .map(|(id, source)| {
                 let mut run = test_run(strategy.clone());
                 run.view.id = id as i64;
                 run.view.instrument.clone_from(&source.instrument);
@@ -2603,9 +2824,9 @@ mod tests {
         let mut state = account(runs);
         state.playback.revision = Some(set.revision.clone());
         state.playback.hash = Some(set.hash.clone());
-        let mut matcher = Runtime::default();
+        let mut runtime = Runtime::default();
         for _ in &set.frames {
-            state.advance_recordings(&set, &mut matcher)?;
+            state.advance_recordings(&set, &mut runtime)?;
         }
         assert!(!state.playback.interrupted);
         for (run, price, size) in [(&state.runs[0], 10000, 3), (&state.runs[1], 25000, 7)] {
@@ -2741,8 +2962,8 @@ mod tests {
         let id = started["run"]["id"].as_i64().unwrap();
 
         // Each tick loads persisted state and commits without any browser request.
-        let mut matcher = Runtime::default();
-        tick(&pool, &mut matcher).await?;
+        let mut runtime = Runtime::default();
+        tick(&pool, &mut runtime).await?;
         sqlx::raw_sql(
             "
             CREATE FUNCTION fail_fill() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -2753,7 +2974,7 @@ mod tests {
         )
         .execute(&pool)
         .await?;
-        let failure = tick(&pool, &mut matcher).await.unwrap_err();
+        let failure = tick(&pool, &mut runtime).await.unwrap_err();
         assert!(format!("{failure:#}").contains("injected commit failure"));
         let rolled_back = read_account(&pool).await?;
         assert_eq!(rolled_back.playback.cursor, 1);
@@ -2761,8 +2982,8 @@ mod tests {
         sqlx::query("DROP TRIGGER reject_fill ON paper_runs")
             .execute(&pool)
             .await?;
-        tick(&pool, &mut matcher).await?;
-        tick(&pool, &mut matcher).await?;
+        tick(&pool, &mut runtime).await?;
+        tick(&pool, &mut runtime).await?;
         let detail = format!("/api/paper-runs/{id}");
         let (status, fetched) = request("GET", detail.as_str(), Value::Null).await?;
         assert_eq!(status, StatusCode::OK);
@@ -2807,6 +3028,108 @@ mod tests {
         assert_eq!(canceled["run"]["positionShares"], 8);
         assert_eq!(canceled["run"]["blockedPaise"], 0);
         assert_eq!(canceled["run"]["orders"][1]["status"], "canceled");
+        Ok(())
+    }
+
+    #[test]
+    fn paper_account_protects_allocations_and_settles_simultaneous_holds_once() -> anyhow::Result<()>
+    {
+        use serde_json::json;
+        let start = DateTime::parse_from_rfc3339("2026-01-06T03:46:00Z")?.to_utc();
+        let replay = |ask, first, second, count| -> anyhow::Result<RunsResponse> {
+            let frames = [100, 100, 100, 100, 90, 120, 120, 80, 80]
+                .into_iter()
+                .enumerate()
+                .map(|(i, close)| {
+                    json!({
+                        "time":start + chrono::TimeDelta::minutes(i as i64), "entryOne":i==5,
+                        "closePaise":close * 100, "quote":{
+                            "bidPaise":140_000, "askPaise":ask, "bidShares":2, "askShares":2
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+            let tape = parse_recording(&serde_json::to_vec(&json!({
+                "revision":"risk", "instrument":"INFY.NSE", "frames":frames
+            }))?)?;
+            let run = |strategy: Strategy, allocation_paise, parameters| {
+                let build = strategy.build().unwrap().to_owned();
+                let mut run = StoredRun::new(Start {
+                    strategy,
+                    allocation_paise,
+                    shares: 1,
+                });
+                run.view.feed_revision.clone_from(&tape.revision);
+                run.view.deployment = Some(PaperPlan {
+                    build,
+                    feed_hash: tape.hash.clone(),
+                    parameters,
+                    execution: Execution::Market {},
+                });
+                run
+            };
+            let mut state = account(vec![
+                run(Strategy::EntryOne, first, Default::default()),
+                run(
+                    Strategy::Compiled("infosys-sma-cross-v1@1".into()),
+                    second,
+                    serde_json::from_value(json!({"fastPeriod":2,"slowPeriod":5}))?,
+                ),
+            ]);
+            state.initial_cash = first + second;
+            let set = RecordingSet::new(vec![tape])?;
+            state.playback.revision = Some(set.revision.clone());
+            state.playback.hash = Some(set.hash.clone());
+            let mut runtime = Runtime::default();
+            for _ in 0..count {
+                state.advance_recordings(&set, &mut runtime)?;
+            }
+            Ok(state.list())
+        };
+        let denied = replay(2_500_000, 3_000_000, 2_000_000, 6)?;
+        assert_eq!(denied.account.available_paise, 5_000_000);
+        let sma = &denied.runs[0];
+        assert_eq!(sma.available_paise, 2_000_000);
+        assert!(sma.orders[0].status == OrderStatus::Rejected);
+        assert_eq!(
+            sma.events.last().unwrap().message,
+            "Available paper buying power could not fund one share."
+        );
+
+        let held = replay(150_000, 152_000, 150_000, 6)?;
+        assert_eq!(held.account.blocked_paise, 302_000);
+        assert_eq!(held.account.available_paise, 0);
+        let filled = replay(150_000, 152_000, 150_000, 7)?;
+        assert_eq!(filled.account.blocked_paise, 0);
+        assert_eq!(filled.account.available_paise, 2_000);
+        assert!(filled.runs.iter().all(|run| run.position_shares == 1));
+        let sold = replay(150_000, 152_000, 150_000, 9)?;
+        assert_eq!(sold.runs[1].position_shares, 1);
+        assert_eq!(sold.runs[0].position_shares, 0);
+        assert_eq!(sold.runs[0].realized_pnl_paise, -10_000);
+        assert_eq!(sold.runs[0].available_paise, 140_000);
+        assert_eq!(sold.account.available_paise, 142_000);
+        Ok(())
+    }
+
+    #[test]
+    fn native_denial_releases_only_the_rejected_hold_and_does_not_retry() -> anyhow::Result<()> {
+        let mut state = account(vec![test_run(Strategy::EntryOne)]);
+        state.advance()?;
+        // A recovered reservation no longer covered by the account snapshot.
+        state.initial_cash = 3_000_999;
+        state.advance()?;
+        assert!(action(&mut state.runs[0], Action::Pause));
+        state.advance()?;
+        let view = state.list();
+        assert_eq!(view.account.blocked_paise, 0);
+        assert_eq!(view.account.available_paise, 3_000_999);
+        let run = &view.runs[0];
+        assert_eq!(run.orders.len(), 1);
+        assert!(run.orders[0].status == OrderStatus::Rejected);
+        assert!(run.orders[0].fills.is_empty());
+        assert!(run.events.iter().any(|event| event.kind == "orderRejected"
+            && event.message.contains("NOTIONAL_EXCEEDS_FREE_BALANCE")));
         Ok(())
     }
 

@@ -530,6 +530,7 @@ async fn tick(
     let (mut tx, mut state) = load(pool).await?;
     let mut remaining = BTreeMap::new();
     let mut matcher = std::mem::take(runtime);
+    matcher.retain(&state.runs)?;
     matcher.matcher.next_frame();
     for index in 0..state.runs.len() {
         let run = &state.runs[index];
@@ -544,7 +545,8 @@ async fn tick(
         {
             continue;
         }
-        let spendable = state.spendable(run, state.balance().available_paise);
+        let available = state.balance().available_paise;
+        let spendable = state.spendable(run, available);
         let key = key.clone();
         let run = &mut state.runs[index];
         let now = Utc::now();
@@ -639,7 +641,7 @@ async fn tick(
                 cursor,
                 book,
                 remaining.entry(key).or_insert(book),
-                spendable,
+                (spendable, available),
                 &mut matcher,
             )?;
         } else {

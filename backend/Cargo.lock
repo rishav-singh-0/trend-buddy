@@ -3658,6 +3658,8 @@ dependencies = [
  "nautilus-core",
  "nautilus-execution",
  "nautilus-model",
+ "nautilus-portfolio",
+ "nautilus-risk",
  "nautilus-sandbox",
  "nautilus-trading",
  "reqwest 0.12.28",
