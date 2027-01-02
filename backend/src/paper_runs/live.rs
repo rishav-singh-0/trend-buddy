@@ -528,7 +528,10 @@ async fn tick(
     };
 
     let (mut tx, mut state) = load(pool).await?;
-    let mut remaining = BTreeMap::new();
+    let mut remaining =
+        state.remaining_books(quotes.iter().flat_map(|map| map.iter()).filter_map(
+            |(key, snapshot)| Some((key.as_str(), snapshot.timestamp, snapshot.book()?)),
+        ));
     let mut matcher = std::mem::take(runtime);
     matcher.retain(&state.runs)?;
     matcher.matcher.next_frame();
@@ -640,7 +643,10 @@ async fn tick(
                 &frame,
                 cursor,
                 book,
-                remaining.entry(key).or_insert(book),
+                &mut remaining
+                    .get_mut(key.as_str())
+                    .context("Missing snapshot depth")?
+                    .1,
                 (spendable, available),
                 &mut matcher,
             )?;
@@ -652,6 +658,35 @@ async fn tick(
     tx.commit().await?;
     *runtime = matcher;
     Ok(())
+}
+
+impl AccountState {
+    // A closed neighbor can rejoin while the same provider snapshot is still fresh.
+    pub(super) fn remaining_books<'a>(
+        &self,
+        quotes: impl IntoIterator<Item = (&'a str, DateTime<Utc>, TopOfBook)>,
+    ) -> BTreeMap<&'a str, (DateTime<Utc>, TopOfBook)> {
+        let mut books: BTreeMap<_, _> = quotes
+            .into_iter()
+            .map(|(key, time, book)| (key, (time, book)))
+            .collect();
+        for run in &self.runs {
+            let Some((time, book)) = run.live_key.as_deref().and_then(|key| books.get_mut(key))
+            else {
+                continue;
+            };
+            for order in &run.view.orders {
+                for fill in order.fills.iter().filter(|fill| fill.quote_time == *time) {
+                    let shares = match order.side {
+                        OrderSide::Buy => &mut book.ask_shares,
+                        OrderSide::Sell => &mut book.bid_shares,
+                    };
+                    *shares = shares.saturating_sub(fill.shares).max(0);
+                }
+            }
+        }
+        books
+    }
 }
 
 #[cfg(test)]

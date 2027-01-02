@@ -3687,6 +3687,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "nautilus-analysis",
+ "nautilus-model",
  "serde",
  "serde_json",
 ]

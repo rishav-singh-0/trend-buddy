@@ -1,7 +1,19 @@
 //! Shared candle, order, cost, and report data for historical replay.
 use crate::scheduled_close::Metrics;
 use anyhow::{Context, ensure};
+use nautilus_model::types::{Money, Price};
 use serde::{Deserialize, Serialize};
+
+pub fn inr(paise: u64) -> anyhow::Result<Money> {
+    Money::from_str_exact(&format!("{}.{:02} INR", paise / 100, paise % 100))
+        .map_err(anyhow::Error::msg)
+}
+
+pub fn price(paise: u64) -> anyhow::Result<Price> {
+    format!("{}.{:02}", paise / 100, paise % 100)
+        .parse()
+        .map_err(anyhow::Error::msg)
+}
 
 pub const MAX_FIXED_COST_PAISE: u64 = 1_000_000;
 

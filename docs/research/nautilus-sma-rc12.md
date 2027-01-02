@@ -53,3 +53,25 @@ timestamps, close prices and settled holdings to agree. Old JSON remains
 readable, but a legacy indicator checkpoint alone cannot authorize resume.
 An incoming feed has no pinned history: explicit review and a new consecutive
 lookback are required after interruption. No broker orders are submitted.
+
+### Remaining limitation: shared paper delivery
+
+In rc12, publishing an external bar on the instrument topic invokes every
+subscribed instance. Paper currently arms only the run whose IOC just settled.
+For N eligible runs on a symbol this means N publications and N² callbacks,
+including callbacks that return without advancing an indicator.
+
+A single broadcast before settlement gives the wrong holdings: on the BEL
+fixture's sixth-to-seventh close transition, the second deployment has not
+yet received its ten shares. Settling all IOCs before broadcasting also
+changes ordering. For example, with no available cash, an earlier buy
+must be rejected even if a later deployment sells at that quote. Moving
+the sale ahead of the earlier reservation would fund that buy. Keep ordered
+delivery until a grouped callback can preserve both the holdings at each
+decision and the cash available at each reservation. The shared-stream
+subscription probe alone does not demonstrate this property.
+
+One option to test is to separate observing the close from applying the
+position to the crossover. That requires registering and warming the exact
+eligible subscribers before each broadcast (including live freshness and
+pause checks), then consuming observations in account order after each IOC.

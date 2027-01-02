@@ -11,3 +11,4 @@ chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 nautilus-analysis = "=0.71.0"
+nautilus-model = "=0.71.0"

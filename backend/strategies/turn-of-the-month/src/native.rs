@@ -28,16 +28,7 @@ use nautilus_trading::{
 };
 use std::{cell::RefCell, rc::Rc};
 
-fn inr(paise: u64) -> anyhow::Result<Money> {
-    Money::from_str_exact(&format!("{}.{:02} INR", paise / 100, paise % 100))
-        .map_err(anyhow::Error::msg)
-}
-
-fn price(paise: u64) -> anyhow::Result<Price> {
-    format!("{}.{:02}", paise / 100, paise % 100)
-        .parse()
-        .map_err(anyhow::Error::msg)
-}
+use trend_buddy_strategy_core::replay::{inr, price};
 
 fn balance(money: Option<Money>) -> anyhow::Result<u64> {
     let amount = money.context("Missing native INR balance")?.as_decimal();

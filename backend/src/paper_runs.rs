@@ -542,6 +542,11 @@ struct StoredRun {
     closing_retained: bool,
     #[serde(default)]
     closes: Vec<sma::Close>,
+    // Half-open playback cursor ranges, excluding joined-late and paused frames.
+    #[serde(default)]
+    evaluated_ranges: Vec<std::ops::Range<usize>>,
+    #[serde(default)]
+    reservation_ask: Option<i64>,
     cost_paise: i64,
     cash_delta_paise: i64,
     view: Run,
@@ -769,6 +774,8 @@ impl StoredRun {
             gap_unresolved: false,
             closing_retained: false,
             closes: Vec::new(),
+            evaluated_ranges: std::iter::once(0..0).collect(),
+            reservation_ask: None,
             cost_paise: 0,
             cash_delta_paise: 0,
             view: Run {
@@ -861,7 +868,19 @@ impl StoredRun {
                     || filled != 0
                     || order.canceled_shares != 0
                     || match order.side {
-                        OrderSide::Buy => order.reserved_paise < order.requested_shares,
+                        OrderSide::Buy => {
+                            order.execution
+                                != self
+                                    .view
+                                    .deployment
+                                    .as_ref()
+                                    .map_or(Execution::default(), |plan| plan.execution)
+                                || self
+                                    .reservation_price(order.execution, self.reservation_ask)
+                                    .filter(|price| *price > 0)
+                                    .and_then(|price| price.checked_mul(order.requested_shares))
+                                    != Some(order.reserved_paise)
+                        }
                         OrderSide::Sell => {
                             order.reserved_paise != 0
                                 || i128::from(order.requested_shares) > position
@@ -920,42 +939,44 @@ impl StoredRun {
         if self.live_key.is_some() {
             return true;
         }
-        let tape = &set.sources[&self.view.instrument];
-        let mut expected = Vec::new();
-        for event in self
+        let mut decisions = self
             .view
             .events
             .iter()
-            .rev()
-            .filter(|e| e.kind == "strategyDecision")
-            .take((strategy.configure)(&plan.parameters).lookback)
-        {
-            let Some(time) = event.quote_time else {
+            .filter(|e| e.kind == "strategyDecision");
+        let mut expected = std::collections::VecDeque::<sma::Close>::new();
+        let lookback = (strategy.configure)(&plan.parameters).lookback;
+        let mut prior_end = 0;
+        for range in &self.evaluated_ranges {
+            if range.start < prior_end || range.start > range.end || range.end > self.cursor {
                 return false;
-            };
-            if let Some(&(later, _)) = expected.last() {
-                if later - time != chrono::TimeDelta::minutes(1) {
-                    break;
+            }
+            prior_end = range.end;
+            for tick in &set.frames[range.clone()] {
+                let Some(frame) = set.at(tick, &self.view.instrument) else {
+                    continue;
+                };
+                let Some(price) = frame.close_paise.filter(|_| !frame.close_only) else {
+                    continue;
+                };
+                if frame.quote.is_none()
+                    || decisions.next().and_then(|e| e.quote_time) != Some(frame.time)
+                {
+                    return false;
                 }
+                if expected
+                    .back()
+                    .is_some_and(|(time, _)| frame.time - *time != chrono::TimeDelta::minutes(1))
+                {
+                    expected.clear();
+                }
+                if expected.len() == lookback {
+                    expected.pop_front();
+                }
+                expected.push_back((frame.time, price));
             }
-            let Ok(index) = tape.frames.binary_search_by_key(&time, |f| f.time) else {
-                return false;
-            };
-            let frame = &tape.frames[index];
-            let Some(price) = frame.close_paise else {
-                return false;
-            };
-            if frame.quote.is_none()
-                || frame.close_only
-                || set.frames[..self.cursor]
-                    .last()
-                    .is_none_or(|f| f.time < time)
-            {
-                return false;
-            }
-            expected.push((time, price));
         }
-        self.closes.iter().rev().copied().eq(expected)
+        !self.evaluated_ranges.is_empty() && decisions.next().is_none() && expected == self.closes
     }
 
     fn active(&self) -> bool {
@@ -1072,8 +1093,8 @@ impl StoredRun {
             Quote {
                 bid_paise: quote.bid_paise as u64,
                 ask_paise: quote.ask_paise as u64,
-                bid_shares: quote.bid_shares as u64,
-                ask_shares: quote.ask_shares as u64,
+                bid_shares: remaining.bid_shares as u64,
+                ask_shares: remaining.ask_shares as u64,
             },
             // Only this order's hold becomes spendable at dispatch.
             (available + order.reserved_paise).max(0),
@@ -1164,6 +1185,15 @@ impl StoredRun {
         (spendable, available): (i64, i64),
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
+        if self.live_key.is_none()
+            && self.view.status == RunStatus::Running
+            && self.view.strategy.fixture().is_none()
+        {
+            match self.evaluated_ranges.last_mut() {
+                Some(range) if range.end == self.cursor => range.end = index + 1,
+                _ => self.evaluated_ranges.push(self.cursor..index + 1),
+            }
+        }
         self.cursor = index + 1;
         let had_pending = self.pending();
         if had_pending
@@ -1309,25 +1339,31 @@ impl StoredRun {
         }
     }
 
+    fn reservation_price(&self, execution: Execution, ask: Option<i64>) -> Option<i64> {
+        if self.view.strategy.fixture().is_some() {
+            return Some(BUY_PRICE_CAP_PAISE);
+        }
+        match execution {
+            Execution::Limit { limit_paise } | Execution::StopLimit { limit_paise, .. } => {
+                Some(limit_paise)
+            }
+            Execution::StopMarket { trigger_paise } => Some(ask?.max(trigger_paise)),
+            Execution::Market {} => ask,
+        }
+    }
+
     fn reserve_buy(&mut self, time: DateTime<Utc>, ask: i64, spendable: i64) {
         let execution = self
             .view
             .deployment
             .as_ref()
             .map_or(Execution::default(), |plan| plan.execution);
-        let price = if self.view.strategy.fixture().is_some() {
-            BUY_PRICE_CAP_PAISE
-        } else {
-            match execution {
-                Execution::Limit { limit_paise } | Execution::StopLimit { limit_paise, .. } => {
-                    limit_paise
-                }
-                Execution::StopMarket { trigger_paise } => ask.max(trigger_paise),
-                Execution::Market {} => ask,
-            }
-        };
+        let price = self
+            .reservation_price(execution, Some(ask))
+            .expect("current ask supplied");
         let shares = self.view.requested_shares.min(spendable / price);
         if shares > 0 {
+            self.reservation_ask = Some(ask);
             self.place(OrderSide::Buy, shares, shares * price, Some(time));
         } else {
             let id = self.view.orders.len() as i64 + 1;
@@ -1914,6 +1950,7 @@ async fn create(
             );
         } else {
             run.cursor = state.playback.cursor;
+            run.evaluated_ranges[0] = run.cursor..run.cursor;
         }
         run.view.instrument.clone_from(&source.instrument);
         run.view.feed_revision.clone_from(&source.revision);
@@ -1976,7 +2013,7 @@ async fn change(
     let run = &state.runs[index];
     if matches!(
         change.action,
-        Action::Resume | Action::Reconcile | Action::SquareOff
+        Action::Resume | Action::Reconcile | Action::SquareOff | Action::SetAllocation
     ) {
         state.verify_account()?;
     }
@@ -2736,6 +2773,13 @@ mod tests {
             let saved = serde_json::to_value(&run)?;
             assert!(saved.get("close_state").is_none());
             run = serde_json::from_value(saved)?;
+            assert!(run.verified_history(&set));
+            if i == 5 {
+                assert!(run.verified_orders());
+                let mut missing: StoredRun = serde_json::from_value(serde_json::to_value(&run)?)?;
+                missing.reservation_ask = None;
+                assert!(!missing.verified_orders());
+            }
             if i == 4 {
                 let mut legacy = serde_json::to_value(&run)?;
                 legacy.as_object_mut().unwrap().remove("closes");
@@ -2748,6 +2792,14 @@ mod tests {
                 assert!(!old.verified_history(&set));
                 let mut missing: StoredRun = serde_json::from_value(serde_json::to_value(&run)?)?;
                 missing.view.events.pop();
+                assert!(!missing.verified_history(&set));
+                missing.closes.pop();
+                assert!(!missing.verified_history(&set));
+                missing
+                    .view
+                    .events
+                    .retain(|event| event.kind != "strategyDecision");
+                missing.closes.clear();
                 assert!(!missing.verified_history(&set));
                 let mut revised: StoredRun = serde_json::from_value(serde_json::to_value(&run)?)?;
                 revised.view.deployment.as_mut().unwrap().feed_hash = "changed".into();
@@ -3118,6 +3170,19 @@ mod tests {
         assert_eq!(stopped["run"]["positionShares"], 8);
         assert_eq!(stopped["run"]["feedStatus"], "interrupted");
         assert_eq!(stopped["run"]["orders"], fetched["run"]["orders"]);
+        for amount in [20_i64, 0] {
+            sqlx::query("UPDATE paper_runs SET state = jsonb_set(jsonb_set(state, '{view,blockedPaise}', to_jsonb($1::bigint)), '{view,orders,1,reservedPaise}', to_jsonb($1::bigint))")
+                .bind(amount).execute(&pool).await?;
+            for change in [
+                json!({"action":"reconcile"}),
+                json!({"action":"setAllocation","allocationPaise":5_000_000}),
+            ] {
+                let (status, _) = request("POST", &actions, change).await?;
+                assert_eq!(status, StatusCode::CONFLICT);
+            }
+        }
+        sqlx::query("UPDATE paper_runs SET state = jsonb_set(jsonb_set(state, '{view,blockedPaise}', '3040000'), '{view,orders,1,reservedPaise}', '3040000')")
+            .execute(&pool).await?;
         let (status, _) = request("POST", &actions, json!({"action":"resume"})).await?;
         assert_eq!(status, StatusCode::CONFLICT);
         let (status, _) = request(
@@ -3327,6 +3392,57 @@ mod tests {
             state.runs[1].view.orders[0].fills[0].quote_time,
             recording().frames[2].time
         );
+    }
+
+    #[test]
+    fn staggered_retained_exits_share_a_bid_across_incoming_polls() -> anyhow::Result<()> {
+        let mut state = account(vec![
+            test_run(Strategy::EntryOne),
+            test_run(Strategy::EntryTwo),
+        ]);
+        for _ in 0..3 {
+            state.advance()?;
+        }
+        let key = "NSE:INFY:408065";
+        for run in &mut state.runs {
+            run.live_key = Some(key.into());
+            assert!(action(run, Action::SoftClose));
+        }
+        let frame = recording()
+            .at(&recording().frames[4], &state.runs[0].view.instrument)
+            .unwrap();
+        let mut book = frame.quote.unwrap();
+        book.bid_shares = 10;
+        let frame = Frame {
+            quote: Some(book),
+            ..*frame
+        };
+        let depth = |state: &AccountState, key: &str, time| {
+            state.remaining_books([(key, time, book)])[key].1
+        };
+        for index in 0..2 {
+            let mut remaining = depth(&state, key, frame.time);
+            let run = &mut state.runs[index];
+            assert!(action(run, Action::SquareOff));
+            run.apply_frame(
+                &frame,
+                4,
+                book,
+                &mut remaining,
+                (0, 10_000_000),
+                &mut Runtime::default(),
+            )?;
+            *run = serde_json::from_str(&serde_json::to_string(run)?)?;
+        }
+        assert_eq!(state.runs[0].view.position_shares, 0);
+        assert_eq!(state.runs[1].view.position_shares, 3);
+        assert_eq!(depth(&state, key, frame.time).bid_shares, 0);
+        assert_eq!(depth(&state, "NSE_EQ|other", frame.time).bid_shares, 10);
+        assert_eq!(
+            depth(&state, key, frame.time + chrono::TimeDelta::seconds(1)).bid_shares,
+            10
+        );
+        Ok(())
     }
 
     #[test]

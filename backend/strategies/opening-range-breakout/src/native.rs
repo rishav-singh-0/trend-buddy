@@ -24,7 +24,7 @@ use nautilus_model::{
     instruments::{Equity, Instrument, InstrumentAny},
     orderbook::OrderBook,
     orders::{Order, OrderAny},
-    types::{Currency, Money, Price, Quantity},
+    types::{Currency, Price, Quantity},
 };
 use nautilus_trading::{
     nautilus_strategy,
@@ -33,7 +33,7 @@ use nautilus_trading::{
 use trend_buddy_strategy_core::{
     Trade,
     intraday::BAR_MINUTES,
-    replay::{CandleInput, NativeCandle, NativeCosts, NativeEvent, NativeSide},
+    replay::{CandleInput, NativeCandle, NativeCosts, NativeEvent, NativeSide, inr, price},
 };
 
 use super::historical_backtest::{fill, note};
@@ -41,17 +41,6 @@ use super::historical_backtest::{fill, note};
 fn units(q: Quantity) -> u64 {
     // The instrument has whole-share lots, and each order was sized as a u64.
     (q.raw() / Quantity::from(1).raw()) as u64
-}
-
-fn price(paise: u64) -> anyhow::Result<Price> {
-    format!("{}.{:02}", paise / 100, paise % 100)
-        .parse()
-        .map_err(anyhow::Error::msg)
-}
-
-fn inr(paise: u64) -> anyhow::Result<Money> {
-    Money::from_str_exact(&format!("{}.{:02} INR", paise / 100, paise % 100))
-        .map_err(anyhow::Error::msg)
 }
 
 struct WindowLiquidity {
