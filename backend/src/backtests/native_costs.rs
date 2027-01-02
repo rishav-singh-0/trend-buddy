@@ -1,4 +1,4 @@
-//! NSE cash-equity tariffs for scheduled-close one-share orders.
+//! NSE cash-equity tariffs for scheduled-close orders and paper accounts.
 
 use std::collections::BTreeMap;
 
@@ -22,13 +22,30 @@ const INTRADAY_BUY_STAMP: i128 = 300;
 const DP_WITH_GST_PAISE: i128 = 1_534;
 
 #[derive(Clone, Copy)]
-pub(super) enum CashEquityTariff {
+pub(crate) enum CashEquityTariff {
     Zerodha,
     Groww,
 }
 
 impl CashEquityTariff {
-    fn delivery_dp_paise(self, sale_paise: i128) -> i128 {
+    // A partial square-off can attract brokerage on the full order. Keep
+    // delivery taxes too, and cover crossing each account-day rounding boundary.
+    pub(crate) fn reserve_buy(self, value: i128) -> anyhow::Result<i64> {
+        let brokerage = self.brokerage(value, true);
+        let exchange = value * EXCHANGE_WITH_IPFT;
+        let sebi = value * SEBI;
+        let ceil = |amount: i128, scale: i128| (amount + scale - 1) / scale;
+        Ok(i64::try_from(
+            ceil(brokerage, CRORE)
+                + ceil(exchange, CRORE)
+                + ceil(sebi, CRORE)
+                + ceil((brokerage + exchange + sebi) * GST_PERCENT, 100 * CRORE)
+                + ceil(value * DELIVERY_BUY_STAMP, CRORE)
+                + ceil(value * DELIVERY_STT, 100 * CRORE) * 100,
+        )?)
+    }
+
+    pub(crate) fn delivery_dp_paise(self, sale_paise: i128) -> i128 {
         match self {
             Self::Zerodha => DP_WITH_GST_PAISE,
             Self::Groww if sale_paise < 10_000 => 413,
@@ -36,7 +53,7 @@ impl CashEquityTariff {
         }
     }
 
-    fn brokerage(self, price: i128, intraday: bool) -> i128 {
+    pub(crate) fn brokerage(self, price: i128, intraday: bool) -> i128 {
         let cap = BROKERAGE_CAP_PAISE * CRORE;
         match self {
             Self::Zerodha if intraday => (price * INTRADAY_BROKERAGE).min(cap),
@@ -49,17 +66,34 @@ impl CashEquityTariff {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct Turnover {
-    delivery_buy: i128,
-    delivery_sell: i128,
-    intraday_buy: i128,
-    intraday_sell: i128,
-    brokerage: i128,
+pub(crate) struct Turnover {
+    pub(crate) delivery_buy: i128,
+    pub(crate) delivery_sell: i128,
+    pub(crate) intraday_buy: i128,
+    pub(crate) intraday_sell: i128,
+    pub(crate) brokerage: i128,
     dp_paise: i128,
-    stt: i128,
+    pub(crate) stt: i128,
 }
 
 impl Turnover {
+    pub(crate) fn value(self) -> i128 {
+        self.delivery_buy + self.delivery_sell + self.intraday_buy + self.intraday_sell
+    }
+
+    pub(crate) fn stamp(self) -> i128 {
+        self.delivery_buy * DELIVERY_BUY_STAMP + self.intraday_buy * INTRADAY_BUY_STAMP
+    }
+
+    pub(crate) fn stt_weight(self) -> i128 {
+        (self.delivery_buy + self.delivery_sell) * DELIVERY_STT
+            + self.intraday_sell * INTRADAY_SELL_STT
+    }
+
+    pub(crate) fn gst_weight(self) -> i128 {
+        self.brokerage + self.value() * (EXCHANGE_WITH_IPFT + SEBI)
+    }
+
     fn add_intraday(&mut self, tariff: CashEquityTariff, buy: i128, sell: i128) {
         self.intraday_buy += buy;
         self.intraday_sell += sell;
@@ -68,13 +102,12 @@ impl Turnover {
             - tariff.brokerage(sell, false);
     }
 
-    fn charges(self, tariff: CashEquityTariff) -> anyhow::Result<NativeChargeBreakdown> {
+    pub(crate) fn charges(self, tariff: CashEquityTariff) -> anyhow::Result<NativeChargeBreakdown> {
         fn round(amount: i128, scale: i128) -> anyhow::Result<i64> {
             Ok(i64::try_from((amount + scale / 2) / scale)?)
         }
 
-        let turnover =
-            self.delivery_buy + self.delivery_sell + self.intraday_buy + self.intraday_sell;
+        let turnover = self.value();
         // NSE/FA/73061 lists ₹306.99 exchange and ₹0.01 IPFT per crore.
         // Zerodha displays them as one line. Groww displays separate lines.
         let exchange = turnover * EXCHANGE_WITH_IPFT;
@@ -86,17 +119,14 @@ impl Turnover {
             }
         };
         let sebi = turnover * SEBI;
-        let stamp = self.delivery_buy * DELIVERY_BUY_STAMP + self.intraday_buy * INTRADAY_BUY_STAMP;
+        let stamp = self.stamp();
         Ok(NativeChargeBreakdown {
             brokerage_paise: round(self.brokerage, CRORE)?,
             stt_paise: round(self.stt, 100 * CRORE)? * 100,
             exchange_paise,
             ipft_paise,
             sebi_paise: round(sebi, CRORE)?,
-            gst_paise: round(
-                (self.brokerage + exchange + sebi) * GST_PERCENT,
-                100 * CRORE,
-            )?,
+            gst_paise: round(self.gst_weight() * GST_PERCENT, 100 * CRORE)?,
             stamp_duty_paise: round(stamp, CRORE)?,
             dp_paise: i64::try_from(self.dp_paise)?,
         })
@@ -104,14 +134,14 @@ impl Turnover {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct StockFills {
-    turnover: i128,
-    buys: i128,
-    sells: i128,
+pub(crate) struct StockFills {
+    pub(crate) turnover: i128,
+    pub(crate) buys: i128,
+    pub(crate) sells: i128,
 }
 
 impl StockFills {
-    fn stt(self) -> i128 {
+    pub(crate) fn stt(self) -> i128 {
         let shares = self.buys + self.sells;
         if shares == 0 {
             return 0;

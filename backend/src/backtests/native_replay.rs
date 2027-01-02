@@ -38,7 +38,7 @@ use sma_crossover::backtest::Crossover;
 use trend_buddy_strategy_core::scheduled_close::{CloseDecision, CloseRun, Side};
 
 #[path = "native_costs.rs"]
-mod native_costs;
+pub(crate) mod native_costs;
 
 use native_costs::{BrokerLedger, BrokerQuote, CashEquityTariff};
 
