@@ -47,7 +47,35 @@ Use an isolated restored database for rollback checks. Stop the current worker
 before starting the previous binary. Inspect committed orders and holds first;
 never redispatch an order to test recovery.
 
+### Shared account rehearsal
+
+On `f395f2f` the locked workspace passed 146 tests plus 17 database
+tests. All 12 frontend unit tests and 11 targeted Playwright flows passed
+against the rebuilt Linux image and mock services. The five direct-order probes
+still reproduce the [baseline discrepancies](nautilus-rc12-baseline.md);
+the scheduled execution path remains necessary.
+
+The final binary reopened the eight-share pre-tariff archive without
+changing orders or charging it. It also read a full dump restored to a
+fresh database for the [two-strategy Zerodha fixture](nautilus-rc12-fees.md).
+Charges, cash and holds matched the original. Groww and None matched on
+restart. A fresh run rejected omitted and conflicting tariffs. Regression
+tests cover missing pinned tariffs, a delivery sale short by 534 paise,
+and immediate net proceeds after a sale reprices a soft-closed buy.
+
+**Do not run a pre-tariff writer against costed records.** It cannot
+account for the charges. Restore the matching pre-upgrade backup in
+isolation and reconcile subsequent activity before resuming. Never replay
+broker submissions.
+
 ### Resource samples
+
+On the Mac debug build, playback start through the first 13 shares across
+the two Zerodha strategies took 5.93 s including HTTP setup, polling and
+the playback clock. Peak backend RSS was 41,615,360 bytes (wait4).
+PostgreSQL total relation size for paper_runs and paper_account combined
+grew from 57,344 to 114,688 bytes including indexes and TOAST. This is a
+single local sample, not a remote runner sizing estimate.
 
 The four-consumer [subscription fixture](nautilus-streams.md) took 0.01 s
 wall time with 30,932,992 bytes peak RSS and zero block output operations
@@ -64,10 +92,10 @@ speed/memory tradeoff before adding cash risk.
 | Data preparation | [Validated minute subscriptions](nautilus-streams.md) | Keep provider checks and complete windows. Internal composites accepted a missing minute and published an incorrect late close. |
 | Paper account | [Sandbox](nautilus-rc12-paper-matching.md) and native cash risk | Preserve run ownership, strategy limits, durable reservations and quote evidence. A native cash account alone cannot authorize one strategy to sell another's shares. |
 | Reporting | [Native statistics](nautilus-rc12-reports.md) | Retain benchmark construction and cohort attribution. Compare drawdowns within 1e-10 percentage points on fixtures, cash and counts exactly. |
-| Cost ledger | [Native commissions](nautilus-rc12-fees.md) | Shared cross-strategy tariff allocation and dated settlement remain unverified. Paper still excludes fees. |
-| Remote runner | [Recorded recovery and mock acknowledgement](nautilus-rc12-recovery.md) | No independent revision-pinned provider reread or remote SQLite restart proof. Do not automatically resume from an unverified incoming window. |
+| Cost ledger | [Native commissions](nautilus-rc12-fees.md) | Paper allocates one versioned tariff across strategies. Net proceeds are immediate, not dated settlement. |
+| Remote runner | [Recorded recovery and mock acknowledgement](nautilus-rc12-recovery.md) | The isolated SQLite simulation reopens a pinned mock revision; actual provider rereads are unverified. Do not automatically resume from an unverified incoming window. |
 
-**Cutover remains blocked** for shared costed accounts and autonomous remote
+**Cutover remains blocked** for broker-timed settlement and autonomous remote
 recovery. Paper now [shares each SMA close](nautilus-sma-rc12.md#shared-paper-delivery)
 while retaining per-run settlement and reservation order. The local results do not certify
 real-money operation.
