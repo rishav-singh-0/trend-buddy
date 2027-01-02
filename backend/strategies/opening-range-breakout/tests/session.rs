@@ -214,3 +214,109 @@ fn breakout_waits_for_complete_bar_and_uses_worse_open() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn breakout_delayed_flatten_uses_first_liquid_open_even_outside_bracket() -> anyhow::Result<()> {
+    for open in [51000, 50200, 49800] {
+        let run = session(
+            &["ACC"],
+            NativeCosts {
+                charge_paise: 25,
+                slippage_paise: 5,
+                broker: None,
+            },
+            |_, m| {
+                for c in &mut m[10..] {
+                    c.high_paise = 50400;
+                    c.low_paise = 50200;
+                }
+                let start = m[0].time;
+                m.push(NativeCandle {
+                    time: start + 356 * 60,
+                    open_paise: open,
+                    high_paise: open,
+                    low_paise: open,
+                    close_paise: open,
+                    volume: 1,
+                });
+            },
+        )?;
+        let sale = run
+            .events
+            .iter()
+            .find(|e| e["decision"]["side"] == "sell")
+            .unwrap();
+        assert_eq!(sale["time"], 1795751100 + 356 * 60);
+        assert_eq!(sale["decision"]["pricePaise"], open - 5);
+        assert_eq!(run.result["openUnits"], 0);
+        assert_eq!(
+            run.result["strategy"]["finalEquityPaise"],
+            10000000 - 50305 * 19 + (open - 5) * 19 - 50
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn breakout_target_stays_live_after_touch_and_thin_cross() -> anyhow::Result<()> {
+    let run = session(
+        &["ACC"],
+        NativeCosts {
+            charge_paise: 25,
+            slippage_paise: 5,
+            broker: None,
+        },
+        |_, m| {
+            for c in &mut m[10..] {
+                c.high_paise = 50915;
+                c.low_paise = 50200;
+            }
+            let last = m[14];
+            m.extend((1..=10).map(|i| NativeCandle {
+                time: last.time + i * 60,
+                high_paise: 50920,
+                volume: if i <= 5 { 1 } else { 300 },
+                ..last
+            }));
+        },
+    )?;
+    let sale = run
+        .events
+        .iter()
+        .find(|e| e["decision"]["side"] == "sell")
+        .unwrap();
+    assert_eq!(sale["time"], 1795752600);
+    assert_eq!(sale["decision"]["pricePaise"], 50910);
+    assert_eq!(run.result["strategy"]["finalEquityPaise"], 10011445);
+    Ok(())
+}
+
+#[test]
+fn breakout_thin_open_and_stop_still_fill_the_sized_quantity() -> anyhow::Result<()> {
+    let run = session(
+        &["ACC"],
+        NativeCosts {
+            charge_paise: 25,
+            slippage_paise: 5,
+            broker: None,
+        },
+        |_, m| {
+            for c in &mut m[10..] {
+                c.volume = 1;
+                c.low_paise = 1;
+            }
+        },
+    )?;
+    let fills: Vec<_> = run
+        .events
+        .iter()
+        .filter(|e| e["kind"] == "fill")
+        .map(|e| {
+            let d = &e["decision"];
+            json!([d["pricePaise"], d["shares"], d["chargesPaise"]])
+        })
+        .collect();
+    assert_eq!(fills, [json!([50305, 19, 25]), json!([49995, 19, 25])]);
+    assert_eq!(run.result["strategy"]["finalEquityPaise"], 9994060);
+    Ok(())
+}

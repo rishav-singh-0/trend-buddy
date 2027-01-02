@@ -5,11 +5,7 @@ use native_backtest::{
     run, run_with_execution_quotes, step_with_execution_quotes,
 };
 
-use nautilus_model::{
-    enums::OrderSide,
-    events::order::any::OrderEventAny,
-    types::{Money, Price, Quantity},
-};
+use nautilus_model::{enums::OrderSide, events::order::any::OrderEventAny};
 
 fn crossover_trace(include_next_bar: bool) -> anyhow::Result<Trace> {
     let candles = [
@@ -398,109 +394,4 @@ fn native_market_order_fills_at_close_before_gap() -> anyhow::Result<()> {
     let trace = missing_minute_trace()?;
     trace.expect_fill(Some((FIRST_MISSING_OPEN_NS, 150_010)));
     Ok(())
-}
-
-fn breakout_fills(trace: &Trace) -> Vec<(u64, Price, Quantity)> {
-    trace
-        .order_events()
-        .filter_map(|e| match e {
-            OrderEventAny::Filled(f) => Some((f.ts_event.as_u64(), f.last_px, f.last_qty)),
-            _ => None,
-        })
-        .collect()
-}
-
-#[test]
-fn breakout_bracket_ambiguous_bar() -> anyhow::Result<()> {
-    let candles = [Candle::new(10, 503, 510, 495, 503)];
-    let qty = Quantity::from(19);
-    let buy = (minute_start(10), price(50300), qty);
-    for adaptive in [false, true] {
-        let trace = run(&candles, OrderRequest::Breakout { adaptive })?;
-        assert_eq!(
-            breakout_fills(&trace),
-            [buy, (minute_start(15), price(50900), qty)]
-        );
-    }
-    let trace = run_with_execution_quotes(
-        &candles,
-        OrderRequest::Breakout { adaptive: false },
-        minute_start(15),
-    )?;
-    assert_eq!(
-        breakout_fills(&trace),
-        [buy, (minute_start(15), price(50000), qty)]
-    );
-    Ok(())
-}
-
-#[test]
-fn breakout_bracket_ambiguous_gap() -> anyhow::Result<()> {
-    let candles = [
-        Candle::new(10, 503, 504, 502, 503),
-        Candle::new(15, 510, 515, 495, 503),
-    ];
-    let qty = Quantity::from(19);
-    let trace = run_with_execution_quotes(
-        &candles,
-        OrderRequest::Breakout { adaptive: false },
-        minute_start(20),
-    )?;
-    assert_eq!(
-        breakout_fills(&trace),
-        [
-            (minute_start(10), price(50300), qty),
-            (minute_start(20), price(50000), qty)
-        ]
-    );
-    Ok(())
-}
-
-#[test]
-fn breakout_gap_cancels_native_bracket() -> anyhow::Result<()> {
-    let qty = Quantity::from(19);
-    let trace = stop_gap()?;
-    assert_eq!(trace.cash, Some(Money::from("90443.00 INR")));
-    assert_eq!(trace.open_units, [qty]);
-    assert_eq!(
-        trace
-            .order_events()
-            .filter(
-                |e| matches!(e,OrderEventAny::Canceled(c) if c.ts_event.as_u64()==minute_start(15))
-            )
-            .count(),
-        2
-    );
-    assert_eq!(
-        breakout_fills(&trace),
-        [(minute_start(10), price(50300), qty)]
-    );
-    Ok(())
-}
-
-#[test]
-#[ignore = "rc12 cancels the bracket on a stop gap before the bar completes"]
-fn breakout_stop_gap_parity() -> anyhow::Result<()> {
-    let trace = stop_gap()?;
-    let qty = Quantity::from(19);
-    assert_eq!(
-        breakout_fills(&trace),
-        [
-            (minute_start(10), price(50300), qty),
-            (minute_start(20), price(49800), qty)
-        ]
-    );
-    Ok(())
-}
-
-fn stop_gap() -> anyhow::Result<Trace> {
-    let candles = [
-        Candle::new(10, 503, 504, 502, 503),
-        Candle::new(15, 498, 515, 495, 503),
-    ];
-    run_with_execution_quotes(
-        &candles,
-        OrderRequest::Breakout { adaptive: false },
-        minute_start(20),
-    )
 }

@@ -4,6 +4,7 @@ use trend_buddy_strategy_core::settings::*;
 use trend_buddy_strategy_core::*;
 
 pub mod historical_backtest;
+mod native;
 
 const OR_BARS: Field = Field {
     key: "rangeBars",
